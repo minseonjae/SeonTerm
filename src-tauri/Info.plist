@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- macOS 빌드 때 앱 Info.plist에 합쳐집니다.
+     로컬 네트워크 사용 이유가 없으면 macOS 15부터 같은 네트워크(192.168.x.x 등)로의
+     접속이 "No route to host"로 막히고 권한 창도 뜨지 않습니다. -->
+<plist version="1.0">
+<dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>SeonTerm은 같은 네트워크의 서버에 SSH·SFTP·RDP·VNC로 접속하기 위해 로컬 네트워크에 접근합니다.</string>
+</dict>
+</plist>
