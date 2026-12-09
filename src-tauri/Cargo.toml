@@ -3,6 +3,7 @@ name = "seonterm"
 version = "0.1.0"
 description = "SeonTerm - Cross-platform remote access client"
 authors = ["seonjae"]
+license = "MIT"
 edition = "2021"
 
 [lib]

@@ -134,4 +134,7 @@ npm run tauri build -- --target universal-apple-darwin
 | RDP | IronRDP |
 | VNC | noVNC |
 
-라이선스 고지: [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)
+## 5. 라이선스
+
+SeonTerm은 [MIT 라이선스](LICENSE)로 배포합니다.
+함께 쓰는 오픈소스의 라이선스 고지는 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)에 있습니다.
