@@ -318,7 +318,8 @@
     menu.push({ divider: true });
     if (!many) {
       menu.push({ label: t('menu.rename'), icon: 'ti-edit', action: () => rename(f) });
-      menu.push({ label: t('sftp.chmod'), icon: 'ti-lock-cog', action: () => (chmodTarget = f) });
+      // 링크의 권한(lrwxrwxrwx)은 의미가 없고, 바꾸면 링크 대상에 적용되므로 메뉴를 숨긴다
+      if (!f.permissions.startsWith('l')) menu.push({ label: t('sftp.chmod'), icon: 'ti-lock-cog', action: () => (chmodTarget = f) });
     }
     menu.push({ label: many ? t('sftp.deleteN', { n: items.length }) : t('menu.delete'), icon: 'ti-trash', danger: true, action: () => remove(items) });
     app.openMenu(e, menu);

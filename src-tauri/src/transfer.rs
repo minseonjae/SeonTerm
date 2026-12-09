@@ -37,6 +37,7 @@ pub async fn export_sessions(
         .map(|mut s| {
             if !include_passwords {
                 s.password.clear();
+                s.jump_password.clear();
             }
             s
         })
@@ -111,7 +112,7 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
                 Some(x) => x.id,
                 None => {
                     result.folders_added += 1;
-                    store.save_folder(Folder { id: String::new(), name, parent, order: f.order }).id
+                    store.save_folder(Folder { id: String::new(), name, parent, order: f.order })?.id
                 }
             };
             folder_map.insert(f.id, new_id);
@@ -149,7 +150,7 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
         s.id = String::new(); // 새 id 발급 (기존 세션과 충돌 방지)
         s.order = 0; // 맨 뒤에 붙임
         s.folder = folder_map.get(&s.folder).cloned().unwrap_or_default();
-        store.add(s);
+        store.add(s)?;
         existing.push(key);
         result.added += 1;
     }

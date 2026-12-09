@@ -150,6 +150,8 @@
     }
     try {
       await api.trustRdpCert(c.host, c.port);
+      // 확인창을 기다리는 사이 탭이 닫혔으면 다시 접속하지 않는다 (비밀번호 전송 방지)
+      if (disposed) return;
       connect();
     } catch (e) {
       app.setStatus(id, 'error', String(e));

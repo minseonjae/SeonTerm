@@ -193,7 +193,10 @@
       }
       return;
     }
-    if (data === '\r' && ++enterCount >= 2) enableLog();
+    if (data.includes('\r')) {
+      enterCount += data.split('\r').length - 1;
+      if (enterCount >= 2) enableLog();
+    }
     api.writePty(id, data).catch(() => {});
   }
 
@@ -256,11 +259,13 @@
     logEnabled = false;
     enterCount = 0;
     app.setStatus(id, 'connecting');
-    // '-'로 시작하는 값은 ssh가 옵션(-oProxyCommand=… 등)으로 읽어 로컬 명령이 실행될 수 있으므로 거부한다
+    // '-'로 시작하는 값은 ssh가 옵션(-oProxyCommand=… 등)으로 읽어 로컬 명령이 실행될 수 있으므로 거부한다.
+    // 점프 호스트는 OpenSSH가 셸 명령(ProxyCommand) 안에 그대로 넣으므로 "a,b" 각 항목을 허용 문자로만 제한한다.
     // (불러온 세션 파일에 이런 값이 들어 있어도 안전하도록)
     const dest = s.host.trim();
     const jump = s.jump_host?.trim() ?? '';
-    if (username.startsWith('-') || dest.startsWith('-') || jump.startsWith('-')) {
+    const badJump = jump !== '' && jump.split(',').some((j) => !/^[A-Za-z0-9._@:\[\]%-]+$/.test(j.trim()) || j.trim().startsWith('-'));
+    if (username.startsWith('-') || dest.startsWith('-') || badJump) {
       mode = 'ended';
       app.setStatus(id, 'error', t('term.badTarget'));
       term.write(`\x1b[31m${t('term.badTarget')}\x1b[0m\r\n`);
@@ -313,7 +318,7 @@
   async function paste() {
     try {
       const text = await api.clipboardRead();
-      if (text) app.sendInput(id, text.replace(/\r?\n/g, '\r'));
+      if (text && !disposed) term.paste(text);
     } catch {
       /* 클립보드 접근 불가 */
     }
@@ -386,17 +391,20 @@
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== 'keydown') return true;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyC') {
+        e.preventDefault();
         copySelection();
         return false;
       }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyV') {
+        e.preventDefault();
         paste();
         return false;
       }
       return true;
     });
     term.onSelectionChange(() => {
-      if (term.hasSelection()) copySelection();
+      // 찾기가 결과를 선택할 때는 복사하지 않는다 (사용자가 복사해 둔 클립보드가 바뀌지 않게)
+      if (term.hasSelection() && !findOpen) copySelection();
     });
     term.onData((d) => app.sendInput(id, d.normalize('NFC')));
     term.onResize(({ rows, cols }) => api.resizePty(id, rows, cols).catch(() => {}));

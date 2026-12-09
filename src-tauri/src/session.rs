@@ -21,7 +21,10 @@ pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     }
     #[cfg(not(unix))]
     {
-        fs::write(path, data)
+        use std::io::Write;
+        let mut f = fs::File::create(path)?;
+        f.write_all(data)?;
+        f.sync_all()
     }
 }
 
@@ -286,13 +289,13 @@ impl SessionStore {
         let _ = fs::copy(&self.file_path, backup);
     }
 
-    fn save(&self) {
+    fn save(&self) -> Result<(), String> {
         // 임시 파일에 다 쓴 뒤 이름을 바꿔 교체한다. 쓰는 도중 앱이 꺼져도 기존 파일은 그대로 남는다.
-        let Ok(data) = serde_json::to_string_pretty(&self) else { return };
+        let data = serde_json::to_string_pretty(&self).map_err(|e| e.to_string())?;
         let tmp = self.file_path.with_extension("json.tmp");
-        if write_private(&tmp, data.as_bytes()).is_ok() {
-            let _ = fs::rename(&tmp, &self.file_path);
-        }
+        write_private(&tmp, data.as_bytes())
+            .and_then(|_| fs::rename(&tmp, &self.file_path))
+            .map_err(|e| format!("Failed to save sessions: {}", e))
     }
 
     pub fn get_all(&self) -> Vec<Session> {
@@ -301,7 +304,7 @@ impl SessionStore {
         sessions
     }
 
-    pub fn add(&mut self, mut session: Session) -> Session {
+    pub fn add(&mut self, mut session: Session) -> Result<Session, String> {
         if session.id.is_empty() {
             session.id = Uuid::new_v4().to_string();
         }
@@ -311,16 +314,16 @@ impl SessionStore {
             session.order = max_order + 1;
         }
         self.sessions.insert(session.id.clone(), session.clone());
-        self.save();
-        session
+        self.save()?;
+        Ok(session)
     }
 
-    pub fn remove(&mut self, id: &str) -> bool {
+    pub fn remove(&mut self, id: &str) -> Result<bool, String> {
         let removed = self.sessions.remove(id).is_some();
         if removed {
-            self.save();
+            self.save()?;
         }
-        removed
+        Ok(removed)
     }
 
     pub fn get_session(&self, id: &str) -> Option<Session> {
@@ -332,18 +335,18 @@ impl SessionStore {
         self.folders.values().cloned().collect()
     }
 
-    pub fn save_folder(&mut self, mut folder: Folder) -> Folder {
+    pub fn save_folder(&mut self, mut folder: Folder) -> Result<Folder, String> {
         if folder.id.is_empty() {
             folder.id = Uuid::new_v4().to_string();
         }
         self.folders.insert(folder.id.clone(), folder.clone());
-        self.save();
-        folder
+        self.save()?;
+        Ok(folder)
     }
 
     /// 폴더 삭제: 안에 있던 세션과 하위 폴더는 삭제한 폴더의 상위 폴더로 옮긴다
-    pub fn delete_folder(&mut self, id: &str) -> bool {
-        let Some(removed) = self.folders.remove(id) else { return false };
+    pub fn delete_folder(&mut self, id: &str) -> Result<bool, String> {
+        let Some(removed) = self.folders.remove(id) else { return Ok(false) };
         let parent = removed.parent;
         for session in self.sessions.values_mut() {
             if session.folder == id {
@@ -355,8 +358,8 @@ impl SessionStore {
                 folder.parent = parent.clone();
             }
         }
-        self.save();
-        true
+        self.save()?;
+        Ok(true)
     }
 
     // Settings
@@ -364,9 +367,9 @@ impl SessionStore {
         self.settings.clone()
     }
 
-    pub fn save_settings(&mut self, settings: AppSettings) {
+    pub fn save_settings(&mut self, settings: AppSettings) -> Result<(), String> {
         self.settings = settings;
-        self.save();
+        self.save()
     }
 }
 
@@ -381,8 +384,7 @@ pub async fn get_settings(app: tauri::AppHandle) -> Result<AppSettings, String> 
 pub async fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), String> {
     let state = app.state::<crate::AppState>();
     let mut store = state.session_store.lock().await;
-    store.save_settings(settings);
-    Ok(())
+    store.save_settings(settings)
 }
 
 #[tauri::command]
@@ -397,7 +399,7 @@ pub async fn save_session(
     session: Session,
 ) -> Result<Session, String> {
     let mut store = state.session_store.lock().await;
-    Ok(store.add(session))
+    store.add(session)
 }
 
 #[tauri::command]
@@ -406,7 +408,7 @@ pub async fn delete_session(
     id: String,
 ) -> Result<bool, String> {
     let mut store = state.session_store.lock().await;
-    Ok(store.remove(&id))
+    store.remove(&id)
 }
 
 #[tauri::command]
@@ -421,7 +423,7 @@ pub async fn save_folder(
     folder: Folder,
 ) -> Result<Folder, String> {
     let mut store = state.session_store.lock().await;
-    Ok(store.save_folder(folder))
+    store.save_folder(folder)
 }
 
 #[tauri::command]
@@ -430,5 +432,5 @@ pub async fn delete_folder(
     id: String,
 ) -> Result<bool, String> {
     let mut store = state.session_store.lock().await;
-    Ok(store.delete_folder(&id))
+    store.delete_folder(&id)
 }

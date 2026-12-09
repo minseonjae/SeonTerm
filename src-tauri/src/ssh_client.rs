@@ -110,8 +110,18 @@ pub fn trust_host_key(host: String, port: u16) -> Result<(), String> {
     if let Some(line) = changed_line {
         let path = dirs::home_dir().ok_or("No home folder")?.join(".ssh").join("known_hosts");
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        // KeyChanged의 줄 번호는 1부터
-        let kept: Vec<&str> = text.lines().enumerate().filter(|(i, _)| i + 1 != line).map(|(_, l)| l).collect();
+        // KeyChanged의 줄 번호는 1부터이고, russh는 '#' 주석 줄을 세지 않는다 → 같은 규칙으로 센다
+        let mut n = 0;
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                if l.starts_with('#') {
+                    return true;
+                }
+                n += 1;
+                n != line
+            })
+            .collect();
         std::fs::write(&path, kept.join("\n") + "\n").map_err(|e| e.to_string())?;
     }
     learn_known_hosts(&host, port, &key).map_err(|e| format!("Failed to save host key: {}", e))
@@ -178,17 +188,22 @@ pub struct SshConn {
     _jump: Option<client::Handle<CheckingHandler>>,
 }
 
-/// "user@host:port" → (user, host, port)
-fn parse_jump(s: &str, default_user: &str) -> (String, String, u16) {
+/// "user@host:port" → (user, host, port). 괄호 없는 IPv6("::1")는 포트 없이 본다.
+/// 여러 단계("a,b")는 터미널(-J)에서만 되고 여기서는 지원하지 않는다.
+fn parse_jump(s: &str, default_user: &str) -> anyhow::Result<(String, String, u16)> {
+    if s.contains(',') {
+        anyhow::bail!("Multi-hop jump hosts are only supported in the terminal");
+    }
     let (user, rest) = match s.rsplit_once('@') {
         Some((u, r)) => (u.to_string(), r.to_string()),
         None => (default_user.to_string(), s.to_string()),
     };
+    let bare_ipv6 = !rest.starts_with('[') && rest.matches(':').count() > 1;
     let (host, port) = match rest.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
+        Some((h, p)) if !bare_ipv6 && p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
         _ => (rest, 22),
     };
-    (user, host.trim_matches(|c| c == '[' || c == ']').to_string(), port)
+    Ok((user, host.trim_matches(|c| c == '[' || c == ']').to_string(), port))
 }
 
 /// "~/..." 경로를 홈 폴더 기준으로 바꾼다. 시스템 ssh는 알아서 하지만 russh는 하지 않아서
@@ -282,7 +297,7 @@ pub async fn connect(o: &ConnectOpts, policy: HostKeyPolicy) -> Result<SshConn, 
     }
 
     // 점프 호스트 경유: 점프 서버 접속·인증 → 대상 서버로 터널 → 그 위에서 SSH
-    let (ju, jh, jp) = parse_jump(o.jump_host.trim(), &o.username);
+    let (ju, jh, jp) = parse_jump(o.jump_host.trim(), &o.username).map_err(|e| e.to_string())?;
     let mut jump = open(&jh, jp, policy).await?;
     let jpw = if o.jump_password.is_empty() { &o.password } else { &o.jump_password };
     authenticate(&mut jump, &ju, jpw, &o.key_path)

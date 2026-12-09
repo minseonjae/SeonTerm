@@ -49,6 +49,13 @@
     if (/^[0-7]{3}$/.test(v) && octal.length === 3) mode = (mode & 0o7000) | parseInt(v, 8);
     else if (/^[0-7]{4}$/.test(v)) mode = parseInt(v, 8);
   }
+
+  // 입력을 마치면(Enter·포커스 이동) 3자리 값도 반영하고, 실제 적용될 값을 다시 보여 준다
+  // (4755가 보이던 칸을 755로 고쳐도 반영되지 않아 화면과 실제 값이 달라지던 문제)
+  function commitOctal(el: HTMLInputElement) {
+    if (/^[0-7]{3}$/.test(el.value)) mode = (mode & 0o7000) | parseInt(el.value, 8);
+    el.value = octal;
+  }
 </script>
 
 <Modal title={t('sftp.chmodTitle', { name })} width={360} {onclose}>
@@ -70,7 +77,12 @@
   </table>
   <label class="oct">
     <span>{t('sftp.octal')}</span>
-    <input value={octal} maxlength="4" oninput={(e) => setOctal((e.target as HTMLInputElement).value)} />
+    <input
+      value={octal}
+      maxlength="4"
+      oninput={(e) => setOctal((e.target as HTMLInputElement).value)}
+      onchange={(e) => commitOctal(e.target as HTMLInputElement)}
+    />
   </label>
 
   {#snippet footer()}

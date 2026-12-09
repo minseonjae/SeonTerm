@@ -275,7 +275,9 @@ fn safe_local_name(name: &str) -> Result<&str, String> {
 }
 
 /// 원격 경로 아래 모든 파일을 (원격 경로, 상대 경로, 크기)로, 폴더를 상대 경로로 모은다
-async fn walk_remote(sftp: &SftpSession, root: &str) -> Result<(Vec<(String, String, u64)>, Vec<String>), String> {
+/// `check_names`: 받기처럼 로컬에 파일을 만들 때만 서버가 준 이름을 검사한다 (삭제에는 필요 없음)
+/// 하위의 심볼릭 링크는 따라가지 않는다: 삭제는 링크만 지우고, 받기는 폴더를 가리키는 링크를 건너뛴다.
+async fn walk_remote(sftp: &SftpSession, root: &str, check_names: bool) -> Result<(Vec<(String, String, u64)>, Vec<String>), String> {
     let mut files = Vec::new();
     let mut dirs = vec![String::new()];
     let mut stack = vec![(root.to_string(), String::new())];
@@ -286,9 +288,17 @@ async fn walk_remote(sftp: &SftpSession, root: &str) -> Result<(Vec<(String, Str
             if name == "." || name == ".." {
                 continue;
             }
-            safe_local_name(&name)?;
+            if check_names {
+                safe_local_name(&name)?;
+            }
             let full = join(&dir, &name);
             let rel_path = if rel.is_empty() { name.clone() } else { format!("{}/{}", rel, name) };
+            // 받기: 폴더를 가리키는 링크는 파일처럼 열면 실패하므로 건너뛴다
+            if check_names && e.file_type().is_symlink() {
+                if matches!(sftp.metadata(&full).await, Ok(m) if m.is_dir()) {
+                    continue;
+                }
+            }
             if e.file_type().is_dir() {
                 dirs.push(rel_path.clone());
                 stack.push((full, rel_path));
@@ -376,7 +386,7 @@ pub async fn sftp_download(
         }
         if item.is_dir {
             let base = std::path::Path::new(local_dir.as_deref().ok_or("No target folder")?).join(&name);
-            let (files, dirs) = walk_remote(&sftp, &item.path).await?;
+            let (files, dirs) = walk_remote(&sftp, &item.path, true).await?;
             make_dirs.extend(dirs.iter().map(|d| base.join(d)));
             jobs.extend(files.into_iter().map(|(r, rel, size)| (r, base.join(rel), size)));
         } else {
@@ -486,8 +496,10 @@ pub async fn sftp_upload(
 pub async fn sftp_delete(state: tauri::State<'_, AppState>, session_id: String, path: String, is_dir: bool) -> Result<bool, String> {
     let sftp = session(&state, &session_id).await?;
     let r: Result<(), String> = async {
-        if is_dir {
-            let (files, mut dirs) = walk_remote(&sftp, &path).await?;
+        // 폴더를 가리키는 링크는 목록에 폴더로 보이지만, 링크만 지워야 한다 (대상 내용은 건드리지 않음)
+        let is_link = sftp.symlink_metadata(&path).await.map(|m| m.is_symlink()).unwrap_or(false);
+        if is_dir && !is_link {
+            let (files, mut dirs) = walk_remote(&sftp, &path, false).await?;
             for (f, _, _) in files {
                 sftp.remove_file(&f).await.map_err(|e| err(&format!("Failed to delete {}", f), e))?;
             }
@@ -569,8 +581,20 @@ fn format_permissions(mode: u32) -> String {
     let chars = ['r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x'];
     let mut s = String::with_capacity(10);
     s.push(kind);
-    for (b, c) in bits.iter().zip(chars.iter()) {
-        s.push(if mode & b != 0 { *c } else { '-' });
+    for (i, (b, c)) in bits.iter().zip(chars.iter()).enumerate() {
+        // 실행 자리(2, 5, 8번째)는 setuid·setgid·sticky가 있으면 s/S, t/T로 표시
+        let special = match i {
+            2 => mode & 0o4000 != 0,
+            5 => mode & 0o2000 != 0,
+            8 => mode & 0o1000 != 0,
+            _ => false,
+        };
+        let x = mode & b != 0;
+        s.push(match (special, i) {
+            (true, 8) => if x { 't' } else { 'T' },
+            (true, _) => if x { 's' } else { 'S' },
+            _ => if x { *c } else { '-' },
+        });
     }
     s
 }
