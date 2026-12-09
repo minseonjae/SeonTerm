@@ -147,7 +147,7 @@
       {
         label: t('menu.duplicate'),
         icon: 'ti-copy',
-        action: () => app.saveSession({ ...s, id: '', name: `${s.name} (copy)`, order: app.sessions.length + 1 }),
+        action: () => app.saveSession({ ...s, id: '', name: `${s.name} (copy)`, order: 0 }),
       },
       { divider: true },
     ];

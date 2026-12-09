@@ -180,6 +180,8 @@ pub async fn spawn_pty(
         std::thread::spawn(move || {
             let _ = child.wait();
             info!("PTY process for {} exited", sid);
+            // 읽기 스레드·로그 작업에 남은 마지막 출력("logout" 등)이 로그에 쓰일 시간을 준다
+            std::thread::sleep(std::time::Duration::from_millis(300));
             let app2 = app.clone();
             let sid2 = sid.clone();
             tauri::async_runtime::block_on(async move {

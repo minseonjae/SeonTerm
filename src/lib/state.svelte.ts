@@ -174,16 +174,18 @@ class AppStore {
     } catch {
       return;
     }
-    let activeIdx = -1;
-    list.forEach((item, i) => {
-      if (item.active) activeIdx = i;
+    // 저장 목록의 순번이 아니라 실제로 열린 탭으로 기억한다 (삭제된 세션을 건너뛰면 순번이 밀림)
+    let activeTab: string | null = null;
+    list.forEach((item) => {
+      const before = this.tabs.length;
       if (item.kind === 'local') this.openLocal();
       else if (item.sessionId) {
         const s = this.sessions.find((x) => x.id === item.sessionId);
         if (s) this.openSession(s);
       } else if (item.quick) this.openSession(item.quick);
+      if (item.active && this.tabs.length > before) activeTab = this.tabs[this.tabs.length - 1].id;
     });
-    if (activeIdx >= 0 && this.tabs[activeIdx]) this.activeId = this.tabs[activeIdx].id;
+    if (activeTab) this.activeId = activeTab;
   }
 
   // ── 글자 크기 (Ctrl+휠 / Ctrl+= / Ctrl+-) ─────────
@@ -349,6 +351,7 @@ class AppStore {
   }
 
   closeOthers(tabId: string) {
+    for (const t of this.tabs) if (t.id !== tabId) delete this.monitor[t.id];
     this.tabs = this.tabs.filter((t) => t.id === tabId);
     this.activeId = tabId;
   }

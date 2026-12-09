@@ -9,6 +9,7 @@
   } from '@tauri-apps/api/window';
   import { app, localStore } from './lib/state.svelte';
   import { matchAction } from './lib/shortcuts';
+  import { modalOpen } from './components/Modal.svelte';
   import { resolveTheme } from './lib/theme';
   import MultiPasteDialog from './components/MultiPasteDialog.svelte';
   import BulkCreateDialog from './components/BulkCreateDialog.svelte';
@@ -66,27 +67,30 @@
     try {
       // 창이 놓인 모니터의 작업 영역(메뉴 막대·Dock·작업 표시줄 제외)을 논리 크기로 구한다
       const mon = await currentMonitor();
-      const area = mon
-        ? mon.workArea.size.toLogical(mon.scaleFactor)
-        : { width: window.screen.availWidth, height: window.screen.availHeight };
       // 화면보다 큰 창이 되지 않게 줄인다 (창 테두리·제목 표시줄 여유 40px)
-      const fit = (w: number, h: number) =>
-        new LogicalSize(Math.min(w, area.width), Math.min(h, area.height - 40));
+      // 기준은 창이 놓일 모니터의 작업 영역(메뉴 막대·Dock·작업 표시줄 제외)
+      const fitTo = (m: typeof mon) => {
+        const area = m
+          ? m.workArea.size.toLogical(m.scaleFactor)
+          : { width: window.screen.availWidth, height: window.screen.availHeight };
+        return (w: number, h: number) => new LogicalSize(Math.min(w, area.width), Math.min(h, area.height - 40));
+      };
 
       // v2: 크기를 논리 크기로 저장 (예전 물리 크기 저장값은 Retina↔일반 모니터에서 크기가 틀어져 버림)
       const saved = JSON.parse(localStore.get('window') || 'null');
       if (saved?.v === 2 && saved.w > 400 && saved.h > 300) {
-        await win.setSize(fit(saved.w, saved.h));
         // 저장된 위치가 지금 연결된 모니터 안에 있을 때만 옮긴다 (모니터를 뺀 경우 대비)
         const monitors = await availableMonitors();
-        const inside = monitors.some(
+        const target = monitors.find(
           (m) =>
             saved.x + 50 >= m.position.x &&
             saved.y + 20 >= m.position.y &&
             saved.x + 50 <= m.position.x + m.size.width &&
             saved.y + 20 <= m.position.y + m.size.height,
         );
-        if (inside) await win.setPosition(new PhysicalPosition(saved.x, saved.y));
+        // 크기는 옮겨 갈 모니터 기준으로 맞춘다 (시작 모니터가 더 작으면 잘린 크기가 저장돼 버리던 문제)
+        await win.setSize(fitTo(target ?? mon)(saved.w, saved.h));
+        if (target) await win.setPosition(new PhysicalPosition(saved.x, saved.y));
         else await win.center();
         if (saved.max) await win.maximize();
       } else {
@@ -95,8 +99,10 @@
         const ws = document.querySelector('.workspace');
         const chromeW = ws ? window.innerWidth - ws.clientWidth : sidebarWidth;
         const chromeH = ws ? window.innerHeight - ws.clientHeight : 120;
-        await win.setSize(fit(FIRST_WORKSPACE.w + chromeW, FIRST_WORKSPACE.h + chromeH));
+        await win.setSize(fitTo(mon)(FIRST_WORKSPACE.w + chromeW, FIRST_WORKSPACE.h + chromeH));
         await win.center();
+        // 첫 실행 뒤 최대화한 채로 껐으면 크기 기록 없이 최대화만 저장돼 있다
+        if (saved?.max) await win.maximize();
       }
     } catch {
       /* 복원 실패 시 tauri.conf.json의 기본 크기로 둔다 */
@@ -110,6 +116,8 @@
       clearTimeout(timer);
       timer = setTimeout(async () => {
         try {
+          // 최소화 중에는 크기 0×0, 위치 -32000(Windows)이 들어오므로 저장하지 않는다
+          if (await win.isMinimized()) return;
           const max = await win.isMaximized();
           const prev = JSON.parse(localStore.get('window') || '{}');
           if (max) {
@@ -117,6 +125,7 @@
           } else {
             const pos = await win.outerPosition();
             const size = (await win.innerSize()).toLogical(await win.scaleFactor());
+            if (size.width <= 400 || size.height <= 300) return;
             localStore.set(
               'window',
               JSON.stringify({ v: 2, x: pos.x, y: pos.y, w: Math.round(size.width), h: Math.round(size.height), max: false }),
@@ -135,8 +144,12 @@
   function onKeydown(e: KeyboardEvent) {
     // 단축키 입력 칸에서는 가로채지 않는다
     if ((e.target as HTMLElement)?.dataset?.shortcutInput) return;
+    // 한글 조합 중에는 단축키로 보지 않는다
+    if (e.isComposing) return;
     const action = matchAction(e, app.settings.shortcuts);
     if (!action) return;
+    // 대화상자가 열려 있으면 화면 확대·축소만 허용 (편집 중인 내용이 사라지거나 뒤의 탭이 닫히지 않게)
+    if (modalOpen() && !action.startsWith('zoom')) return;
     e.preventDefault();
     e.stopPropagation();
     app.runAction(action);

@@ -35,6 +35,7 @@
   });
 
   $effect(() => {
+    void cursor;
     listEl?.querySelector('.item.cur')?.scrollIntoView({ block: 'nearest' });
   });
 

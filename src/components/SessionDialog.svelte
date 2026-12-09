@@ -79,7 +79,7 @@
       username: username.trim(),
       password,
       folder: saveToList ? folder : '',
-      order: init?.order ?? app.sessions.length + 1,
+      order: init?.order ?? 0,
       rdp: { ...rdp, width: Number(rdp.width) || 1600, height: Number(rdp.height) || 900 },
       tmux: type === 'SSH' && tmux,
       key_path: type === 'SSH' || type === 'SFTP' ? keyPath.trim() : '',

@@ -75,16 +75,23 @@
     }
   }
 
-  // 로컬 클립보드 → 서버 (Ctrl/Cmd+V)
-  async function onKeydown(e: KeyboardEvent) {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && rfb) {
-      try {
-        const text = await api.clipboardRead();
-        if (text) rfb.clipboardPasteFrom(text);
-      } catch {
-        /* ignore */
+  // 로컬 클립보드 → 서버. Ctrl+V 키는 바로 서버로 가므로, 화면에 들어오거나 포커스를 받을 때 미리 보내 둔다
+  // (키를 누른 뒤에 보내면 서버가 예전 클립보드를 붙여넣음)
+  let lastClip = '';
+  async function syncClipboard() {
+    if (!rfb) return;
+    try {
+      const text = await api.clipboardRead();
+      if (text && text !== lastClip && rfb) {
+        lastClip = text;
+        rfb.clipboardPasteFrom(text);
       }
+    } catch {
+      /* ignore */
     }
+  }
+  function onKeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') syncClipboard();
   }
 
   onMount(() => {
@@ -110,7 +117,7 @@
   });
 </script>
 
-<div class="vnc" role="presentation" onkeydowncapture={onKeydown}>
+<div class="vnc" role="presentation" onkeydowncapture={onKeydown} onfocusin={syncClipboard} onmouseenter={syncClipboard}>
   <div class="screen" bind:this={screen}></div>
   <ConnOverlay {tab} onretry={connect} />
 </div>

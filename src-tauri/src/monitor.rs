@@ -112,7 +112,7 @@ fn parse_meminfo(meminfo: &str) -> (u64, u64) {
         }
     }
     let total_mb = total_kb / 1024;
-    let used_mb = (total_kb - available_kb) / 1024;
+    let used_mb = total_kb.saturating_sub(available_kb) / 1024;
     (total_mb, used_mb)
 }
 

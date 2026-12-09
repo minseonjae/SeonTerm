@@ -3,7 +3,8 @@
   import { t } from '../lib/i18n';
 
   const tab = $derived(app.activeTab);
-  const stats = $derived(tab ? app.monitor[tab.id] : undefined);
+  // 연결이 끊긴 탭에는 마지막 수치를 남기지 않는다
+  const stats = $derived(tab && tab.status === 'connected' ? app.monitor[tab.id] : undefined);
 
   const statusIcon = { connecting: 'ti-loader-2', connected: 'ti-circle-check', disconnected: 'ti-plug-x', error: 'ti-alert-circle' };
 

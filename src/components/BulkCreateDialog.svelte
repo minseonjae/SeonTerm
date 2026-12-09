@@ -24,8 +24,10 @@
   const MAX = 256;
 
   function parseIp(s: string): number[] | null {
-    const p = s.trim().split('.').map(Number);
-    return p.length === 4 && p.every((n, i) => Number.isInteger(n) && n >= 0 && n <= 255 && s.trim().split('.')[i] !== '') ? p : null;
+    const parts = s.trim().split('.');
+    if (parts.length !== 4 || !parts.every((x) => /^\d{1,3}$/.test(x))) return null;
+    const p = parts.map(Number);
+    return p.every((n) => n <= 255) ? p : null;
   }
   const toInt = (p: number[]) => ((p[0] << 24) >>> 0) + (p[1] << 16) + (p[2] << 8) + p[3];
   const toIp = (n: number) => [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
@@ -81,8 +83,7 @@
     }
     busy = true;
     try {
-      const base = app.sessions.length;
-      for (const [i, x] of preview.list.entries()) {
+      for (const x of preview.list) {
         const s: Session = {
           id: '',
           name: x.name,
@@ -92,7 +93,7 @@
           username: username.trim(),
           password,
           folder,
-          order: base + i + 1,
+          order: 0,
           rdp: { ...DEFAULT_RDP },
           tmux: type === 'SSH' && tmux,
         };

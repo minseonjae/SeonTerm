@@ -1,5 +1,13 @@
+<script lang="ts" module>
+  // 열린 대화상자 순서. Esc는 맨 위 창만 닫고, 대화상자가 열려 있으면 전역 단축키를 막는 데 쓴다
+  const stack: symbol[] = [];
+  export function modalOpen(): boolean {
+    return stack.length > 0;
+  }
+</script>
+
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
 
   let {
     title,
@@ -11,9 +19,24 @@
 
   // 바깥을 눌렀다 뗐을 때만 닫기 (입력창에서 드래그하다 바깥에서 놓는 경우 방지)
   let downOnBackdrop = false;
+
+  const me = Symbol();
+  onMount(() => {
+    stack.push(me);
+    return () => {
+      const i = stack.indexOf(me);
+      if (i >= 0) stack.splice(i, 1);
+    };
+  });
+
+  // 겹친 창(설정 위의 확인창 등)에서는 맨 위 창만 닫고, 한글 조합 중 Esc는 무시한다
+  function onKeydown(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || e.isComposing || stack[stack.length - 1] !== me) return;
+    onclose();
+  }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && onclose()} />
+<svelte:window onkeydown={onKeydown} />
 
 <div
   class="backdrop"
