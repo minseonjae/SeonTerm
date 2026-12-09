@@ -4,6 +4,9 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 
+# 배포 파일 (GitHub Release에 첨부, 저장소에는 올리지 않음)
+deploy/
+
 # 로컬 백업·폴더 공유 충돌본
 _backup_*/
 _legacy_ui_backup/

@@ -1,16 +1,55 @@
+<div align="center">
+
+<img src="docs/icon/seonterm-256.png" width="128" alt="SeonTerm 아이콘">
+
 # SeonTerm
 
-SSH · SFTP · VNC · RDP · 로컬 터미널을 한 화면에서 쓰는 원격 접속 앱입니다. MobaXterm과 비슷하게 동작하며, Windows와 macOS를 지원합니다.
+**SSH · SFTP · VNC · RDP · 로컬 터미널을 한 화면에서 쓰는 원격 접속 앱**
 
-- 세션을 저장해 두고 클릭 한 번으로 접속
-- 탭, 분할 화면, 여러 터미널 동시 입력과 동시 붙여넣기
-- SFTP 파일 전송 (폴더 통째로 보내기, 진행률 표시, 취소)
-- RDP 해상도와 화질 옵션, 텍스트 클립보드 공유
-- 다크/라이트 테마, 한국어/영어
+MobaXterm처럼 세션을 저장해 두고 클릭 한 번으로 접속합니다. Windows와 macOS를 지원합니다.
+
+[![Release](https://img.shields.io/github/v/release/minseonjae/SeonTerm?include_prereleases&label=release)](https://github.com/minseonjae/SeonTerm/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey)
+[![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app)
+[![Svelte 5](https://img.shields.io/badge/Svelte-5-FF3E00?logo=svelte&logoColor=white)](https://svelte.dev)
+[![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org)
+
+<img src="docs/screenshots/welcome.png" width="860" alt="SeonTerm 첫 화면">
+
+</div>
+
+## ✨ 주요 기능
+
+| | 기능 | 설명 |
+|---|---|---|
+| 🖥️ | **SSH 터미널** | 시스템 `ssh` 사용. 키 파일, 점프 호스트, tmux 자동 연결, 저장된 비밀번호 자동 입력 |
+| 📁 | **SFTP** | 폴더 통째로 보내기·받기, 진행률 표시와 취소, 끌어다 놓기 업로드, 권한 변경 |
+| 🪟 | **RDP** | 해상도·화질 옵션, 저대역폭 모드, 텍스트 클립보드 공유, Ctrl+Alt+Del |
+| 🖼️ | **VNC** | noVNC 기반 화면 보기와 클립보드 |
+| 💻 | **로컬 터미널** | 기본 셸(zsh, PowerShell 등)을 탭으로 |
+| 🧩 | **탭과 분할** | 열린 탭을 격자로 나눠 보기, 탭 목록 검색 |
+| 📡 | **동시 입력** | 여러 서버에 같은 명령을 한 번에 입력·붙여넣기, 칸마다 제외 가능 |
+| 🗂️ | **세션 관리** | 폴더 안 폴더, 드래그로 정렬, IP 범위로 일괄 생성, 내보내기·불러오기 |
+| 📊 | **서버 모니터링** | 상태 표시줄에 CPU·메모리·디스크·네트워크 (Linux 서버) |
+| 🎨 | **테마와 언어** | 다크/라이트, 한국어/영어, 단축키 변경, 탭·창 크기 복원 |
+
+## ⬇️ 내려받기
+
+[Releases](https://github.com/minseonjae/SeonTerm/releases) 페이지에서 OS에 맞는 파일을 받습니다.
+
+| OS | 파일 |
+|---|---|
+| macOS (Apple Silicon·Intel) | `SeonTerm_<버전>_universal.dmg` |
+| Windows 10/11 | `SeonTerm_<버전>_x64-setup.exe` |
+
+> 아직 코드 서명을 하지 않아 처음 실행할 때 경고가 뜹니다. macOS는 앱을 우클릭한 뒤 **열기**, Windows는 **추가 정보 → 실행**을 누르세요. 자세한 내용은 [3-4절](#3-4-코드-서명이-없을-때-생기는-일-현재-상태)에 있습니다.
 
 > 빌드 결과물 정리와 앱 데이터 위치는 [docs/BUILD_AND_CLEAN.md](docs/BUILD_AND_CLEAN.md)에 있습니다.
 
 ---
+
+# 🛠️ 직접 빌드하기
 
 ## 1. 준비 (PC마다 한 번)
 
