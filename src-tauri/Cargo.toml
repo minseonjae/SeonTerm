@@ -1,0 +1,67 @@
+[package]
+name = "seonterm"
+version = "0.1.0"
+description = "SeonTerm - Cross-platform remote access client"
+authors = ["seonjae"]
+edition = "2021"
+
+[lib]
+name = "seonterm_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+russh = "0.65"
+russh-sftp = "4"
+uuid = { version = "1", features = ["v4"] }
+dirs = "7"
+log = "0.4"
+anyhow = "1"
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+portable-pty = "0.9"
+# IronRDP: 묶음 패키지(ironrdp) 대신 세부 패키지를 최신 버전끼리 맞춰 쓴다
+ironrdp-connector = "0.12"
+ironrdp-session = "0.13"
+ironrdp-graphics = "0.11"
+ironrdp-input = "0.9"
+ironrdp-pdu = "0.11"
+ironrdp-blocking = "0.12"
+ironrdp-cliprdr = "0.9"
+ironrdp-core = "0.3"
+tokio-rustls = { version = "0.26", features = ["ring"] }
+rustls = { version = "0.23", features = ["std", "ring"] }
+sha2 = "0.11"
+arboard = { version = "3", default-features = false }
+x509-cert = "0.3"
+sspi = { version = "0.23", features = ["network_client"] }
+
+# 개발 빌드에서는 RDP 화면 처리·암호화처럼 무거운 라이브러리만 최적화 (전체를 최적화하면 재빌드가 매우 무거움)
+[profile.dev.package.ironrdp-graphics]
+opt-level = 3
+[profile.dev.package.ironrdp-session]
+opt-level = 3
+[profile.dev.package.ironrdp-pdu]
+opt-level = 3
+[profile.dev.package.ring]
+opt-level = 3
+[profile.dev.package.rustls]
+opt-level = 3
+# 앱 코드(RDP 화면 복사 루프 등)는 가볍게 최적화
+[profile.dev.package.seonterm]
+opt-level = 1
+
+# 배포 빌드: 라이브러리 경계를 넘어 최적화(LTO)하고 디버그 기호를 빼서 더 작고 빠르게
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

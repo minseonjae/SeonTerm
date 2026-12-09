@@ -1,0 +1,185 @@
+// Rust(Tauri) 명령 호출을 한곳에 모은 래퍼
+import { Channel, invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { AppSettings, FileEntry, Folder, MonitorData, RdpOptions, Session, ShellInfo } from './types';
+
+// ── 세션 / 폴더 / 설정 ─────────────────────────────
+export const getSessions = () => invoke<Session[]>('get_sessions');
+export const saveSession = (session: Session) => invoke<Session>('save_session', { session });
+export const deleteSession = (id: string) => invoke<boolean>('delete_session', { id });
+export const getFolders = () => invoke<Folder[]>('get_folders');
+export const saveFolder = (folder: Folder) => invoke<Folder>('save_folder', { folder });
+export const deleteFolder = (id: string) => invoke<boolean>('delete_folder', { id });
+export const getSettings = () => invoke<AppSettings>('get_settings');
+export const saveSettings = (settings: AppSettings) => invoke<void>('save_settings', { settings });
+
+// ── SSH 접속 정보 (SFTP·모니터링용, Rust ssh_client::ConnectOpts) ──
+export interface ConnectOpts {
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  key_path: string;
+  jump_host: string;
+  jump_password: string;
+}
+
+export function connectOpts(s: Session, username: string, password: string): ConnectOpts {
+  return {
+    host: s.host,
+    port: s.port,
+    username,
+    password,
+    key_path: s.key_path ?? '',
+    jump_host: s.jump_host ?? '',
+    jump_password: s.jump_password ?? '',
+  };
+}
+
+/** 서버 신원 확인 오류: "HOSTKEY_UNKNOWN|host|port|fingerprint" / "HOSTKEY_CHANGED|..." */
+export function parseHostKeyError(e: unknown): { changed: boolean; host: string; port: number; fp: string } | null {
+  const m = String(e).match(/HOSTKEY_(UNKNOWN|CHANGED)\|([^|]+)\|(\d+)\|(\S+)/);
+  return m ? { changed: m[1] === 'CHANGED', host: m[2], port: Number(m[3]), fp: m[4] } : null;
+}
+/** 사용자가 승인한 서버 키를 ~/.ssh/known_hosts에 등록 */
+export const trustHostKey = (host: string, port: number) => invoke<void>('trust_host_key', { host, port });
+
+// ── 터미널 (로컬 셸 / 시스템 ssh) ─────────────────
+export const defaultShell = () => invoke<ShellInfo>('default_shell');
+
+/** PTY 실행. 출력은 onOutput으로 원본 바이트 그대로 받는다 (Tauri Channel) */
+export function spawnPty(
+  opts: {
+    sessionId: string;
+    command: string;
+    args: string[];
+    rows: number;
+    cols: number;
+    sessionName?: string;
+    host?: string;
+    username?: string;
+    port?: number;
+  },
+  onOutput: (data: Uint8Array) => void,
+) {
+  const output = new Channel<ArrayBuffer>();
+  output.onmessage = (buf) => onOutput(new Uint8Array(buf));
+  return invoke<void>('spawn_pty', { ...opts, output });
+}
+
+const encoder = new TextEncoder();
+export const writePty = (sessionId: string, data: string) =>
+  invoke<void>('write_pty', { sessionId, data: Array.from(encoder.encode(data)) });
+export const resizePty = (sessionId: string, rows: number, cols: number) =>
+  invoke<void>('resize_pty', { sessionId, rows, cols });
+export const closePty = (sessionId: string) => invoke<void>('close_pty', { sessionId });
+export const enableLogWriting = (sessionId: string) =>
+  invoke<void>('enable_ssh_log_writing', { sessionId });
+
+export const onPtyExit = (sessionId: string, cb: () => void): Promise<UnlistenFn> =>
+  listen<void>(`pty-exit-${sessionId}`, () => cb());
+
+// ── SFTP ───────────────────────────────────────────
+/** 반환값: 시작 폴더(원격 홈 디렉터리) */
+export const connectSftp = (sessionId: string, opts: ConnectOpts) => invoke<string>('connect_sftp', { sessionId, opts });
+export interface SftpProgress {
+  session_id: string;
+  transfer_id: string;
+  /** 지금 전송 중인 파일 */
+  name: string;
+  /** 전체 바이트 기준 */
+  done: number;
+  total: number;
+  files_done: number;
+  files_total: number;
+  upload: boolean;
+}
+export interface TransferResult {
+  files: number;
+  bytes: number;
+}
+export const onSftpProgress = (cb: (p: SftpProgress) => void) =>
+  listen<SftpProgress>('sftp-progress', (e) => cb(e.payload));
+/** 연결이 끊겨 다시 접속해야 하는 오류인지 (Rust sftp.rs의 접두어) */
+export const isSftpLost = (e: unknown) => String(e).includes('SFTP_DISCONNECTED');
+export const sftpListDir = (sessionId: string, path: string) =>
+  invoke<FileEntry[]>('sftp_list_dir', { sessionId, path });
+/** 원격 파일·폴더 받기. 파일 하나면 localFile(다른 이름으로 저장), 그 외 localDir 아래로 */
+export const sftpDownload = (opts: {
+  sessionId: string;
+  transferId: string;
+  items: { path: string; is_dir: boolean }[];
+  localDir?: string;
+  localFile?: string;
+}) => invoke<TransferResult>('sftp_download', opts);
+/** 로컬 파일·폴더를 원격 폴더로 올리기 (폴더는 통째로) */
+export const sftpUpload = (sessionId: string, transferId: string, localPaths: string[], remoteDir: string) =>
+  invoke<TransferResult>('sftp_upload', { sessionId, transferId, localPaths, remoteDir });
+export const sftpCancel = (transferId: string) => invoke<void>('sftp_cancel', { transferId });
+export const sftpChmod = (sessionId: string, path: string, mode: number) =>
+  invoke<boolean>('sftp_chmod', { sessionId, path, mode });
+export const isCancelled = (e: unknown) => String(e).includes('CANCELLED');
+export const sftpDelete = (sessionId: string, path: string, isDir: boolean) =>
+  invoke<boolean>('sftp_delete', { sessionId, path, isDir });
+export const sftpMkdir = (sessionId: string, path: string) => invoke<boolean>('sftp_mkdir', { sessionId, path });
+export const sftpRename = (sessionId: string, oldPath: string, newPath: string) =>
+  invoke<boolean>('sftp_rename', { sessionId, oldPath, newPath });
+export const disconnectSftp = (sessionId: string) => invoke<void>('disconnect_sftp', { sessionId });
+
+// ── VNC / RDP ─────────────────────────────────────
+/** RDP·VNC 중계용 로컬 WebSocket 접속 정보. 주소는 wsUrl()로 만든다 (토큰이 맞아야 Rust가 받아 줌) */
+export interface WsEndpoint {
+  port: number;
+  token: string;
+}
+export const wsUrl = (e: WsEndpoint) => `ws://127.0.0.1:${e.port}/${e.token}`;
+
+export const startVncProxy = (sessionId: string, host: string, port: number) =>
+  invoke<WsEndpoint>('start_vnc_proxy', { sessionId, host, port });
+export const stopVncProxy = (sessionId: string) => invoke<void>('stop_vnc_proxy', { sessionId });
+/** 반환값: 화면 데이터를 받을 로컬 WebSocket 접속 정보 */
+export const startRdpSession = (opts: {
+  targetHost: string;
+  targetPort: number;
+  username: string;
+  password: string;
+  width: number;
+  height: number;
+  options: RdpOptions;
+}) => invoke<WsEndpoint>('start_rdp_session', opts);
+
+// ── 서버 모니터링 (Linux /proc 기반) ──────────────
+export const startMonitor = (sessionId: string, opts: ConnectOpts) => invoke<boolean>('start_monitor', { sessionId, opts });
+export const stopMonitor = (sessionId: string) => invoke<void>('stop_monitor', { sessionId });
+export const onMonitorData = (cb: (d: MonitorData) => void) =>
+  listen<MonitorData>('monitor-data', (e) => cb(e.payload));
+
+// ── 세션 내보내기 / 불러오기 ──────────────────────
+export interface ImportResult {
+  added: number;
+  skipped: number;
+  invalid: number;
+  folders_added: number;
+}
+/** 반환값: 내보낸 세션 수 */
+export const exportSessions = (path: string, includePasswords: boolean) =>
+  invoke<number>('export_sessions', { path, includePasswords });
+export const importSessions = (path: string) => invoke<ImportResult>('import_sessions', { path });
+
+// ── 기타 ──────────────────────────────────────────
+export const openLogDirectory = (kind: 'ssh' | 'sftp') => invoke<string>('open_log_directory', { kind });
+export const openNotices = () => invoke<void>('open_notices');
+export const trustRdpCert = (host: string, port: number) => invoke<void>('trust_rdp_cert', { host, port });
+/** RDP 인증서 확인 오류: "RDPCERT_UNKNOWN|host|port|fingerprint" / "RDPCERT_CHANGED|..." */
+export function parseRdpCertError(e: unknown): { changed: boolean; host: string; port: number; fp: string } | null {
+  const m = String(e).match(/RDPCERT_(UNKNOWN|CHANGED)\|([^|]+)\|(\d+)\|([0-9A-F:]+)/);
+  return m ? { changed: m[1] === 'CHANGED', host: m[2], port: Number(m[3]), fp: m[4] } : null;
+}
+
+// ── 클립보드 (웹뷰 권한 창 없이 Rust에서 직접) ──────
+export const clipboardRead = () => invoke<string>('clipboard_read');
+export const clipboardWrite = (text: string) => invoke<void>('clipboard_write', { text });
+
+// ── 접속 전 확인 ──────────────────────────────────
+/** 서버 포트에 TCP 연결이 되는지 확인 (안 되면 오류 문자열로 reject) */
+export const checkTcp = (host: string, port: number) => invoke<void>('check_tcp', { host, port });

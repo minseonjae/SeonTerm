@@ -1,0 +1,434 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use tauri::Manager;
+use uuid::Uuid;
+
+use crate::AppState;
+
+/// 앱 설정 폴더 (<OS 설정 폴더>/seonterm).
+/// 예전 이름(sunjterm) 폴더만 있으면 그 안의 파일을 새 폴더로 한 번 복사해 온다.
+/// 파일을 쓴다. macOS·Linux에서는 본인만 읽을 수 있게(0600) 만든다 (비밀번호가 들어 있을 수 있음)
+pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        f.write_all(data)?;
+        f.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, data)
+    }
+}
+
+pub fn app_config_dir() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("seonterm");
+    let legacy = base.join("sunjterm");
+    if !dir.exists() && legacy.is_dir() {
+        if fs::create_dir_all(&dir).is_ok() {
+            if let Ok(entries) = fs::read_dir(&legacy) {
+                for e in entries.flatten() {
+                    if e.path().is_file() {
+                        let _ = fs::copy(e.path(), dir.join(e.file_name()));
+                    }
+                }
+            }
+        }
+    }
+    fs::create_dir_all(&dir).ok();
+    dir
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub name: String,
+    pub session_type: SessionType,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub order: u32,
+    /// RDP 세션 전용 설정 (다른 종류에서는 무시)
+    #[serde(default)]
+    pub rdp: RdpOptions,
+    /// SSH: 접속하면 서버의 tmux 세션에 붙기 (끊겨도 서버에서 작업 유지)
+    #[serde(default)]
+    pub tmux: bool,
+    /// tmux 세션 이름 (비우면 "seonterm")
+    #[serde(default)]
+    pub tmux_session: String,
+    /// 개인 키 파일 경로 (비우면 비밀번호 인증)
+    #[serde(default)]
+    pub key_path: String,
+    /// 점프 호스트 "user@host:port" (비우면 직접 접속)
+    #[serde(default)]
+    pub jump_host: String,
+    /// 점프 호스트 비밀번호 (SFTP·모니터링용, 비우면 세션 비밀번호 사용)
+    #[serde(default)]
+    pub jump_password: String,
+}
+
+/// RDP 접속 옵션. 예전 세션 파일에는 없으므로 모든 필드에 기본값이 있다.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RdpOptions {
+    /// "fit"(창 크기에 맞춤) 또는 "1280x720" 같은 고정 해상도, "custom"
+    pub resolution: String,
+    pub width: u16,
+    pub height: u16,
+    /// Windows 도메인 (AD 계정)
+    pub domain: String,
+    pub wallpaper: bool,
+    pub themes: bool,
+    pub animations: bool,
+    pub font_smoothing: bool,
+    /// 느린 회선용: 손실 압축 허용 (화질 조금 낮추고 전송량 줄임)
+    pub low_bandwidth: bool,
+}
+
+impl Default for RdpOptions {
+    fn default() -> Self {
+        Self {
+            resolution: "fit".into(),
+            width: 1600,
+            height: 900,
+            domain: String::new(),
+            wallpaper: false,
+            themes: true,
+            animations: false,
+            font_smoothing: true,
+            low_bandwidth: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    /// 상위 폴더 id (비어 있으면 최상위)
+    #[serde(default)]
+    pub parent: String,
+    /// 같은 상위 폴더 안에서의 표시 순서 (0이면 이름순으로 뒤에)
+    #[serde(default)]
+    pub order: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub font_family: String,
+    pub font_size: u8,
+    #[serde(default)]
+    pub enable_ssh_log: bool,
+    #[serde(default)]
+    pub ssh_log_directory: String,
+    #[serde(default)]
+    pub enable_sftp_log: bool,
+    #[serde(default)]
+    pub sftp_log_directory: String,
+    #[serde(default)]
+    pub ssh_log_filename_format: String,
+    #[serde(default)]
+    pub sftp_log_filename_format: String,
+    #[serde(default = "default_language")]
+    pub language: String,
+    /// 터미널 출력의 ERROR/WARN/OK 등 키워드 색 강조
+    #[serde(default)]
+    pub highlight_keywords: bool,
+    /// 다음 실행 때 열려 있던 탭 다시 열기
+    #[serde(default = "default_true")]
+    pub restore_tabs: bool,
+    /// "dark" | "light" | "system"
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// 사용자 지정 단축키 (동작 이름 → "Ctrl+Shift+N" 형식). 없으면 기본값
+    #[serde(default)]
+    pub shortcuts: std::collections::BTreeMap<String, String>,
+}
+
+fn default_language() -> String {
+    "ko".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            font_family: "'JetBrains Mono', monospace".to_string(),
+            font_size: 14,
+            enable_ssh_log: false,
+            ssh_log_directory: "".to_string(),
+            enable_sftp_log: false,
+            sftp_log_directory: "".to_string(),
+            ssh_log_filename_format: "{T}_{A}_{U}_{Y}-{M}-{D}_{H}-{m}-{s}".to_string(),
+            sftp_log_filename_format: "{T}_{A}_{U}_{Y}-{M}-{D}_{H}-{m}-{s}".to_string(),
+            language: "ko".to_string(),
+            highlight_keywords: false,
+            restore_tabs: true,
+            theme: default_theme(),
+            shortcuts: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub enum SessionType {
+    #[default]
+    SSH,
+    SFTP,
+    VNC,
+    RDP,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionStore {
+    sessions: HashMap<String, Session>,
+    #[serde(default)]
+    folders: HashMap<String, Folder>,
+    #[serde(default)]
+    pub settings: AppSettings,
+    #[serde(skip)]
+    file_path: PathBuf,
+}
+
+impl SessionStore {
+    pub fn new() -> Self {
+        let file_path = Self::get_config_path();
+        let mut store = SessionStore {
+            sessions: HashMap::new(),
+            folders: HashMap::new(),
+            settings: AppSettings::default(),
+            file_path: file_path.clone(),
+        };
+        store.load();
+        store
+    }
+
+    fn get_config_path() -> PathBuf {
+        app_config_dir().join("sessions.json")
+    }
+
+    fn load(&mut self) {
+        if !self.file_path.exists() {
+            return;
+        }
+        let Ok(data) = fs::read_to_string(&self.file_path) else {
+            self.backup_broken_file();
+            return;
+        };
+        let Ok(store) = serde_json::from_str::<serde_json::Value>(&data) else {
+            // JSON 자체가 깨졌으면(저장 도중 꺼짐 등) 원본을 백업해 두고 빈 상태로 시작한다.
+            // 백업이 있으므로 다음 저장이 원본을 덮어써도 데이터가 사라지지 않는다.
+            self.backup_broken_file();
+            return;
+        };
+        let mut broken = false;
+
+        // 항목을 하나씩 읽는다. 하나가 깨졌다고 전체를 버리지 않는다
+        // (예전에는 세션 하나만 잘못돼도 목록 전체가 빈 것으로 읽힌 뒤 그대로 저장돼 모두 사라졌음)
+        fn read_map<T: serde::de::DeserializeOwned>(v: Option<&serde_json::Value>, broken: &mut bool) -> HashMap<String, T> {
+            let mut out = HashMap::new();
+            if let Some(obj) = v.and_then(|v| v.as_object()) {
+                for (k, item) in obj {
+                    match serde_json::from_value::<T>(item.clone()) {
+                        Ok(x) => {
+                            out.insert(k.clone(), x);
+                        }
+                        Err(_) => *broken = true,
+                    }
+                }
+            }
+            out
+        }
+
+        if store.get("sessions").is_some_and(|s| s.is_object()) {
+            self.sessions = read_map(store.get("sessions"), &mut broken);
+        } else {
+            // 폴더·설정이 없던 옛 형식: 최상위가 바로 세션 목록
+            self.sessions = read_map(Some(&store), &mut broken);
+        }
+        self.folders = read_map(store.get("folders"), &mut broken);
+        if let Some(settings) = store.get("settings") {
+            match serde_json::from_value(settings.clone()) {
+                Ok(x) => self.settings = x,
+                Err(_) => broken = true,
+            }
+        }
+        if broken {
+            self.backup_broken_file();
+        }
+    }
+
+    /// 읽지 못한 내용이 있는 sessions.json을 "sessions.json.broken-<시각>"으로 복사해 둔다
+    fn backup_broken_file(&self) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup = self.file_path.with_file_name(format!("sessions.json.broken-{secs}"));
+        let _ = fs::copy(&self.file_path, backup);
+    }
+
+    fn save(&self) {
+        // 임시 파일에 다 쓴 뒤 이름을 바꿔 교체한다. 쓰는 도중 앱이 꺼져도 기존 파일은 그대로 남는다.
+        let Ok(data) = serde_json::to_string_pretty(&self) else { return };
+        let tmp = self.file_path.with_extension("json.tmp");
+        if write_private(&tmp, data.as_bytes()).is_ok() {
+            let _ = fs::rename(&tmp, &self.file_path);
+        }
+    }
+
+    pub fn get_all(&self) -> Vec<Session> {
+        let mut sessions: Vec<Session> = self.sessions.values().cloned().collect();
+        sessions.sort_by_key(|s| s.order);
+        sessions
+    }
+
+    pub fn add(&mut self, mut session: Session) -> Session {
+        if session.id.is_empty() {
+            session.id = Uuid::new_v4().to_string();
+        }
+        // order가 0이면 다음 순서 번호 자동 할당
+        if session.order == 0 {
+            let max_order = self.sessions.values().map(|s| s.order).max().unwrap_or(0);
+            session.order = max_order + 1;
+        }
+        self.sessions.insert(session.id.clone(), session.clone());
+        self.save();
+        session
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        let removed = self.sessions.remove(id).is_some();
+        if removed {
+            self.save();
+        }
+        removed
+    }
+
+    pub fn get_session(&self, id: &str) -> Option<Session> {
+        self.sessions.get(id).cloned()
+    }
+    
+    // Folders
+    pub fn get_folders(&self) -> Vec<Folder> {
+        self.folders.values().cloned().collect()
+    }
+
+    pub fn save_folder(&mut self, mut folder: Folder) -> Folder {
+        if folder.id.is_empty() {
+            folder.id = Uuid::new_v4().to_string();
+        }
+        self.folders.insert(folder.id.clone(), folder.clone());
+        self.save();
+        folder
+    }
+
+    /// 폴더 삭제: 안에 있던 세션과 하위 폴더는 삭제한 폴더의 상위 폴더로 옮긴다
+    pub fn delete_folder(&mut self, id: &str) -> bool {
+        let Some(removed) = self.folders.remove(id) else { return false };
+        let parent = removed.parent;
+        for session in self.sessions.values_mut() {
+            if session.folder == id {
+                session.folder = parent.clone();
+            }
+        }
+        for folder in self.folders.values_mut() {
+            if folder.parent == id {
+                folder.parent = parent.clone();
+            }
+        }
+        self.save();
+        true
+    }
+
+    // Settings
+    pub fn get_settings(&self) -> AppSettings {
+        self.settings.clone()
+    }
+
+    pub fn save_settings(&mut self, settings: AppSettings) {
+        self.settings = settings;
+        self.save();
+    }
+}
+
+#[tauri::command]
+pub async fn get_settings(app: tauri::AppHandle) -> Result<AppSettings, String> {
+    let state = app.state::<crate::AppState>();
+    let store = state.session_store.lock().await;
+    Ok(store.get_settings())
+}
+
+#[tauri::command]
+pub async fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), String> {
+    let state = app.state::<crate::AppState>();
+    let mut store = state.session_store.lock().await;
+    store.save_settings(settings);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_sessions(state: tauri::State<'_, AppState>) -> Result<Vec<Session>, String> {
+    let store = state.session_store.lock().await;
+    Ok(store.get_all())
+}
+
+#[tauri::command]
+pub async fn save_session(
+    state: tauri::State<'_, AppState>,
+    session: Session,
+) -> Result<Session, String> {
+    let mut store = state.session_store.lock().await;
+    Ok(store.add(session))
+}
+
+#[tauri::command]
+pub async fn delete_session(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let mut store = state.session_store.lock().await;
+    Ok(store.remove(&id))
+}
+
+#[tauri::command]
+pub async fn get_folders(state: tauri::State<'_, AppState>) -> Result<Vec<Folder>, String> {
+    let store = state.session_store.lock().await;
+    Ok(store.get_folders())
+}
+
+#[tauri::command]
+pub async fn save_folder(
+    state: tauri::State<'_, AppState>,
+    folder: Folder,
+) -> Result<Folder, String> {
+    let mut store = state.session_store.lock().await;
+    Ok(store.save_folder(folder))
+}
+
+#[tauri::command]
+pub async fn delete_folder(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let mut store = state.session_store.lock().await;
+    Ok(store.delete_folder(&id))
+}

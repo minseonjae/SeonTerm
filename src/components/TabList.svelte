@@ -1,0 +1,208 @@
+<script lang="ts">
+  // 전체 탭 목록 (탭이 많을 때 검색해서 바로 이동)
+  import { app } from '../lib/state.svelte';
+  import { t } from '../lib/i18n';
+  import type { Tab } from '../lib/types';
+
+  let { x, y, onclose }: { x: number; y: number; onclose: () => void } = $props();
+
+  const icons: Record<Tab['kind'], string> = {
+    ssh: 'ti-terminal-2',
+    local: 'ti-prompt',
+    sftp: 'ti-folders',
+    rdp: 'ti-device-desktop',
+    vnc: 'ti-screen-share',
+  };
+
+  let query = $state('');
+  let cursor = $state(0);
+  let el: HTMLDivElement;
+  let listEl = $state<HTMLDivElement>();
+
+  const filtered = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return app.tabs;
+    return app.tabs.filter((tab) =>
+      [tab.title, tab.session?.host, tab.session?.username, tab.kind].some((v) => v?.toLowerCase().includes(q)),
+    );
+  });
+
+  // 검색어가 바뀌면 첫 항목, 처음 열 때는 지금 탭에 커서
+  $effect(() => {
+    void query;
+    const idx = filtered.findIndex((tab) => tab.id === app.activeId);
+    cursor = query ? 0 : Math.max(0, idx);
+  });
+
+  $effect(() => {
+    listEl?.querySelector('.item.cur')?.scrollIntoView({ block: 'nearest' });
+  });
+
+  function go(tab: Tab | undefined) {
+    if (!tab) return;
+    app.activate(tab.id);
+    onclose();
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      cursor = Math.min(filtered.length - 1, cursor + 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      cursor = Math.max(0, cursor - 1);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      go(filtered[cursor]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      onclose();
+    }
+  }
+
+  function onWindowDown(e: MouseEvent) {
+    if (el && !el.contains(e.target as Node)) onclose();
+  }
+
+  function focus(node: HTMLInputElement) {
+    setTimeout(() => node.focus(), 10);
+  }
+
+  // 화면 오른쪽 밖으로 나가지 않게
+  const left = $derived(Math.max(8, Math.min(x, window.innerWidth - 380)));
+</script>
+
+<svelte:window onmousedowncapture={onWindowDown} onblur={onclose} />
+
+<div class="tablist" bind:this={el} style:left="{left}px" style:top="{y}px" role="dialog" aria-label={t('tabs.all')}>
+  <div class="search">
+    <i class="ti ti-search"></i>
+    <input bind:value={query} placeholder={t('tabs.search')} spellcheck="false" use:focus onkeydown={onKey} />
+    <span class="count">{filtered.length}/{app.tabs.length}</span>
+  </div>
+  <div class="list" bind:this={listEl} role="listbox">
+    {#each filtered as tab, i (tab.id)}
+      <div
+        class="item"
+        class:cur={i === cursor}
+        class:active={tab.id === app.activeId}
+        role="option"
+        tabindex="-1"
+        aria-selected={tab.id === app.activeId}
+        onclick={() => go(tab)}
+        onkeydown={(e) => e.key === 'Enter' && go(tab)}
+        onmousemove={() => (cursor = i)}
+      >
+        <span class="dot {tab.status}"></span>
+        <i class="ti {icons[tab.kind]} kc-{tab.kind}"></i>
+        <span class="title">{tab.title}</span>
+        {#if tab.session}<span class="host">{tab.session.username ? tab.session.username + '@' : ''}{tab.session.host}</span>{/if}
+        <button
+          class="close"
+          aria-label={t('menu.close')}
+          onclick={(e) => {
+            e.stopPropagation();
+            app.closeTab(tab.id);
+          }}><i class="ti ti-x"></i></button
+        >
+      </div>
+    {:else}
+      <p class="empty">{t('sb.noMatch')}</p>
+    {/each}
+  </div>
+</div>
+
+<style>
+  .tablist {
+    position: fixed;
+    z-index: 90;
+    width: 370px;
+    max-height: min(480px, 70vh);
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-bar);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+  }
+  .search {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-mute);
+  }
+  .search input {
+    flex: 1;
+    border: none;
+    background: none;
+    padding: 4px 0;
+  }
+  .count {
+    font-size: 11px;
+  }
+  .list {
+    overflow-y: auto;
+    padding: 4px;
+  }
+  .item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 30px;
+    padding: 0 6px 0 10px;
+    border-radius: 5px;
+    cursor: default;
+    color: var(--text);
+  }
+  .item.cur {
+    background: var(--accent-soft);
+  }
+  .item.active .title {
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+  .item i {
+    font-size: 15px;
+  }
+  .title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .host {
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-mute);
+  }
+  .close {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+    color: var(--text-mute);
+    opacity: 0;
+  }
+  .item.cur .close {
+    opacity: 1;
+  }
+  .close:hover {
+    background: var(--bg-hover);
+    color: var(--text-strong);
+  }
+  .empty {
+    text-align: center;
+    color: var(--text-mute);
+    margin: 16px 0;
+  }
+</style>

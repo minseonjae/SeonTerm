@@ -1,0 +1,262 @@
+/* SeonTerm 디자인 토큰 — 모던 다크 */
+:root {
+  --bg-term: #101016;
+  --bg-app: #16161d;
+  --bg-bar: #1c1c25;
+  --bg-side: #191920;
+  --bg-input: #22222c;
+  --bg-hover: #262634;
+  --bg-active: #2b2b3a;
+  --bg-overlay: rgba(6, 6, 10, 0.6);
+  --border: #2a2a36;
+  --border-strong: #3a3a4a;
+
+  --text: #d4d4dc;
+  --text-strong: #f2f2f6;
+  --text-dim: #9a9aaa;
+  --text-mute: #6f6f80;
+
+  --accent: #7c7cf0;
+  --accent-hover: #8f8ff5;
+  --accent-soft: rgba(124, 124, 240, 0.16);
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+
+  /* 접속 종류별 색 */
+  --c-ssh: #86efac;
+  --c-ssh-bg: #1f3a2c;
+  --c-sftp: #fcd34d;
+  --c-sftp-bg: #3a2f1c;
+  --c-rdp: #c4b5fd;
+  --c-rdp-bg: #2c2a4a;
+  --c-vnc: #7dd3fc;
+  --c-vnc-bg: #1c2f3a;
+  --c-local: #cbd5e1;
+  --c-local-bg: #2a2e36;
+
+  --radius: 6px;
+  --radius-lg: 10px;
+  --font-ui: 'Pretendard', 'Segoe UI', 'Malgun Gothic', 'Apple SD Gothic Neo', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'D2Coding', Consolas, monospace;
+
+  color-scheme: dark;
+}
+
+/* 라이트 테마 (설정 → 테마). 변수만 바꾸면 모든 화면이 따라 바뀐다 */
+:root[data-theme='light'] {
+  --bg-term: #fbfbfd;
+  --bg-app: #f4f4f7;
+  --bg-bar: #ebebf0;
+  --bg-side: #efeff4;
+  --bg-input: #ffffff;
+  --bg-hover: #e2e2ea;
+  --bg-active: #d9d9ee;
+  --bg-overlay: rgba(20, 20, 30, 0.35);
+  --border: #d8d8e1;
+  --border-strong: #c2c2cf;
+
+  --text: #2a2a36;
+  --text-strong: #111118;
+  --text-dim: #575768;
+  --text-mute: #858596;
+
+  --accent: #5b5bd6;
+  --accent-hover: #4949c2;
+  --accent-soft: rgba(91, 91, 214, 0.14);
+  --ok: #1f9d55;
+  --warn: #b7791f;
+  --danger: #d64545;
+  --danger-soft: rgba(214, 69, 69, 0.12);
+
+  --c-ssh: #1e7d4a;
+  --c-ssh-bg: #dcf2e5;
+  --c-sftp: #8a6100;
+  --c-sftp-bg: #faefd2;
+  --c-rdp: #5b3fc4;
+  --c-rdp-bg: #ebe5fb;
+  --c-vnc: #0b6fa4;
+  --c-vnc-bg: #dcf0fa;
+  --c-local: #4a5568;
+  --c-local-bg: #e4e7ee;
+
+  color-scheme: light;
+}
+:root[data-theme='light'] ::-webkit-scrollbar-thumb {
+  background: #c5c5d3;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  background: var(--bg-app);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.45;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+input,
+select,
+textarea {
+  font: inherit;
+  color: var(--text-strong);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 7px 10px;
+  outline: none;
+  user-select: text;
+  transition: border-color 0.12s;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+}
+
+input::placeholder {
+  color: var(--text-mute);
+}
+
+input[type='checkbox'] {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  padding: 0;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: #33334a;
+  border-radius: 6px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 공용 버튼 */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  transition: background 0.12s, border-color 0.12s;
+}
+.btn:hover {
+  background: var(--bg-hover);
+}
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.btn.primary:hover {
+  background: var(--accent-hover);
+}
+.btn.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #1a0b0b;
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius);
+  color: var(--text-dim);
+}
+.icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+/* 접속 종류 태그 */
+.kind-tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  flex: none;
+}
+.k-ssh { color: var(--c-ssh); background: var(--c-ssh-bg); }
+.k-sftp { color: var(--c-sftp); background: var(--c-sftp-bg); }
+.k-rdp { color: var(--c-rdp); background: var(--c-rdp-bg); }
+.k-vnc { color: var(--c-vnc); background: var(--c-vnc-bg); }
+.k-local { color: var(--c-local); background: var(--c-local-bg); }
+.kc-ssh { color: var(--c-ssh); }
+.kc-sftp { color: var(--c-sftp); }
+.kc-rdp { color: var(--c-rdp); }
+.kc-vnc { color: var(--c-vnc); }
+.kc-local { color: var(--c-local); }
+
+/* 연결 상태 점 */
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3a3a48;
+  flex: none;
+}
+.dot.connected { background: var(--ok); }
+.dot.connecting { background: var(--warn); animation: pulse 1s ease-in-out infinite; }
+.dot.error,
+.dot.disconnected { background: var(--danger); }
+
+@keyframes pulse {
+  50% { opacity: 0.35; }
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+.spinner {
+  width: 26px;
+  height: 26px;
+  border: 3px solid var(--border-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+.ti {
+  line-height: 1;
+}

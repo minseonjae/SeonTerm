@@ -1,0 +1,567 @@
+<script lang="ts">
+  // SSH(시스템 ssh 명령)와 로컬 셸을 xterm.js로 보여주는 터미널
+  import { onMount } from 'svelte';
+  import { Terminal } from '@xterm/xterm';
+  import { FitAddon } from '@xterm/addon-fit';
+  import { WebLinksAddon } from '@xterm/addon-web-links';
+  import { SearchAddon } from '@xterm/addon-search';
+  import { WebglAddon } from '@xterm/addon-webgl';
+  import { highlight } from '../../lib/highlight';
+  import { resolveTheme, TERMINAL_THEMES } from '../../lib/theme';
+  import type { UnlistenFn } from '@tauri-apps/api/event';
+  import { app } from '../../lib/state.svelte';
+  import { t } from '../../lib/i18n';
+  import * as api from '../../lib/api';
+  import type { Tab } from '../../lib/types';
+
+  let { tab, visible }: { tab: Tab; visible: boolean } = $props();
+
+  let host: HTMLDivElement;
+  let term: Terminal;
+  let fit: FitAddon;
+  // svelte-ignore state_referenced_locally
+  const id = tab.id; // 탭 id는 바뀌지 않음
+
+  // 입력 처리 모드: 서버 연결 확인 중 / 사용자명 입력 대기 / 정상 / 연결 끊김(Enter·Tab·Esc 대기)
+  let mode: 'checking' | 'login' | 'live' | 'ended' = 'live';
+  let loginBuf = '';
+  let user = '';
+  let passwordSent = false;
+  let logEnabled = false;
+  let enterCount = 0;
+  let unlisten: UnlistenFn[] = [];
+  let disposed = false;
+  const decoder = new TextDecoder();
+
+  // ── 찾기 (Ctrl+Shift+F) ──────────────────────────────
+  let search: SearchAddon;
+  let findOpen = $state(false);
+  let findText = $state('');
+  let findCase = $state(false);
+  let findRegex = $state(false);
+  let findInfo = $state('');
+  let findInput = $state<HTMLInputElement>();
+
+  const decorations = {
+    matchBackground: '#7c7cf055',
+    matchOverviewRuler: '#7c7cf0',
+    activeMatchBackground: '#f59e0b99',
+    activeMatchColorOverviewRuler: '#f59e0b',
+  };
+
+  function openFind() {
+    findOpen = true;
+    const sel = term.getSelection();
+    if (sel && !sel.includes('\n')) findText = sel;
+    setTimeout(() => {
+      findInput?.focus();
+      findInput?.select();
+    }, 20);
+  }
+
+  function closeFind() {
+    findOpen = false;
+    search.clearDecorations();
+    term.focus();
+  }
+
+  function find(prev = false) {
+    if (!findText) {
+      search.clearDecorations();
+      findInfo = '';
+      return;
+    }
+    const opts = { caseSensitive: findCase, regex: findRegex, decorations };
+    const found = prev ? search.findPrevious(findText, opts) : search.findNext(findText, opts);
+    if (!found) findInfo = t('find.none');
+  }
+
+  function refit() {
+    if (!host || host.offsetWidth < 20 || host.offsetHeight < 20) return;
+    try {
+      fit.fit();
+    } catch {
+      /* 아직 보이지 않음 */
+    }
+  }
+
+  /** 로그인이 끝난 것으로 보이면 호출: 로그 기록 시작, 비밀번호 자동 입력 종료, 서버 모니터링 시작 */
+  function enableLog() {
+    if (logEnabled || tab.kind !== 'ssh' || disposed) return;
+    logEnabled = true;
+    api.enableLogWriting(id).catch(() => {});
+    // 상태바 서버 모니터링 (Linux 서버만 의미 있음). 로그인 뒤에 시작해야
+    // 사용자가 ssh에서 서버 신원을 확인(yes/no)하기 전에 모니터가 먼저 접속하는 일이 없다.
+    const s = tab.session;
+    if (s && (s.password || s.key_path) && user === s.username) {
+      api.startMonitor(id, api.connectOpts(s, user, s.password)).catch(() => {});
+    }
+  }
+
+  /** 비밀번호 프롬프트가 이 세션의 대상 서버 로그인 프롬프트인지 확인한다.
+   *  - "user@host's password:" / "(user@host) Password:" 는 host가 대상 서버와 같을 때만
+   *  - 호스트가 안 적힌 "Password:" 는 점프 호스트를 쓰지 않고(점프 서버 프롬프트일 수 있음)
+   *    사용자가 아직 Enter를 친 적이 없을 때만 (명령을 실행했다면 su 같은 프롬프트일 수 있음)
+   *  sudo·su·mysql 같은 다른 프롬프트에는 보내지 않는다. */
+  function isLoginPrompt(plain: string): boolean {
+    const s = tab.session;
+    if (!s) return false;
+    const line = plain.split(/\r?\n/).pop() ?? '';
+    const withHost = line.match(/([^\s@()]+)@([^\s'()]+)(?:'s password|\) password)[^:]*:\s*$/i);
+    if (withHost) {
+      const h = withHost[2].replace(/^\[|\]$/g, '').toLowerCase();
+      return withHost[1] === user && h === s.host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+    }
+    return !s.jump_host?.trim() && enterCount === 0 && /^\s*password:\s*$/i.test(line);
+  }
+
+  // ── 출력 ──────────────────────────────────────────
+  function onOutput(bytes: Uint8Array) {
+    if (disposed) return;
+    const text = decoder.decode(bytes, { stream: true });
+    term.write(app.settings.highlight_keywords ? highlight(text) : text);
+    if (tab.kind !== 'ssh') return;
+
+    const plain = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+    // 저장된 비밀번호는 로그인 단계의 대상 서버 프롬프트에 한 번만 자동 입력
+    // (다른 계정으로 접속했거나 로그인이 끝난 뒤에는 보내지 않음)
+    const pw = user === tab.session?.username ? tab.session?.password : '';
+    if (pw && !passwordSent && isLoginPrompt(plain)) {
+      passwordSent = true;
+      api.writePty(id, pw + '\r').catch(() => {});
+    }
+    // 로그인 완료로 보이는 출력이 나오면 로그 기록 시작 (비밀번호 입력 구간 제외)
+    if (!logEnabled && (/Last login:|Welcome to/.test(plain) || /[$#>]\s*$/.test(plain))) enableLog();
+  }
+
+  function onExit() {
+    if (disposed) return;
+    if (tab.kind === 'local') {
+      app.closeTab(id);
+      return;
+    }
+    mode = 'ended';
+    app.setStatus(id, 'disconnected');
+    api.stopMonitor(id).catch(() => {});
+    term.write(`\r\n\x1b[31m${t('term.disconnected')}\x1b[0m\r\n`);
+  }
+
+  // ── 입력 (동시 입력이면 다른 탭에서도 이 함수가 호출됨) ──
+  function handleInput(data: string, fromSelf: boolean) {
+    // 연결 끊김 상태(Enter 재연결 / Esc 닫기)는 이 탭에서 직접 친 키에만 반응 — 동시입력으로 전부 재연결·닫힘 방지
+    // ID 입력(login as:)은 동시입력으로 함께 받는다
+    if (mode === 'ended' && !fromSelf) return;
+    if (mode === 'checking') return;
+    if (mode === 'ended') {
+      if (data === '\r') {
+        // Enter: 같은 계정으로 다시 연결 (ID를 아직 안 정했으면 연결 확인 후 ID 입력부터)
+        if (!user) {
+          term.write('\r\n');
+          askLogin();
+          return;
+        }
+        term.write(`\r\n\x1b[32m${t('term.reconnecting')}\x1b[0m\r\n`);
+        startSsh(user);
+      } else if (data === '\t') {
+        // Tab: 다른 계정으로 (연결 확인 후 login as: 부터)
+        term.write('\r\n');
+        askLogin();
+      } else if (data === '\x1b') {
+        // Esc: 탭 닫기
+        app.closeTab(id);
+      }
+      return;
+    }
+    if (mode === 'login') {
+      if (data === '\r') {
+        term.write('\r\n');
+        if (loginBuf.trim()) startSsh(loginBuf.trim());
+        else term.write(t('term.loginAs'));
+        loginBuf = '';
+      } else if (data === '\x7f' || data === '\b') {
+        if (loginBuf) {
+          loginBuf = loginBuf.slice(0, -1);
+          term.write('\b \b');
+        }
+      } else if (!data.startsWith('\x1b')) {
+        // 붙여넣기·입력기처럼 여러 글자가 한 번에 올 수 있다 (방향키 등 ESC 시퀀스·제어 문자는 버림)
+        const text = [...data].filter((c) => c >= ' ' && c !== '\x7f').join('');
+        if (text) {
+          loginBuf += text;
+          term.write(text);
+        }
+      }
+      return;
+    }
+    if (data === '\r' && ++enterCount >= 2) enableLog();
+    api.writePty(id, data).catch(() => {});
+  }
+
+  // ── 시작 ──────────────────────────────────────────
+  async function startLocal() {
+    try {
+      const shell = await api.defaultShell();
+      await api.spawnPty({ sessionId: id, command: shell.command, args: shell.args, rows: term.rows, cols: term.cols }, onOutput);
+      if (disposed) {
+        api.closePty(id).catch(() => {});
+        return;
+      }
+      if (tab.title.startsWith('Local')) tab.title = tab.title.replace('Local', shell.name);
+      app.setStatus(id, 'connected');
+    } catch (e) {
+      term.write(`\x1b[31m${t('term.shellFailed')}: ${e}\x1b[0m\r\n`);
+      app.setStatus(id, 'error', String(e));
+    }
+  }
+
+  /** 접속할 서버 포트로 먼저 연결해 보고, 되면 ID 입력(login as:)을 띄운다.
+   *  점프 호스트를 쓰면 대상 서버 대신 점프 호스트로 확인한다. */
+  async function askLogin() {
+    const s = tab.session!;
+    let host = s.host;
+    let port = s.port;
+    const jump = s.jump_host?.trim().split(',')[0];
+    if (jump) {
+      // [user@]host[:port] 또는 [user@][ipv6]:port
+      const hp = jump.slice(jump.lastIndexOf('@') + 1);
+      const m = hp.match(/^\[(.+)\](?::(\d+))?$|^([^:]+)(?::(\d+))?$/);
+      host = m?.[1] ?? m?.[3] ?? hp;
+      port = Number(m?.[2] ?? m?.[4] ?? 22);
+    }
+    const target = `${host}:${port}`;
+    mode = 'checking';
+    user = '';
+    loginBuf = '';
+    app.setStatus(id, 'connecting');
+    term.write(`\x1b[90m${t('term.checking', { target })}\x1b[0m\r\n`);
+    try {
+      await api.checkTcp(host, port);
+      if (disposed) return;
+      mode = 'login';
+      app.setStatus(id, 'connected');
+      term.write(t('term.loginAs'));
+    } catch (e) {
+      if (disposed) return;
+      mode = 'ended';
+      app.setStatus(id, 'error', String(e));
+      term.write(`\x1b[31m${t('term.unreachable', { target })}: ${e}\x1b[0m\r\n${t('term.disconnected')}\r\n`);
+    }
+  }
+
+  async function startSsh(username: string) {
+    const s = tab.session!;
+    user = username;
+    mode = 'live';
+    passwordSent = false;
+    logEnabled = false;
+    enterCount = 0;
+    app.setStatus(id, 'connecting');
+    // '-'로 시작하는 값은 ssh가 옵션(-oProxyCommand=… 등)으로 읽어 로컬 명령이 실행될 수 있으므로 거부한다
+    // (불러온 세션 파일에 이런 값이 들어 있어도 안전하도록)
+    const dest = s.host.trim();
+    const jump = s.jump_host?.trim() ?? '';
+    if (username.startsWith('-') || dest.startsWith('-') || jump.startsWith('-')) {
+      mode = 'ended';
+      app.setStatus(id, 'error', t('term.badTarget'));
+      term.write(`\x1b[31m${t('term.badTarget')}\x1b[0m\r\n`);
+      return;
+    }
+    const args = ['-p', String(s.port), '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30'];
+    // 개인 키 파일 / 점프 호스트(Bastion)
+    if (s.key_path?.trim()) args.push('-i', s.key_path.trim(), '-o', 'IdentitiesOnly=yes');
+    if (jump) args.push('-J', jump);
+    if (s.tmux) {
+      // 서버의 tmux 세션에 붙는다 (없으면 만든다). tmux가 설치돼 있지 않으면 일반 셸로.
+      const name = (s.tmux_session || 'seonterm').replace(/[^A-Za-z0-9_.-]/g, '_');
+      const fallback = t('tmux.missing').replace(/'/g, '');
+      // '--' 뒤부터는 옵션으로 해석하지 않는다
+      args.push('-t', '--', `${username}@${dest}`);
+      args.push(
+        `command -v tmux >/dev/null 2>&1 && exec tmux new-session -A -s '${name}' || { echo '[SeonTerm] ${fallback}'; exec "$SHELL" -l; }`,
+      );
+    } else {
+      args.push('--', `${username}@${dest}`);
+    }
+    try {
+      await api.spawnPty({
+        sessionId: id,
+        command: 'ssh',
+        args,
+        rows: term.rows,
+        cols: term.cols,
+        sessionName: s.name || s.host,
+        host: s.host,
+        username,
+        port: s.port,
+      }, onOutput);
+      // 접속하는 사이에 탭이 닫혔으면 방금 띄운 ssh 프로세스를 정리한다
+      if (disposed) {
+        api.closePty(id).catch(() => {});
+        return;
+      }
+      app.setStatus(id, 'connected');
+      // 서버 모니터링은 로그인이 끝난 뒤 enableLog()에서 시작한다
+    } catch (e) {
+      if (disposed) return;
+      mode = 'ended';
+      app.setStatus(id, 'error', String(e));
+      term.write(`\x1b[31m${e}\x1b[0m\r\n`);
+    }
+  }
+
+  // ── 복사 / 붙여넣기 (PuTTY·MobaXterm식: 선택하면 복사, 우클릭 붙여넣기) ──
+  async function paste() {
+    try {
+      const text = await api.clipboardRead();
+      if (text) app.sendInput(id, text.replace(/\r?\n/g, '\r'));
+    } catch {
+      /* 클립보드 접근 불가 */
+    }
+  }
+
+  function copySelection(): boolean {
+    const sel = term.getSelection();
+    if (!sel) return false;
+    api.clipboardWrite(sel.normalize('NFC')).catch(() => {});
+    return true;
+  }
+
+  function onContext(e: MouseEvent) {
+    e.preventDefault();
+    if (e.shiftKey) {
+      app.openMenu(e, [
+        { label: t('menu.copy'), icon: 'ti-copy', action: () => copySelection() },
+        { label: t('menu.paste'), icon: 'ti-clipboard', action: paste },
+        { label: t('find.title'), icon: 'ti-search', action: openFind },
+        { divider: true },
+        { label: t('menu.clear'), icon: 'ti-eraser', action: () => term.clear() },
+      ]);
+      return;
+    }
+    if (!copySelection()) paste();
+    else term.clearSelection();
+  }
+
+  onMount(() => {
+    term = new Terminal({
+      fontFamily: app.settings.font_family,
+      fontSize: app.settings.font_size,
+      lineHeight: 1.15,
+      cursorBlink: true,
+      cursorStyle: 'bar',
+      scrollback: 10000,
+      allowProposedApi: true,
+      // macOS 기본값(true)이면 우클릭할 때 단어가 먼저 선택돼 자동 복사되고 붙여넣기가 안 된다
+      rightClickSelectsWord: false,
+      theme: TERMINAL_THEMES[resolveTheme(app.settings.theme)],
+    });
+    fit = new FitAddon();
+    search = new SearchAddon();
+    term.loadAddon(fit);
+    term.loadAddon(search);
+    term.loadAddon(new WebLinksAddon());
+    term.open(host);
+    // GPU(WebGL)로 그리기 — 출력이 많을 때 훨씬 부드럽다. 안 되는 PC면 기본 방식으로 자동 전환
+    try {
+      const webgl = new WebglAddon();
+      webgl.onContextLoss(() => webgl.dispose());
+      term.loadAddon(webgl);
+    } catch {
+      /* WebGL 미지원 → 기본(DOM) 렌더러 사용 */
+    }
+    search.onDidChangeResults(({ resultIndex, resultCount }) => {
+      findInfo = resultCount ? `${resultIndex + 1} / ${resultCount}` : findText ? t('find.none') : '';
+    });
+
+    // Ctrl + 마우스 휠 → 글자 크기
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      app.zoomFont(e.deltaY < 0 ? 1 : -1);
+    };
+    host.addEventListener('wheel', onWheel, { passive: false, capture: true });
+
+    // Ctrl+Shift+C / Ctrl+Shift+V 복사·붙여넣기
+    term.attachCustomKeyEventHandler((e) => {
+      if (e.type !== 'keydown') return true;
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyC') {
+        copySelection();
+        return false;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyV') {
+        paste();
+        return false;
+      }
+      return true;
+    });
+    term.onSelectionChange(() => {
+      if (term.hasSelection()) copySelection();
+    });
+    term.onData((d) => app.sendInput(id, d.normalize('NFC')));
+    term.onResize(({ rows, cols }) => api.resizePty(id, rows, cols).catch(() => {}));
+    app.registerInput(id, handleInput);
+
+    const ro = new ResizeObserver(() => refit());
+    ro.observe(host);
+    refit();
+
+    (async () => {
+      const off = await api.onPtyExit(id, onExit);
+      // 리스너 등록을 기다리는 사이에 탭이 닫혔으면 바로 해제
+      if (disposed) {
+        off();
+        return;
+      }
+      unlisten.push(off);
+      if (tab.kind === 'local') {
+        await startLocal();
+      } else if (tab.session?.username) {
+        await startSsh(tab.session.username);
+      } else {
+        await askLogin();
+      }
+      term.focus();
+    })();
+
+    return () => {
+      disposed = true;
+      host.removeEventListener('wheel', onWheel, { capture: true });
+      ro.disconnect();
+      app.unregisterInput(id);
+      unlisten.forEach((u) => u());
+      api.closePty(id).catch(() => {});
+      api.stopMonitor(id).catch(() => {});
+      term.dispose();
+    };
+  });
+
+  // 글꼴 설정 변경 반영
+  $effect(() => {
+    const family = app.settings.font_family;
+    const size = app.settings.font_size;
+    if (!term) return;
+    term.options.fontFamily = family;
+    term.options.fontSize = size;
+    refit();
+  });
+
+  // 테마 변경 반영
+  const termTheme = $derived(TERMINAL_THEMES[resolveTheme(app.settings.theme)]);
+  $effect(() => {
+    const th = termTheme;
+    if (term) term.options.theme = th;
+  });
+
+  // 단축키(찾기)는 활성 터미널만 반응
+  let lastFind = app.findRequest;
+  $effect(() => {
+    const n = app.findRequest;
+    if (n !== lastFind) {
+      lastFind = n;
+      if (term && visible && app.activeId === id) openFind();
+    }
+  });
+
+  // 보이게 되거나 활성 탭이 되면 크기 맞추고 포커스
+  $effect(() => {
+    if (!term || !visible) return;
+    const active = app.activeId === id;
+    requestAnimationFrame(() => {
+      if (disposed) return;
+      refit();
+      term.refresh(0, term.rows - 1);
+      if (active && !findOpen) term.focus();
+    });
+  });
+</script>
+
+<div class="wrap" style:background={termTheme.background}>
+  <div class="term" bind:this={host} oncontextmenu={onContext} role="presentation"></div>
+  {#if findOpen}
+    <div class="find" role="search">
+      <i class="ti ti-search"></i>
+      <input
+        bind:this={findInput}
+        bind:value={findText}
+        placeholder={t('find.placeholder')}
+        spellcheck="false"
+        oninput={() => find()}
+        onkeydown={(e) => {
+          if (e.key === 'Enter') find(e.shiftKey);
+          else if (e.key === 'Escape') closeFind();
+        }}
+      />
+      <span class="count">{findInfo}</span>
+      <button class="opt" class:on={findCase} title={t('find.case')} onclick={() => ((findCase = !findCase), find())}>Aa</button>
+      <button class="opt" class:on={findRegex} title={t('find.regex')} onclick={() => ((findRegex = !findRegex), find())}>.*</button>
+      <button class="icon-btn" title={t('find.prev')} onclick={() => find(true)}><i class="ti ti-arrow-up"></i></button>
+      <button class="icon-btn" title={t('find.next')} onclick={() => find()}><i class="ti ti-arrow-down"></i></button>
+      <button class="icon-btn" title={t('menu.close')} onclick={closeFind}><i class="ti ti-x"></i></button>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .wrap {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    position: relative;
+  }
+  .term {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    padding: 6px 0 0 8px;
+  }
+  .term :global(.xterm) {
+    height: 100%;
+  }
+  .term :global(.xterm-viewport) {
+    background: transparent !important;
+  }
+  .find {
+    position: absolute;
+    top: 8px;
+    right: 18px;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 4px 4px 10px;
+    background: var(--bg-bar);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    color: var(--text-dim);
+  }
+  .find input {
+    width: 200px;
+    border: none;
+    background: none;
+    padding: 4px 2px;
+  }
+  .count {
+    min-width: 54px;
+    font-size: 11.5px;
+    color: var(--text-mute);
+    text-align: right;
+  }
+  .opt {
+    width: 26px;
+    height: 24px;
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-dim);
+  }
+  .opt:hover {
+    background: var(--bg-hover);
+  }
+  .opt.on {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+</style>

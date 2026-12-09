@@ -1,0 +1,30 @@
+# 패키지·빌드 결과물 (새 PC에서 npm install / 빌드로 다시 생김)
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# 로컬 백업·폴더 공유 충돌본
+_backup_*/
+_legacy_ui_backup/
+_sync_conflicts_*/
+*_Conflict.*
+
+# AI 작업 규칙·인수인계 등 개인 문서 (로컬에만 둠)
+AGENTS.md
+CLAUDE.md
+HANDOFF.md
+docs/project.md
+
+# OS·편집기
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# 로그·환경 변수
+*.log
+.env
+.env.*

@@ -1,0 +1,576 @@
+//! SFTP 파일 브라우저 백엔드
+//!
+//! - 접속은 ssh_client::connect (호환 알고리즘·keyboard-interactive·타임아웃·keepalive)
+//! - 세션은 Arc로 꺼내 쓰고 전역 잠금은 바로 푼다 → 큰 파일 전송 중에도 다른 탭이 멈추지 않음
+//! - 업로드/다운로드는 조각 단위로 스트리밍하고 `sftp-progress` 이벤트로 진행률을 보낸다
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use russh_sftp::client::SftpSession;
+use serde::{Deserialize, Serialize};
+use tauri::Emitter;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::ssh_client::{self, ConnectOpts, HostKeyPolicy, SshConn};
+use crate::AppState;
+
+pub struct SftpConnection {
+    pub session: Arc<SftpSession>,
+    // 연결(점프 호스트 포함)을 들고 있어야 SSH 연결이 유지된다
+    _conn: SshConn,
+}
+
+pub struct SftpManager {
+    pub connections: HashMap<String, SftpConnection>,
+}
+
+impl SftpManager {
+    pub fn new() -> Self {
+        SftpManager { connections: HashMap::new() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: String,
+    pub permissions: String,
+}
+
+#[derive(Clone, Serialize)]
+struct Progress {
+    session_id: String,
+    transfer_id: String,
+    /// 지금 전송 중인 파일 이름
+    name: String,
+    /// 전체 바이트 기준 진행
+    done: u64,
+    total: u64,
+    files_done: usize,
+    files_total: usize,
+    upload: bool,
+}
+
+const CHUNK: usize = 64 * 1024;
+
+/// 연결이 끊겼을 때 프런트가 알아볼 수 있도록 붙이는 접두어
+const LOST: &str = "SFTP_DISCONNECTED: ";
+
+async fn session(state: &tauri::State<'_, AppState>, id: &str) -> Result<Arc<SftpSession>, String> {
+    let manager = state.sftp_manager.lock().await;
+    manager
+        .connections
+        .get(id)
+        .map(|c| c.session.clone())
+        .ok_or_else(|| format!("{}not connected", LOST))
+}
+
+/// russh-sftp 오류 → 메시지 (세션이 닫혔으면 LOST 접두어)
+fn err(context: &str, e: impl std::fmt::Display) -> String {
+    let msg = e.to_string();
+    let lower = msg.to_lowercase();
+    if lower.contains("session closed") || lower.contains("channel closed") || lower.contains("timeout") || lower.contains("eof") {
+        format!("{}{}: {}", LOST, context, msg)
+    } else {
+        format!("{}: {}", context, msg)
+    }
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{}{}", dir, name)
+    } else {
+        format!("{}/{}", dir, name)
+    }
+}
+
+#[tauri::command]
+pub async fn connect_sftp(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    opts: ConnectOpts,
+) -> Result<String, String> {
+    let conn = ssh_client::connect(&opts, HostKeyPolicy::Strict).await?;
+    let (host, port, username) = (opts.host.clone(), opts.port, opts.username.clone());
+
+    let channel = conn
+        .handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("Failed to open channel: {}", e))?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .map_err(|e| format!("Server refused the SFTP subsystem: {}", e))?;
+    let sftp = SftpSession::new(channel.into_stream())
+        .await
+        .map_err(|e| format!("Failed to start SFTP: {}", e))?;
+
+    // 시작 폴더: 홈 디렉터리 (실패하면 /)
+    let home = sftp.canonicalize(".").await.unwrap_or_else(|_| "/".to_string());
+
+    state.sftp_manager.lock().await.connections.insert(
+        session_id.clone(),
+        SftpConnection { session: Arc::new(sftp), _conn: conn },
+    );
+
+    // SFTP 작업 로그 (설정에서 켠 경우)
+    let settings = state.session_store.lock().await.get_settings();
+    if settings.enable_sftp_log {
+        let log_sess = crate::session::Session {
+            id: session_id.clone(),
+            name: host.clone(),
+            session_type: crate::session::SessionType::SFTP,
+            host: host.clone(),
+            port,
+            username: username.clone(),
+            ..Default::default()
+        };
+        let mut lm = state.ssh_log_manager.lock().await;
+        if lm.start_log(&session_id, &log_sess, &settings).is_ok() {
+            lm.enable_writing(&session_id);
+        }
+    }
+    log(&state, &session_id, &format!("CONNECT {}@{}:{} (home {})", username, host, port, home)).await;
+    Ok(home)
+}
+
+/// SFTP 작업 한 줄 기록 (로그가 꺼져 있으면 아무것도 안 함)
+async fn log(state: &tauri::State<'_, AppState>, id: &str, msg: &str) {
+    let mut lm = state.ssh_log_manager.lock().await;
+    if lm.is_logging(id) {
+        let line = format!("[{}] {}\n", crate::ssh_logger::SshLogManager::timestamp(), msg);
+        lm.write_log(id, &line);
+    }
+}
+
+/// 작업 결과를 기록하고 그대로 돌려준다
+async fn log_result<T>(state: &tauri::State<'_, AppState>, id: &str, what: String, r: Result<T, String>) -> Result<T, String> {
+    match &r {
+        Ok(_) => log(state, id, &format!("{} - OK", what)).await,
+        Err(e) => log(state, id, &format!("{} - FAILED: {}", what, e)).await,
+    }
+    r
+}
+
+#[tauri::command]
+pub async fn sftp_list_dir(state: tauri::State<'_, AppState>, session_id: String, path: String) -> Result<Vec<FileEntry>, String> {
+    let sftp = session(&state, &session_id).await?;
+    let entries = sftp.read_dir(&path).await.map_err(|e| err("Failed to list directory", e))?;
+
+    let mut files: Vec<FileEntry> = Vec::new();
+    for entry in entries {
+        let name = entry.file_name();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let full_path = join(&path, &name);
+        let meta = entry.metadata();
+        let mut is_dir = entry.file_type().is_dir();
+        // 심볼릭 링크는 가리키는 대상이 폴더인지 확인
+        if entry.file_type().is_symlink() {
+            if let Ok(target) = sftp.metadata(&full_path).await {
+                is_dir = target.is_dir();
+            }
+        }
+        files.push(FileEntry {
+            name,
+            path: full_path,
+            is_dir,
+            size: meta.size.unwrap_or(0),
+            modified: meta.mtime.map(|t| format_time(t as i64)).unwrap_or_default(),
+            permissions: format_permissions(meta.permissions.unwrap_or(0)),
+        });
+    }
+
+    files.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(files)
+}
+
+// ─── 전송 (여러 파일·폴더, 진행률, 취소) ─────────────────────────────────────
+
+/// 취소 요청된 전송 id 목록
+fn cancel_set() -> &'static std::sync::Mutex<HashSet<String>> {
+    static SET: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn is_cancelled(transfer_id: &str) -> bool {
+    cancel_set().lock().map(|s| s.contains(transfer_id)).unwrap_or(false)
+}
+
+/// 진행 중인 전송 취소 (다음 조각을 보내기 전에 멈춘다)
+#[tauri::command]
+pub fn sftp_cancel(transfer_id: String) {
+    if let Ok(mut s) = cancel_set().lock() {
+        s.insert(transfer_id);
+    }
+}
+
+const CANCELLED: &str = "CANCELLED";
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoteItem {
+    pub path: String,
+    pub is_dir: bool,
+}
+
+#[derive(Serialize)]
+pub struct TransferResult {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// 진행률 이벤트 보내기 (150ms 간격)
+struct Tracker<'a> {
+    app: &'a tauri::AppHandle,
+    p: Progress,
+    last: Instant,
+}
+
+impl<'a> Tracker<'a> {
+    fn new(app: &'a tauri::AppHandle, session_id: &str, transfer_id: &str, upload: bool, total: u64, files_total: usize) -> Self {
+        Self {
+            app,
+            p: Progress {
+                session_id: session_id.into(),
+                transfer_id: transfer_id.into(),
+                name: String::new(),
+                done: 0,
+                total,
+                files_done: 0,
+                files_total,
+                upload,
+            },
+            last: Instant::now() - Duration::from_secs(1),
+        }
+    }
+    fn emit(&mut self, force: bool) {
+        if force || self.last.elapsed() > Duration::from_millis(150) {
+            self.last = Instant::now();
+            let _ = self.app.emit("sftp-progress", self.p.clone());
+        }
+    }
+}
+
+/// 서버가 알려 준 파일 이름을 로컬 경로 조각으로 써도 되는지 확인한다.
+/// 악성 서버가 "../../.zshrc"나 "a\\..\\b" 같은 이름을 주면 받기 폴더 밖에 파일이 써질 수 있으므로 거부한다.
+fn safe_local_name(name: &str) -> Result<&str, String> {
+    let bad = name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+        // Windows: "C:" 같은 드라이브 지정, 대체 데이터 스트림(":")
+        || (cfg!(windows) && name.contains(':'));
+    if bad {
+        Err(format!("Unsafe file name from server: {:?}", name))
+    } else {
+        Ok(name)
+    }
+}
+
+/// 원격 경로 아래 모든 파일을 (원격 경로, 상대 경로, 크기)로, 폴더를 상대 경로로 모은다
+async fn walk_remote(sftp: &SftpSession, root: &str) -> Result<(Vec<(String, String, u64)>, Vec<String>), String> {
+    let mut files = Vec::new();
+    let mut dirs = vec![String::new()];
+    let mut stack = vec![(root.to_string(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let entries = sftp.read_dir(&dir).await.map_err(|e| err(&format!("Failed to list {}", dir), e))?;
+        for e in entries {
+            let name = e.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+            safe_local_name(&name)?;
+            let full = join(&dir, &name);
+            let rel_path = if rel.is_empty() { name.clone() } else { format!("{}/{}", rel, name) };
+            if e.file_type().is_dir() {
+                dirs.push(rel_path.clone());
+                stack.push((full, rel_path));
+            } else {
+                files.push((full, rel_path, e.metadata().size.unwrap_or(0)));
+            }
+        }
+    }
+    Ok((files, dirs))
+}
+
+/// 원격 파일 하나를 로컬로 (취소되면 받다 만 파일 삭제)
+async fn copy_down(sftp: &SftpSession, remote: &str, local: &std::path::Path, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, String> {
+    let mut src = sftp.open(remote).await.map_err(|e| err(&format!("Failed to open {}", remote), e))?;
+    let mut dst = tokio::fs::File::create(local).await.map_err(|e| format!("Failed to create {}: {}", local.display(), e))?;
+    let mut buf = vec![0u8; CHUNK];
+    let mut n_total = 0u64;
+    loop {
+        if is_cancelled(transfer_id) {
+            drop(dst);
+            let _ = tokio::fs::remove_file(local).await;
+            return Err(CANCELLED.into());
+        }
+        let n = src.read(&mut buf).await.map_err(|e| err("Download failed", e))?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n]).await.map_err(|e| format!("Failed to write {}: {}", local.display(), e))?;
+        n_total += n as u64;
+        t.p.done += n as u64;
+        t.emit(false);
+    }
+    dst.flush().await.ok();
+    Ok(n_total)
+}
+
+/// 로컬 파일 하나를 원격으로 (취소되면 올리다 만 파일 삭제)
+async fn copy_up(sftp: &SftpSession, local: &std::path::Path, remote: &str, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, String> {
+    let mut src = tokio::fs::File::open(local).await.map_err(|e| format!("Failed to read {}: {}", local.display(), e))?;
+    let mut dst = sftp.create(remote).await.map_err(|e| err(&format!("Failed to create {}", remote), e))?;
+    let mut buf = vec![0u8; CHUNK];
+    let mut n_total = 0u64;
+    loop {
+        if is_cancelled(transfer_id) {
+            let _ = dst.shutdown().await;
+            let _ = sftp.remove_file(remote).await;
+            return Err(CANCELLED.into());
+        }
+        let n = src.read(&mut buf).await.map_err(|e| format!("Failed to read {}: {}", local.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n]).await.map_err(|e| err("Upload failed", e))?;
+        n_total += n as u64;
+        t.p.done += n as u64;
+        t.emit(false);
+    }
+    dst.shutdown().await.map_err(|e| err("Failed to close remote file", e))?;
+    Ok(n_total)
+}
+
+/// 원격 파일·폴더들을 로컬로 받는다.
+/// - local_file: 파일 하나만 받을 때 저장할 정확한 경로 (다른 이름으로 저장)
+/// - local_dir: 그 외에는 이 폴더 아래에 원래 이름으로 (폴더는 통째로)
+#[tauri::command]
+pub async fn sftp_download(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    transfer_id: String,
+    items: Vec<RemoteItem>,
+    local_dir: Option<String>,
+    local_file: Option<String>,
+) -> Result<TransferResult, String> {
+    let sftp = session(&state, &session_id).await?;
+
+    // 1) 받을 파일 목록 만들기
+    let mut jobs: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
+    let mut make_dirs: Vec<std::path::PathBuf> = Vec::new();
+    for item in &items {
+        let name = item.path.trim_end_matches('/').rsplit('/').next().unwrap_or("download").to_string();
+        // 다른 이름으로 저장(local_file)할 때는 사용자가 고른 경로를 쓰므로 원격 이름을 검사하지 않는다
+        if item.is_dir || local_file.is_none() || items.len() != 1 {
+            safe_local_name(&name)?;
+        }
+        if item.is_dir {
+            let base = std::path::Path::new(local_dir.as_deref().ok_or("No target folder")?).join(&name);
+            let (files, dirs) = walk_remote(&sftp, &item.path).await?;
+            make_dirs.extend(dirs.iter().map(|d| base.join(d)));
+            jobs.extend(files.into_iter().map(|(r, rel, size)| (r, base.join(rel), size)));
+        } else {
+            let target = match (&local_file, items.len()) {
+                (Some(f), 1) => std::path::PathBuf::from(f),
+                _ => std::path::Path::new(local_dir.as_deref().ok_or("No target folder")?).join(&name),
+            };
+            let size = sftp.metadata(&item.path).await.ok().and_then(|m| m.size).unwrap_or(0);
+            jobs.push((item.path.clone(), target, size));
+        }
+    }
+    for d in &make_dirs {
+        tokio::fs::create_dir_all(d).await.map_err(|e| format!("Failed to create {}: {}", d.display(), e))?;
+    }
+
+    // 2) 차례로 받기
+    let total: u64 = jobs.iter().map(|j| j.2).sum();
+    let mut t = Tracker::new(&app, &session_id, &transfer_id, false, total, jobs.len());
+    t.emit(true);
+    let mut result = Ok(());
+    for (remote, local, _) in &jobs {
+        t.p.name = remote.rsplit('/').next().unwrap_or(remote).to_string();
+        t.emit(true);
+        let r = copy_down(&sftp, remote, local, &mut t, &transfer_id).await;
+        log_result(&state, &session_id, format!("DOWNLOAD {} -> {}", remote, local.display()), r.clone()).await.ok();
+        if let Err(e) = r {
+            result = Err(e);
+            break;
+        }
+        t.p.files_done += 1;
+    }
+    t.emit(true);
+    cancel_set().lock().map(|mut s| s.remove(&transfer_id)).ok();
+    result.map(|_| TransferResult { files: t.p.files_done, bytes: t.p.done })
+}
+
+/// 로컬 파일·폴더들을 원격 폴더(remote_dir)로 올린다 (폴더는 통째로)
+#[tauri::command]
+pub async fn sftp_upload(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    transfer_id: String,
+    local_paths: Vec<String>,
+    remote_dir: String,
+) -> Result<TransferResult, String> {
+    let sftp = session(&state, &session_id).await?;
+
+    // 1) 올릴 파일 목록 만들기 (폴더는 안쪽까지)
+    let mut jobs: Vec<(std::path::PathBuf, String, u64)> = Vec::new();
+    let mut make_dirs: Vec<String> = Vec::new();
+    for lp in &local_paths {
+        let p = std::path::PathBuf::from(lp);
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "upload".into());
+        let meta = std::fs::metadata(&p).map_err(|e| format!("Cannot read {}: {}", lp, e))?;
+        if meta.is_dir() {
+            let base = join(&remote_dir, &name);
+            make_dirs.push(base.clone());
+            let mut stack = vec![(p.clone(), base)];
+            while let Some((dir, rdir)) = stack.pop() {
+                let rd = std::fs::read_dir(&dir).map_err(|e| format!("Cannot read {}: {}", dir.display(), e))?;
+                for e in rd.flatten() {
+                    let ename = e.file_name().to_string_lossy().to_string();
+                    let rpath = join(&rdir, &ename);
+                    match e.metadata() {
+                        Ok(m) if m.is_dir() => {
+                            make_dirs.push(rpath.clone());
+                            stack.push((e.path(), rpath));
+                        }
+                        Ok(m) => jobs.push((e.path(), rpath, m.len())),
+                        Err(_) => {}
+                    }
+                }
+            }
+        } else {
+            jobs.push((p, join(&remote_dir, &name), meta.len()));
+        }
+    }
+    for d in &make_dirs {
+        // 이미 있으면 실패해도 무시
+        let _ = sftp.create_dir(d).await;
+    }
+
+    // 2) 차례로 올리기
+    let total: u64 = jobs.iter().map(|j| j.2).sum();
+    let mut t = Tracker::new(&app, &session_id, &transfer_id, true, total, jobs.len());
+    t.emit(true);
+    let mut result = Ok(());
+    for (local, remote, _) in &jobs {
+        t.p.name = local.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        t.emit(true);
+        let r = copy_up(&sftp, local, remote, &mut t, &transfer_id).await;
+        log_result(&state, &session_id, format!("UPLOAD {} -> {}", local.display(), remote), r.clone()).await.ok();
+        if let Err(e) = r {
+            result = Err(e);
+            break;
+        }
+        t.p.files_done += 1;
+    }
+    t.emit(true);
+    cancel_set().lock().map(|mut s| s.remove(&transfer_id)).ok();
+    result.map(|_| TransferResult { files: t.p.files_done, bytes: t.p.done })
+}
+
+/// 삭제. 폴더는 안의 내용까지 모두 지운다.
+#[tauri::command]
+pub async fn sftp_delete(state: tauri::State<'_, AppState>, session_id: String, path: String, is_dir: bool) -> Result<bool, String> {
+    let sftp = session(&state, &session_id).await?;
+    let r: Result<(), String> = async {
+        if is_dir {
+            let (files, mut dirs) = walk_remote(&sftp, &path).await?;
+            for (f, _, _) in files {
+                sftp.remove_file(&f).await.map_err(|e| err(&format!("Failed to delete {}", f), e))?;
+            }
+            // 깊은 폴더부터 지운다
+            dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count() + if d.is_empty() { 0 } else { 1 }));
+            for d in dirs {
+                let full = if d.is_empty() { path.clone() } else { join(&path, &d) };
+                sftp.remove_dir(&full).await.map_err(|e| err(&format!("Failed to delete {}", full), e))?;
+            }
+        } else {
+            sftp.remove_file(&path).await.map_err(|e| err("Failed to delete file", e))?;
+        }
+        Ok(())
+    }
+    .await;
+    log_result(&state, &session_id, format!("DELETE {}", path), r).await.map(|_| true)
+}
+
+#[tauri::command]
+pub async fn sftp_mkdir(state: tauri::State<'_, AppState>, session_id: String, path: String) -> Result<bool, String> {
+    let sftp = session(&state, &session_id).await?;
+    let r = sftp.create_dir(&path).await.map_err(|e| err("Failed to create folder", e));
+    log_result(&state, &session_id, format!("MKDIR {}", path), r).await.map(|_| true)
+}
+
+#[tauri::command]
+pub async fn sftp_rename(state: tauri::State<'_, AppState>, session_id: String, old_path: String, new_path: String) -> Result<bool, String> {
+    let sftp = session(&state, &session_id).await?;
+    let r = sftp.rename(&old_path, &new_path).await.map_err(|e| err("Failed to rename", e));
+    log_result(&state, &session_id, format!("RENAME {} -> {}", old_path, new_path), r).await.map(|_| true)
+}
+
+/// 권한 변경 (mode 예: 0o755)
+#[tauri::command]
+pub async fn sftp_chmod(state: tauri::State<'_, AppState>, session_id: String, path: String, mode: u32) -> Result<bool, String> {
+    let sftp = session(&state, &session_id).await?;
+    let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+    attrs.permissions = Some(mode & 0o7777);
+    let r = sftp.set_metadata(&path, attrs).await.map_err(|e| err("Failed to change permissions", e));
+    log_result(&state, &session_id, format!("CHMOD {:o} {}", mode & 0o7777, path), r).await.map(|_| true)
+}
+
+#[tauri::command]
+pub async fn disconnect_sftp(state: tauri::State<'_, AppState>, session_id: String) -> Result<(), String> {
+    let conn = state.sftp_manager.lock().await.connections.remove(&session_id);
+    if let Some(conn) = conn {
+        let _ = conn.session.close().await;
+        log(&state, &session_id, "DISCONNECT").await;
+    }
+    state.ssh_log_manager.lock().await.stop_log(&session_id);
+    Ok(())
+}
+
+/// 유닉스 시간 → 로컬(한국 시간 기준) "YYYY-MM-DD HH:MM"
+fn format_time(secs: i64) -> String {
+    let local = secs + 9 * 3600;
+    let days = local.div_euclid(86400);
+    let rem = local.rem_euclid(86400);
+    // civil-from-days (Howard Hinnant)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, rem / 3600, (rem % 3600) / 60)
+}
+
+fn format_permissions(mode: u32) -> String {
+    let kind = match mode & 0o170000 {
+        0o040000 => 'd',
+        0o120000 => 'l',
+        _ => '-',
+    };
+    let bits = [0o400, 0o200, 0o100, 0o040, 0o020, 0o010, 0o004, 0o002, 0o001];
+    let chars = ['r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x'];
+    let mut s = String::with_capacity(10);
+    s.push(kind);
+    for (b, c) in bits.iter().zip(chars.iter()) {
+        s.push(if mode & b != 0 { *c } else { '-' });
+    }
+    s
+}

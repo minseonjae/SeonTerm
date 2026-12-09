@@ -1,0 +1,147 @@
+<script lang="ts">
+  import { app } from '../lib/state.svelte';
+  import { t } from '../lib/i18n';
+  import TerminalPane from './panes/TerminalPane.svelte';
+  import Welcome from './Welcome.svelte';
+
+  // SFTP·VNC·RDP 화면은 실제로 열 때 불러온다 (앱 시작을 가볍게, noVNC 등은 필요할 때만 로드)
+  const SftpPane = () => import('./panes/SftpPane.svelte');
+  const VncPane = () => import('./panes/VncPane.svelte');
+  const RdpPane = () => import('./panes/RdpPane.svelte');
+
+  const visible = $derived(app.visibleIds);
+  const split = $derived(visible.length > 1);
+
+  // 분할 모드에서 격자 크기 계산
+  const grid = $derived.by(() => {
+    const n = visible.length;
+    if (n <= 1) return { cols: 1, rows: 1 };
+    if (app.effectiveLayout === 'cols') return { cols: n, rows: 1 };
+    if (app.effectiveLayout === 'rows') return { cols: 1, rows: n };
+    const cols = Math.ceil(Math.sqrt(n));
+    return { cols, rows: Math.ceil(n / cols) };
+  });
+</script>
+
+<div
+  class="workspace"
+  class:split
+  style:grid-template-columns="repeat({grid.cols}, minmax(0, 1fr))"
+  style:grid-template-rows="repeat({grid.rows}, minmax(0, 1fr))"
+>
+  {#each app.tabs as tab (tab.id)}
+    {@const idx = visible.indexOf(tab.id)}
+    <div
+      class="slot"
+      class:hidden={idx === -1}
+      class:focused={split && tab.id === app.activeId}
+      class:excluded={app.broadcast && tab.excluded}
+      style:order={idx}
+      role="presentation"
+      onpointerdown={() => split && app.activate(tab.id)}
+    >
+      {#if split}
+        <div class="pane-head">
+          <span class="dot {tab.status}"></span>
+          <span class="title">{tab.title}</span>
+          {#if tab.session}<span class="host">{tab.session.username ? tab.session.username + '@' : ''}{tab.session.host}</span>{/if}
+          <span class="grow"></span>
+          {#if app.broadcast && (tab.kind === 'ssh' || tab.kind === 'local')}
+            <button
+              class="icon-btn"
+              class:bc-on={!tab.excluded}
+              title={tab.excluded ? t('term.include') : t('term.exclude')}
+              onclick={() => (tab.excluded = !tab.excluded)}
+            >
+              <i class="ti {tab.excluded ? 'ti-broadcast-off' : 'ti-broadcast'}"></i>
+            </button>
+          {/if}
+          <button class="icon-btn" title={t('menu.close')} onclick={() => app.closeTab(tab.id)}><i class="ti ti-x"></i></button>
+        </div>
+      {/if}
+      <div class="pane-body">
+        {#if tab.kind === 'ssh' || tab.kind === 'local'}
+          <TerminalPane {tab} visible={idx !== -1} />
+        {:else if tab.kind === 'sftp'}
+          {#await SftpPane() then m}<m.default {tab} visible={idx !== -1} />{/await}
+        {:else if tab.kind === 'vnc'}
+          {#await VncPane() then m}<m.default {tab} visible={idx !== -1} />{/await}
+        {:else if tab.kind === 'rdp'}
+          {#await RdpPane() then m}<m.default {tab} visible={idx !== -1} />{/await}
+        {/if}
+      </div>
+    </div>
+  {/each}
+
+  {#if app.tabs.length === 0}
+    <Welcome />
+  {/if}
+</div>
+
+<style>
+  .workspace {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    background: var(--bg-term);
+  }
+  .workspace.split {
+    gap: 1px;
+    background: var(--border);
+  }
+  .slot {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg-term);
+    position: relative;
+  }
+  .slot.hidden {
+    display: none;
+  }
+  .split .slot.focused {
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  .slot.excluded .pane-body {
+    opacity: 0.55;
+  }
+  .pane-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 28px;
+    padding: 0 4px 0 10px;
+    background: var(--bg-app);
+    border-bottom: 1px solid var(--border);
+    color: var(--text-dim);
+    font-size: 12px;
+    flex: none;
+  }
+  .focused .pane-head {
+    color: var(--text-strong);
+  }
+  .pane-head .title {
+    font-weight: 500;
+  }
+  .pane-head .host {
+    color: var(--text-mute);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .grow {
+    flex: 1;
+  }
+  .bc-on {
+    color: var(--accent);
+  }
+  .pane-body {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    display: flex;
+  }
+</style>

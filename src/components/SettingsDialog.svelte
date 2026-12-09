@@ -1,0 +1,373 @@
+<script lang="ts">
+  import { open } from '@tauri-apps/plugin-dialog';
+  import { app } from '../lib/state.svelte';
+  import { t } from '../lib/i18n';
+  import { DEFAULT_LOG_FORMAT, type AppSettings } from '../lib/types';
+  import Modal from './Modal.svelte';
+  import * as api from '../lib/api';
+  import { ACTION_IDS, DEFAULT_SHORTCUTS, comboFromEvent, conflicts, effectiveShortcuts, type ActionId } from '../lib/shortcuts';
+
+  let draft = $state<AppSettings>({ ...app.settings, shortcuts: { ...(app.settings.shortcuts ?? {}) } });
+  let error = $state('');
+
+  // ── 단축키 ──
+  const table = $derived(effectiveShortcuts(draft.shortcuts));
+  const bad = $derived(conflicts(table));
+  let recording = $state<ActionId | null>(null);
+
+  function recordKey(e: KeyboardEvent, id: ActionId) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Escape') {
+      recording = null;
+      (e.target as HTMLElement).blur();
+      return;
+    }
+    const combo = comboFromEvent(e);
+    if (!combo) return; // 수정키만 누른 상태
+    // 수정키 없는 일반 글자는 터미널 입력과 겹치므로 받지 않는다
+    if (!/^(Ctrl|Alt)\+/.test(combo) && !/^F\d+$/.test(combo.split('+').pop()!)) return;
+    draft.shortcuts[id] = combo;
+    recording = null;
+    (e.target as HTMLElement).blur();
+  }
+
+  function resetShortcut(id: ActionId) {
+    delete draft.shortcuts[id];
+    draft.shortcuts = { ...draft.shortcuts };
+  }
+
+  const fonts = [
+    { label: 'JetBrains Mono', value: "'JetBrains Mono', 'D2Coding', Consolas, monospace" },
+    { label: 'D2Coding', value: "'D2Coding', 'JetBrains Mono', Consolas, monospace" },
+    { label: 'Consolas', value: "Consolas, 'D2Coding', monospace" },
+    { label: 'Cascadia Mono', value: "'Cascadia Mono', 'D2Coding', Consolas, monospace" },
+    { label: 'Menlo (macOS)', value: "Menlo, 'D2Coding', monospace" },
+    { label: 'SF Mono (macOS)', value: "'SF Mono', Menlo, 'D2Coding', monospace" },
+  ];
+  // 예전 버전에서 저장한 글꼴 값도 목록에 보이게
+  if (!fonts.some((f) => f.value === draft.font_family)) {
+    fonts.unshift({ label: draft.font_family.split(',')[0].replace(/'/g, ''), value: draft.font_family });
+  }
+
+  async function browse(key: 'ssh_log_directory' | 'sftp_log_directory') {
+    const dir = await open({ directory: true, multiple: false });
+    if (typeof dir === 'string') draft[key] = dir;
+  }
+
+  async function save() {
+    try {
+      await app.saveSettings({
+        ...draft,
+        font_size: Math.min(32, Math.max(8, Number(draft.font_size) || 14)),
+        ssh_log_filename_format: draft.ssh_log_filename_format.trim() || DEFAULT_LOG_FORMAT,
+        sftp_log_filename_format: draft.sftp_log_filename_format.trim() || DEFAULT_LOG_FORMAT,
+        // 기본값과 같은 단축키는 저장하지 않는다 (나중에 기본값이 바뀌면 따라가도록)
+        shortcuts: Object.fromEntries(
+          Object.entries(draft.shortcuts).filter(([k, v]) => v && v !== DEFAULT_SHORTCUTS[k as ActionId]),
+        ),
+      });
+      app.settingsOpen = false;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+</script>
+
+{#snippet logSection(kind: 'ssh' | 'sftp')}
+  {@const enableKey = kind === 'ssh' ? 'enable_ssh_log' : 'enable_sftp_log'}
+  {@const dirKey = kind === 'ssh' ? 'ssh_log_directory' : 'sftp_log_directory'}
+  {@const fmtKey = kind === 'ssh' ? 'ssh_log_filename_format' : 'sftp_log_filename_format'}
+  <div class="log">
+    <label class="check">
+      <input type="checkbox" bind:checked={draft[enableKey]} />
+      <span>{kind === 'ssh' ? t('set.sshLog') : t('set.sftpLog')}</span>
+    </label>
+    {#if draft[enableKey]}
+      <div class="sub">
+        <label>
+          <span>{t('set.dir')}</span>
+          <div class="inline">
+            <input bind:value={draft[dirKey]} placeholder={t('set.dirDefault')} spellcheck="false" />
+            <button class="btn" onclick={() => browse(dirKey)}><i class="ti ti-folder-search"></i>{t('set.browse')}</button>
+          </div>
+        </label>
+        <label>
+          <span>{t('set.format')}</span>
+          <input bind:value={draft[fmtKey]} class="mono" spellcheck="false" />
+          <small>{t('set.formatHelp')}</small>
+        </label>
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
+<Modal title={t('set.title')} width={540} onclose={() => (app.settingsOpen = false)}>
+  <section>
+    <h4>{t('set.general')}</h4>
+    <label>
+      <span>{t('set.language')}</span>
+      <select bind:value={draft.language}>
+        <option value="ko">한국어</option>
+        <option value="en">English</option>
+      </select>
+    </label>
+    <div class="themes" role="radiogroup" aria-label={t('set.theme')}>
+      <span>{t('set.theme')}</span>
+      <div class="seg">
+        {#each [['dark', 'ti-moon'], ['light', 'ti-sun'], ['system', 'ti-device-desktop']] as const as [v, icon]}
+          <button class:on={draft.theme === v} role="radio" aria-checked={draft.theme === v} onclick={() => (draft.theme = v)}>
+            <i class="ti {icon}"></i>{t(`set.theme_${v}`)}
+          </button>
+        {/each}
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h4>{t('set.terminal')}</h4>
+    <div class="row">
+      <label class="grow">
+        <span>{t('set.font')}</span>
+        <select bind:value={draft.font_family}>
+          {#each fonts as f}<option value={f.value}>{f.label}</option>{/each}
+        </select>
+      </label>
+      <label class="size">
+        <span>{t('set.fontSize')}</span>
+        <input type="number" min="8" max="32" bind:value={draft.font_size} />
+      </label>
+    </div>
+    <div class="preview" style:font-family={draft.font_family} style:font-size="{draft.font_size}px">
+      user@server:~$ ls -al /var/log · 한글 0O1lI
+    </div>
+    <small>{t('set.zoomHelp')}</small>
+    <label class="check">
+      <input type="checkbox" bind:checked={draft.highlight_keywords} />
+      <span>{t('set.highlight')}</span>
+    </label>
+    <small class="indent">
+      <b class="hl-red">ERROR</b> · <b class="hl-red">FAIL</b> · <b class="hl-yellow">WARN</b> · <b class="hl-green">OK</b> · <b class="hl-green">PASS</b>
+    </small>
+    <label class="check">
+      <input type="checkbox" bind:checked={draft.restore_tabs} />
+      <span>{t('set.restoreTabs')}</span>
+    </label>
+  </section>
+
+  <section>
+    <h4>{t('set.logging')}</h4>
+    {@render logSection('ssh')}
+    {@render logSection('sftp')}
+  </section>
+
+  <section>
+    <h4>{t('set.shortcuts')}</h4>
+    <small>{t('set.shortcutsHelp')}</small>
+    <div class="keys">
+      {#each ACTION_IDS as id}
+        <div class="krow" class:bad={bad.has(id)}>
+          <span class="kname">{t(`sc.${id}`)}</span>
+          <input
+            class="kinput"
+            readonly
+            data-shortcut-input="1"
+            value={recording === id ? t('set.pressKeys') : table[id]}
+            onfocus={() => (recording = id)}
+            onblur={() => recording === id && (recording = null)}
+            onkeydown={(e) => recordKey(e, id)}
+          />
+          {#if draft.shortcuts[id]}
+            <button class="icon-btn" title={t('set.resetKey')} onclick={() => resetShortcut(id)}><i class="ti ti-arrow-back-up"></i></button>
+          {:else}
+            <span class="kpad"></span>
+          {/if}
+        </div>
+      {/each}
+    </div>
+    {#if bad.size}<p class="error">{t('set.keyConflict')}</p>{/if}
+  </section>
+
+  <section>
+    <h4>{t('set.about')}</h4>
+    <div class="about">
+      <span>SeonTerm</span>
+      <button class="btn" onclick={() => api.openNotices().catch((e) => (error = String(e)))}>
+        <i class="ti ti-license"></i>{t('set.licenses')}
+      </button>
+    </div>
+  </section>
+
+  {#if error}<p class="error">{error}</p>{/if}
+
+  {#snippet footer()}
+    <button class="btn" onclick={() => (app.settingsOpen = false)}>{t('dlg.cancel')}</button>
+    <button class="btn primary" onclick={save}>{t('set.save')}</button>
+  {/snippet}
+</Modal>
+
+<style>
+  section {
+    padding: 10px 0 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  section:last-of-type {
+    border-bottom: none;
+  }
+  h4 {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-mute);
+    text-transform: none;
+  }
+  label {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  label > span {
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+  .row {
+    display: flex;
+    gap: 10px;
+  }
+  .grow {
+    flex: 1;
+  }
+  .size {
+    width: 100px;
+  }
+  .preview {
+    background: var(--bg-term);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .check {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+  }
+  .check span {
+    color: var(--text);
+    font-size: 13px;
+  }
+  .log {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .sub {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-left: 23px;
+  }
+  .inline {
+    display: flex;
+    gap: 6px;
+  }
+  .inline input {
+    flex: 1;
+    min-width: 0;
+  }
+  .mono {
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  small {
+    color: var(--text-mute);
+    font-size: 11.5px;
+  }
+  .themes {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .themes > span {
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+  .seg {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .seg button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 7px 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text-dim);
+  }
+  .seg button.on {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--text-strong);
+  }
+  .keys {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .krow {
+    display: grid;
+    grid-template-columns: 1fr 170px 26px;
+    align-items: center;
+    gap: 8px;
+  }
+  .kname {
+    color: var(--text);
+  }
+  .kinput {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    text-align: center;
+    cursor: pointer;
+    padding: 5px 8px;
+  }
+  .kinput:focus {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .krow.bad .kinput {
+    border-color: var(--danger);
+  }
+  .kpad {
+    width: 26px;
+  }
+  .indent {
+    padding-left: 23px;
+    margin-top: -4px;
+  }
+  .hl-red {
+    color: var(--danger);
+  }
+  .hl-yellow {
+    color: var(--warn);
+  }
+  .hl-green {
+    color: var(--ok);
+  }
+  .about {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--text-dim);
+  }
+  .error {
+    color: var(--danger);
+  }
+</style>

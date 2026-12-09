@@ -1,0 +1,302 @@
+//! SFTP·서버 모니터링이 함께 쓰는 SSH 접속 도우미 (russh)
+//!
+//! - 오래된 서버/장비 호환: ssh-rsa 호스트 키, diffie-hellman-group14/1-sha1, ECDH, CBC 암호까지 허용
+//!   (안전한 알고리즘을 앞에 두므로 최신 서버는 그대로 최신 알고리즘으로 협상됨)
+//! - 인증: 개인 키(지정 시) → password → keyboard-interactive
+//! - 점프 호스트(Bastion): 점프 서버에 먼저 접속한 뒤 direct-tcpip 터널로 대상 서버에 접속
+//! - 서버 신원 확인: 시스템 ssh와 같은 ~/.ssh/known_hosts 사용
+//!     * Strict(SFTP): 처음 보는 서버 → HOSTKEY_UNKNOWN 오류(프런트가 지문을 보여주고 승인받음)
+//!     * KnownOnly(모니터링): known_hosts에 이미 있는 서버만 접속 (처음 보거나 바뀐 키면 확인창 없이 실패)
+//!     * 둘 다: 등록된 키와 다르면 HOSTKEY_CHANGED 오류로 거부
+//! - 연결 10초 제한, 30초 keepalive
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
+use russh::keys::known_hosts::learn_known_hosts;
+use russh::keys::{check_known_hosts, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::{cipher, kex, mac, Preferred};
+use serde::Deserialize;
+
+/// 프런트에서 넘어오는 접속 정보
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ConnectOpts {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    /// 개인 키 파일 경로 (비우면 비밀번호 인증)
+    pub key_path: String,
+    /// 점프 호스트 "user@host:port" (비우면 직접 접속)
+    pub jump_host: String,
+    pub jump_password: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum HostKeyPolicy {
+    /// 처음 보는 서버는 사용자 승인 필요
+    Strict,
+    /// known_hosts에 이미 등록된 서버만 접속. 처음 보거나 바뀐 키면 확인창 없이 실패한다.
+    /// (예전에는 자동 등록(TOFU)했으나, 사용자가 ssh에서 확인하기 전에 키를 믿고 비밀번호를 보내는 문제가 있었음)
+    KnownOnly,
+}
+
+/// 승인 대기 중인 호스트 키 ("host:port" → (키, 바뀐 경우 known_hosts 줄 번호))
+fn pending() -> &'static Mutex<HashMap<String, (PublicKey, Option<usize>)>> {
+    static P: OnceLock<Mutex<HashMap<String, (PublicKey, Option<usize>)>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub struct CheckingHandler {
+    host: String,
+    port: u16,
+    policy: HostKeyPolicy,
+}
+
+impl client::Handler for CheckingHandler {
+    type Error = anyhow::Error;
+
+    async fn check_server_key(&mut self, offered: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        // 인증서로 온 경우에도 안에 든 공개 키로 확인한다
+        let server_key: PublicKey = match offered {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
+            PublicKeyOrCertificate::Certificate(cert) => PublicKey::new(cert.public_key().clone(), ""),
+        };
+        let server_key = &server_key;
+        let id = format!("{}:{}", self.host, self.port);
+        let fp = server_key.fingerprint(HashAlg::Sha256).to_string();
+        let fp = fp.trim_start_matches("SHA256:").to_string();
+        match check_known_hosts(&self.host, self.port, server_key) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                if self.policy == HostKeyPolicy::KnownOnly {
+                    return Err(anyhow::anyhow!("Host key of {} is not in known_hosts", id));
+                }
+                pending().lock().unwrap().insert(id, (server_key.clone(), None));
+                Err(anyhow::anyhow!("HOSTKEY_UNKNOWN|{}|{}|{}", self.host, self.port, fp))
+            }
+            Err(russh::keys::Error::KeyChanged { .. }) if self.policy == HostKeyPolicy::KnownOnly => {
+                Err(anyhow::anyhow!("Host key of {} has changed", id))
+            }
+            Err(russh::keys::Error::KeyChanged { line }) => {
+                pending().lock().unwrap().insert(id, (server_key.clone(), Some(line)));
+                Err(anyhow::anyhow!("HOSTKEY_CHANGED|{}|{}|{}", self.host, self.port, fp))
+            }
+            // known_hosts를 읽을 수 없는 경우 등: 처음 보는 서버와 같게 취급
+            Err(_) if self.policy == HostKeyPolicy::KnownOnly => {
+                Err(anyhow::anyhow!("Cannot verify host key of {}", id))
+            }
+            Err(_) => {
+                pending().lock().unwrap().insert(id, (server_key.clone(), None));
+                Err(anyhow::anyhow!("HOSTKEY_UNKNOWN|{}|{}|{}", self.host, self.port, fp))
+            }
+        }
+    }
+}
+
+/// 사용자가 지문을 확인하고 승인한 서버 키를 known_hosts에 등록 (바뀐 키면 예전 줄을 지우고 교체)
+#[tauri::command]
+pub fn trust_host_key(host: String, port: u16) -> Result<(), String> {
+    let id = format!("{}:{}", host, port);
+    let (key, changed_line) = pending()
+        .lock()
+        .unwrap()
+        .remove(&id)
+        .ok_or("No pending host key — connect again first")?;
+    if let Some(line) = changed_line {
+        let path = dirs::home_dir().ok_or("No home folder")?.join(".ssh").join("known_hosts");
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        // KeyChanged의 줄 번호는 1부터
+        let kept: Vec<&str> = text.lines().enumerate().filter(|(i, _)| i + 1 != line).map(|(_, l)| l).collect();
+        std::fs::write(&path, kept.join("\n") + "\n").map_err(|e| e.to_string())?;
+    }
+    learn_known_hosts(&host, port, &key).map_err(|e| format!("Failed to save host key: {}", e))
+}
+
+// 안전한 방식을 앞에, 오래된 장비용(SHA-1 등)을 뒤에 둔다 → 최신 서버는 최신 방식으로 협상
+const KEX: &[kex::Name] = &[
+    kex::MLKEM768X25519_SHA256,
+    kex::CURVE25519,
+    kex::CURVE25519_PRE_RFC_8731,
+    kex::ECDH_SHA2_NISTP256,
+    kex::ECDH_SHA2_NISTP384,
+    kex::ECDH_SHA2_NISTP521,
+    kex::DH_GEX_SHA256,
+    kex::DH_G16_SHA512,
+    kex::DH_G14_SHA256,
+    kex::DH_G14_SHA1,
+    kex::DH_GEX_SHA1,
+    kex::DH_G1_SHA1,
+    kex::EXTENSION_SUPPORT_AS_CLIENT,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+];
+
+const MACS: &[mac::Name] = &[
+    mac::HMAC_SHA512_ETM,
+    mac::HMAC_SHA256_ETM,
+    mac::HMAC_SHA512,
+    mac::HMAC_SHA256,
+    mac::HMAC_SHA1_ETM,
+    mac::HMAC_SHA1,
+];
+
+const CIPHERS: &[cipher::Name] = &[
+    cipher::CHACHA20_POLY1305,
+    cipher::AES_256_GCM,
+    cipher::AES_256_CTR,
+    cipher::AES_192_CTR,
+    cipher::AES_128_CTR,
+    cipher::AES_256_CBC,
+    cipher::AES_192_CBC,
+    cipher::AES_128_CBC,
+];
+
+fn config() -> Arc<client::Config> {
+    // 호스트 키 목록은 기본값(ed25519·ecdsa·rsa-sha2·ssh-rsa 모두 포함)을 그대로 쓴다
+    let preferred = Preferred {
+        kex: Cow::Borrowed(KEX),
+        cipher: Cow::Borrowed(CIPHERS),
+        mac: Cow::Borrowed(MACS),
+        ..Preferred::DEFAULT
+    };
+    Arc::new(client::Config {
+        preferred,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        inactivity_timeout: None,
+        ..Default::default()
+    })
+}
+
+/// 접속 + 인증까지 마친 연결. 점프 호스트를 거쳤으면 그 연결도 함께 들고 있어야 유지된다.
+pub struct SshConn {
+    pub handle: client::Handle<CheckingHandler>,
+    _jump: Option<client::Handle<CheckingHandler>>,
+}
+
+/// "user@host:port" → (user, host, port)
+fn parse_jump(s: &str, default_user: &str) -> (String, String, u16) {
+    let (user, rest) = match s.rsplit_once('@') {
+        Some((u, r)) => (u.to_string(), r.to_string()),
+        None => (default_user.to_string(), s.to_string()),
+    };
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
+        _ => (rest, 22),
+    };
+    (user, host.trim_matches(|c| c == '[' || c == ']').to_string(), port)
+}
+
+/// "~/..." 경로를 홈 폴더 기준으로 바꾼다. 시스템 ssh는 알아서 하지만 russh는 하지 않아서
+/// 같은 키 경로가 터미널에서는 되고 SFTP·모니터링에서는 안 되던 문제를 막는다.
+fn expand_home(path: &str) -> std::path::PathBuf {
+    let rest = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"));
+    match (rest, dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ if path == "~" => dirs::home_dir().unwrap_or_else(|| path.into()),
+        _ => path.into(),
+    }
+}
+
+async fn authenticate(handle: &mut client::Handle<CheckingHandler>, username: &str, password: &str, key_path: &str) -> Result<(), String> {
+    // 1) 개인 키 (암호가 걸린 키면 password를 키 암호로 시도)
+    if !key_path.trim().is_empty() {
+        let pass = if password.is_empty() { None } else { Some(password) };
+        let path = expand_home(key_path.trim());
+        let key = russh::keys::load_secret_key(&path, pass)
+            .or_else(|_| russh::keys::load_secret_key(&path, None))
+            .map_err(|e| format!("Cannot read key file {}: {}", key_path, e))?;
+        // RSA 키는 서버가 지원하는 가장 좋은 해시(SHA-512/256)로 서명
+        let hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
+        let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+        match handle.authenticate_publickey(username, key).await {
+            Ok(AuthResult::Success) => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(format!("Key authentication error: {}", e)),
+        }
+    }
+
+    // 2) password
+    if !password.is_empty() {
+        match handle.authenticate_password(username, password).await {
+            Ok(AuthResult::Success) => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(format!("Authentication error: {}", e)),
+        }
+
+        // 3) keyboard-interactive (password 방식을 꺼 둔 서버 대비)
+        let mut resp = handle
+            .authenticate_keyboard_interactive_start(username, None::<String>)
+            .await
+            .map_err(|e| format!("Authentication error: {}", e))?;
+        for _ in 0..5 {
+            match resp {
+                KeyboardInteractiveAuthResponse::Success => return Ok(()),
+                KeyboardInteractiveAuthResponse::Failure { .. } => break,
+                KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                    let answers = prompts.iter().map(|_| password.to_string()).collect();
+                    resp = handle
+                        .authenticate_keyboard_interactive_respond(answers)
+                        .await
+                        .map_err(|e| format!("Authentication error: {}", e))?;
+                }
+            }
+        }
+    }
+
+    Err(format!("Authentication failed for {}: check the username, password or key", username))
+}
+
+/// 오류 문자열 정리 (호스트 키 오류는 프런트가 알아볼 수 있게 그대로 둔다)
+fn connect_error(target: &str, e: anyhow::Error) -> String {
+    let msg = format!("{:#}", e);
+    if let Some(pos) = msg.find("HOSTKEY_") {
+        return msg[pos..].to_string();
+    }
+    format!("Cannot connect to {}: {}", target, msg)
+}
+
+async fn open(host: &str, port: u16, policy: HostKeyPolicy) -> Result<client::Handle<CheckingHandler>, String> {
+    let handler = CheckingHandler { host: host.to_string(), port, policy };
+    match tokio::time::timeout(Duration::from_secs(10), client::connect(config(), (host, port), handler)).await {
+        Err(_) => Err(format!("Connection to {}:{} timed out (10s)", host, port)),
+        Ok(Err(e)) => Err(connect_error(&format!("{}:{}", host, port), e)),
+        Ok(Ok(h)) => Ok(h),
+    }
+}
+
+/// 접속 + 인증. 실패 시 사람이 읽을 수 있는 메시지 (또는 HOSTKEY_* 형식).
+pub async fn connect(o: &ConnectOpts, policy: HostKeyPolicy) -> Result<SshConn, String> {
+    if o.username.trim().is_empty() {
+        return Err("Username is required".into());
+    }
+
+    if o.jump_host.trim().is_empty() {
+        let mut handle = open(&o.host, o.port, policy).await?;
+        authenticate(&mut handle, &o.username, &o.password, &o.key_path).await?;
+        return Ok(SshConn { handle, _jump: None });
+    }
+
+    // 점프 호스트 경유: 점프 서버 접속·인증 → 대상 서버로 터널 → 그 위에서 SSH
+    let (ju, jh, jp) = parse_jump(o.jump_host.trim(), &o.username);
+    let mut jump = open(&jh, jp, policy).await?;
+    let jpw = if o.jump_password.is_empty() { &o.password } else { &o.jump_password };
+    authenticate(&mut jump, &ju, jpw, &o.key_path)
+        .await
+        .map_err(|e| format!("Jump host {}: {}", jh, e))?;
+    let channel = jump
+        .channel_open_direct_tcpip(o.host.clone(), o.port as u32, "127.0.0.1", 0)
+        .await
+        .map_err(|e| format!("Jump host {} could not reach {}:{}: {}", jh, o.host, o.port, e))?;
+    let handler = CheckingHandler { host: o.host.clone(), port: o.port, policy };
+    let mut handle = tokio::time::timeout(Duration::from_secs(10), client::connect_stream(config(), channel.into_stream(), handler))
+        .await
+        .map_err(|_| format!("Connection to {}:{} via {} timed out", o.host, o.port, jh))?
+        .map_err(|e| connect_error(&format!("{}:{}", o.host, o.port), e))?;
+    authenticate(&mut handle, &o.username, &o.password, &o.key_path).await?;
+    Ok(SshConn { handle, _jump: Some(jump) })
+}

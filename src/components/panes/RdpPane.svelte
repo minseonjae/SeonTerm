@@ -1,0 +1,324 @@
+<script lang="ts">
+  // RDP 화면. Rust(IronRDP)가 화면 조각을 WebSocket으로 보내고, 여기서 canvas에 그린다.
+  //  - 첫 메시지: JSON {"type":"init","width","height"}
+  //  - 이후: 바이너리 "FRME" + x,y,w,h,totalW,totalH(u16 LE) + RGBA 픽셀
+  //  - 입력: JSON {type:'mouse'|'mouse_down'|'mouse_up'|'key', ...}
+  import { onMount } from 'svelte';
+  import { app } from '../../lib/state.svelte';
+  import { t } from '../../lib/i18n';
+  import * as api from '../../lib/api';
+  import { DEFAULT_RDP, type RdpOptions, type Tab } from '../../lib/types';
+  import ConnOverlay from './ConnOverlay.svelte';
+  import CredentialsForm from './CredentialsForm.svelte';
+
+  let { tab, visible }: { tab: Tab; visible: boolean } = $props();
+  // svelte-ignore state_referenced_locally
+  const id = tab.id; // 탭 id는 바뀌지 않음
+  let box: HTMLDivElement;
+  let canvas: HTMLCanvasElement;
+  let ctx: CanvasRenderingContext2D;
+  let ws: WebSocket | null = null;
+  let desktopW = 0;
+  let desktopH = 0;
+  let closedReason = $state<string | null>(null);
+  let failed = false;
+  let disposed = false;
+
+  // 저장된 사용자/비밀번호가 없으면 접속 전에 입력받는다 (RDP는 NLA 인증에 비밀번호가 필요)
+  // svelte-ignore state_referenced_locally
+  let creds = $state<{ user: string; pw: string } | null>(
+    tab.session?.username && tab.session?.password ? { user: tab.session.username, pw: tab.session.password } : null,
+  );
+
+  /** 접속 해상도: '창 크기에 맞춤'이면 지금 보이는 영역 크기 */
+  function resolution(o: RdpOptions): { width: number; height: number } {
+    if (o.resolution === 'fit') {
+      const w = box?.clientWidth || 1600;
+      const h = box?.clientHeight || 900;
+      return { width: Math.max(800, w), height: Math.max(600, h) };
+    }
+    if (o.resolution === 'custom') return { width: o.width, height: o.height };
+    const [w, h] = o.resolution.split('x').map(Number);
+    return { width: w || 1600, height: h || 900 };
+  }
+
+  function submitCreds(user: string, pw: string) {
+    creds = { user, pw };
+    connect();
+  }
+
+  async function connect() {
+    const s = tab.session!;
+    if (!creds) return;
+    closedReason = null;
+    failed = false;
+    app.setStatus(id, 'connecting');
+    // 이전 연결을 먼저 떼어 놓고 닫는다 (닫힘 이벤트가 새 접속의 상태를 "끊김"으로 덮어쓰지 않게)
+    const prev = ws;
+    ws = null;
+    prev?.close();
+    const options = { ...DEFAULT_RDP, ...(s.rdp ?? {}) };
+    try {
+      const endpoint = await api.startRdpSession({
+        targetHost: s.host,
+        targetPort: s.port,
+        username: creds.user,
+        password: creds.pw,
+        ...resolution(options),
+        options,
+      });
+      // 세션을 여는 사이에 탭이 닫혔으면 화면 연결을 하지 않는다 (Rust 쪽은 30초 뒤 스스로 정리됨)
+      if (disposed) return;
+      await new Promise<void>((resolve, reject) => {
+        const sock = new WebSocket(api.wsUrl(endpoint));
+        sock.binaryType = 'arraybuffer';
+        ws = sock;
+        let opened = false;
+        sock.onopen = () => {
+          opened = true;
+          resolve();
+        };
+        sock.onmessage = onMessage;
+        sock.onerror = () => {
+          if (!opened) reject(new Error('RDP bridge connection failed'));
+        };
+        sock.onclose = (ev) => {
+          if (ws !== sock || failed) return;
+          if (tab.status === 'connected') {
+            app.setStatus(id, 'disconnected');
+            closedReason = ev.reason || t('rdp.closed');
+          } else if (opened) {
+            app.setStatus(id, 'error', ev.reason || t('rdp.closed'));
+          }
+        };
+      });
+    } catch (e: any) {
+      if (disposed) return;
+      app.setStatus(id, 'error', e?.message ?? String(e));
+    }
+  }
+
+  function onMessage(ev: MessageEvent) {
+    if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'init') {
+          desktopW = canvas.width = msg.width;
+          desktopH = canvas.height = msg.height;
+          app.setStatus(id, 'connected');
+          canvas.focus();
+        } else if (msg.type === 'clipboard') {
+          // 원격에서 복사한 텍스트 → 내 PC 클립보드
+          lastClip = msg.text ?? '';
+          api.clipboardWrite(lastClip).catch(() => {});
+        } else if (msg.type === 'error') {
+          // Rust에서 보낸 접속 실패 사유 (인증서 확인 필요, 인증 실패, 포트 막힘 등)
+          failed = true;
+          const cert = api.parseRdpCertError(msg.message);
+          if (cert) {
+            app.setStatus(id, 'error', t('hostkey.waiting'));
+            confirmCert(cert);
+            return;
+          }
+          app.setStatus(id, 'error', msg.message);
+          if (/credssp|logon|auth|password|denied/i.test(msg.message) && !tab.session?.password) creds = null;
+        }
+      } catch {
+        /* JSON 아님 */
+      }
+      return;
+    }
+    const buf = ev.data as ArrayBuffer;
+    if (buf.byteLength < 16) return;
+    const v = new DataView(buf);
+    if (v.getUint32(0, false) !== 0x46524d45) return; // "FRME"
+    const x = v.getUint16(4, true);
+    const y = v.getUint16(6, true);
+    const w = v.getUint16(8, true);
+    const h = v.getUint16(10, true);
+    if (!w || !h) return;
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(buf, 16, w * h * 4), w, h), x, y);
+    if (tab.status !== 'connected') app.setStatus(id, 'connected');
+  }
+
+  /** 처음 보는 / 바뀐 RDP 서버 인증서 → 지문 확인 후 승인하면 다시 접속 (비밀번호는 승인 후에만 전송) */
+  async function confirmCert(c: { changed: boolean; host: string; port: number; fp: string }) {
+    const msg = t(c.changed ? 'rdpcert.changed' : 'rdpcert.unknown', { host: `${c.host}:${c.port}`, fp: c.fp });
+    if (!(await app.confirm(msg, c.changed, t(c.changed ? 'hostkey.replace' : 'hostkey.trust')))) {
+      app.setStatus(id, 'error', t('hostkey.rejected'));
+      return;
+    }
+    try {
+      await api.trustRdpCert(c.host, c.port);
+      connect();
+    } catch (e) {
+      app.setStatus(id, 'error', String(e));
+    }
+  }
+
+  // ── 클립보드 (텍스트) ───────────────────────────────
+  // RDP 화면에 들어올 때 내 PC 클립보드를 원격에 알려 둔다 → 원격에서 Ctrl+V 하면 이 내용이 붙는다
+  let lastClip = '';
+  async function syncLocalClipboard() {
+    if (tab.status !== 'connected') return;
+    try {
+      const text = await api.clipboardRead();
+      if (text && text !== lastClip) {
+        lastClip = text;
+        send({ type: 'clipboard', text });
+      }
+    } catch {
+      /* 클립보드를 읽을 수 없음 */
+    }
+  }
+
+  // ── 전체 화면 / 특수 키 ───────────────────────────
+  let isFull = $state(false);
+  async function toggleFull() {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await box.requestFullscreen();
+    } catch {
+      /* 전체 화면 불가 */
+    }
+    canvas.focus();
+  }
+
+  /** 여러 키를 순서대로 누르고 거꾸로 뗀다 (예: Ctrl+Alt+Del) */
+  function sendCombo(codes: string[]) {
+    for (const code of codes) send({ type: 'key', code, key: '', down: true });
+    for (const code of [...codes].reverse()) send({ type: 'key', code, key: '', down: false });
+    canvas.focus();
+  }
+
+  function send(obj: object) {
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  }
+
+  function pos(e: MouseEvent) {
+    const r = canvas.getBoundingClientRect();
+    // canvas는 비율 유지(contain)로 축소되므로 실제 그려진 영역 기준으로 환산
+    const scale = Math.min(r.width / desktopW, r.height / desktopH) || 1;
+    const offX = (r.width - desktopW * scale) / 2;
+    const offY = (r.height - desktopH * scale) / 2;
+    return {
+      x: Math.max(0, Math.min(desktopW - 1, Math.round((e.clientX - r.left - offX) / scale))),
+      y: Math.max(0, Math.min(desktopH - 1, Math.round((e.clientY - r.top - offY) / scale))),
+    };
+  }
+
+  function onKey(e: KeyboardEvent, down: boolean) {
+    e.preventDefault();
+    e.stopPropagation();
+    send({ type: 'key', code: e.code, key: e.key, down });
+  }
+
+  onMount(() => {
+    ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    connect();
+    return () => {
+      disposed = true;
+      const s = ws;
+      ws = null;
+      s?.close();
+    };
+  });
+
+  $effect(() => {
+    if (visible && app.activeId === id && tab.status === 'connected') requestAnimationFrame(() => canvas.focus());
+  });
+
+  // 연결되면 탭 줄 오른쪽에 RDP 도구 버튼 등록 (이 탭을 선택했을 때만 보임)
+  $effect(() => {
+    if (tab.status !== 'connected') {
+      delete app.paneActions[id];
+      return;
+    }
+    app.paneActions[id] = [
+      { id: 'cad', label: 'Ctrl+Alt+Del', icon: 'ti-keyboard', title: t('rdp.cad'), run: () => sendCombo(['ControlLeft', 'AltLeft', 'Delete']) },
+      { id: 'win', label: 'Win', icon: 'ti-brand-windows', title: t('rdp.win'), run: () => sendCombo(['MetaLeft']) },
+      {
+        id: 'full',
+        label: isFull ? t('rdp.exitFullscreen') : t('rdp.fullscreen'),
+        icon: isFull ? 'ti-arrows-minimize' : 'ti-arrows-maximize',
+        title: t('rdp.fullscreenHint'),
+        run: toggleFull,
+      },
+    ];
+  });
+  onMount(() => () => {
+    delete app.paneActions[id];
+  });
+
+  // 전체 화면 상태 (Esc로 빠져나온 경우도 반영)
+  $effect(() => {
+    const onFs = () => (isFull = document.fullscreenElement === box);
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  });
+</script>
+
+<div class="rdp" bind:this={box}>
+  <canvas
+    bind:this={canvas}
+    width="1600"
+    height="900"
+    tabindex="0"
+    onfocus={syncLocalClipboard}
+    onmouseenter={syncLocalClipboard}
+    onmousemove={(e) => send({ type: 'mouse', ...pos(e), buttons: e.buttons })}
+    onmousedown={(e) => {
+      canvas.focus();
+      send({ type: 'mouse_down', ...pos(e), button: e.button });
+    }}
+    onmouseup={(e) => send({ type: 'mouse_up', ...pos(e), button: e.button })}
+    oncontextmenu={(e) => e.preventDefault()}
+    onkeydown={(e) => onKey(e, true)}
+    onkeyup={(e) => onKey(e, false)}
+  ></canvas>
+  {#if closedReason}
+    <div class="closed">
+      <span>{closedReason}</span>
+      <button class="btn" onclick={connect}><i class="ti ti-refresh"></i>{t('conn.retry')}</button>
+    </div>
+  {/if}
+  {#if !creds && tab.session}
+    <CredentialsForm session={tab.session} onsubmit={submitCreds} />
+  {:else}
+    <ConnOverlay {tab} onretry={connect} />
+  {/if}
+</div>
+
+<style>
+  .rdp {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    position: relative;
+    background: #0b0b0f;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    outline: none;
+    cursor: default;
+  }
+  .closed {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    background: rgba(0, 0, 0, 0.75);
+    color: var(--text-strong);
+    z-index: 4;
+  }
+</style>

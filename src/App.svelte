@@ -1,0 +1,238 @@
+<script lang="ts">
+  import { onMount, tick } from 'svelte';
+  import {
+    getCurrentWindow,
+    availableMonitors,
+    currentMonitor,
+    LogicalSize,
+    PhysicalPosition,
+  } from '@tauri-apps/api/window';
+  import { app, localStore } from './lib/state.svelte';
+  import { matchAction } from './lib/shortcuts';
+  import { resolveTheme } from './lib/theme';
+  import MultiPasteDialog from './components/MultiPasteDialog.svelte';
+  import BulkCreateDialog from './components/BulkCreateDialog.svelte';
+  import Toolbar from './components/Toolbar.svelte';
+  import Sidebar from './components/Sidebar.svelte';
+  import TabBar from './components/TabBar.svelte';
+  import Workspace from './components/Workspace.svelte';
+  import StatusBar from './components/StatusBar.svelte';
+  import SessionDialog from './components/SessionDialog.svelte';
+  import SettingsDialog from './components/SettingsDialog.svelte';
+  import ContextMenu from './components/ContextMenu.svelte';
+  import AskDialog from './components/AskDialog.svelte';
+  import Toasts from './components/Toasts.svelte';
+
+  let sidebarWidth = $state(Number(localStore.get('sidebarWidth')) || 240);
+
+  onMount(() => {
+    app.init();
+    restoreWindow();
+  });
+
+  // 열린 탭·배치·사이드바 폭 저장 (초기 복원이 끝난 뒤부터)
+  $effect(() => {
+    if (!app.ready) return;
+    void app.tabs.map((t) => t.id + t.title).join();
+    void app.activeId;
+    app.persistTabs();
+  });
+  $effect(() => {
+    if (app.ready) localStore.set('layout', app.layout);
+  });
+  $effect(() => {
+    localStore.set('sidebarWidth', String(sidebarWidth));
+  });
+
+  // 테마 적용 ('system'이면 OS 설정이 바뀔 때도 따라감)
+  let systemTick = $state(0);
+  $effect(() => {
+    void systemTick;
+    document.documentElement.dataset.theme = resolveTheme(app.settings.theme);
+  });
+  onMount(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const onChange = () => systemTick++;
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  });
+
+  // ── 창 크기·위치 기억 ─────────────────────────────
+  // 첫 실행 때 터미널 영역(Workspace) 크기. 툴바·탭바·상태바·사이드바는 이 크기에 더해진다
+  const FIRST_WORKSPACE = { w: 1280, h: 720 };
+
+  async function restoreWindow() {
+    const win = getCurrentWindow();
+    try {
+      // 창이 놓인 모니터의 작업 영역(메뉴 막대·Dock·작업 표시줄 제외)을 논리 크기로 구한다
+      const mon = await currentMonitor();
+      const area = mon
+        ? mon.workArea.size.toLogical(mon.scaleFactor)
+        : { width: window.screen.availWidth, height: window.screen.availHeight };
+      // 화면보다 큰 창이 되지 않게 줄인다 (창 테두리·제목 표시줄 여유 40px)
+      const fit = (w: number, h: number) =>
+        new LogicalSize(Math.min(w, area.width), Math.min(h, area.height - 40));
+
+      // v2: 크기를 논리 크기로 저장 (예전 물리 크기 저장값은 Retina↔일반 모니터에서 크기가 틀어져 버림)
+      const saved = JSON.parse(localStore.get('window') || 'null');
+      if (saved?.v === 2 && saved.w > 400 && saved.h > 300) {
+        await win.setSize(fit(saved.w, saved.h));
+        // 저장된 위치가 지금 연결된 모니터 안에 있을 때만 옮긴다 (모니터를 뺀 경우 대비)
+        const monitors = await availableMonitors();
+        const inside = monitors.some(
+          (m) =>
+            saved.x + 50 >= m.position.x &&
+            saved.y + 20 >= m.position.y &&
+            saved.x + 50 <= m.position.x + m.size.width &&
+            saved.y + 20 <= m.position.y + m.size.height,
+        );
+        if (inside) await win.setPosition(new PhysicalPosition(saved.x, saved.y));
+        else await win.center();
+        if (saved.max) await win.maximize();
+      } else {
+        // 첫 실행: 지금 창에서 터미널 영역을 뺀 나머지(툴바·사이드바 등) 크기를 재서 더한다
+        await tick();
+        const ws = document.querySelector('.workspace');
+        const chromeW = ws ? window.innerWidth - ws.clientWidth : sidebarWidth;
+        const chromeH = ws ? window.innerHeight - ws.clientHeight : 120;
+        await win.setSize(fit(FIRST_WORKSPACE.w + chromeW, FIRST_WORKSPACE.h + chromeH));
+        await win.center();
+      }
+    } catch {
+      /* 복원 실패 시 tauri.conf.json의 기본 크기로 둔다 */
+    } finally {
+      // 창은 숨긴 채로 시작한다(tauri.conf.json visible: false). 크기를 맞춘 뒤 보여 줘서 튀는 모습을 없앤다
+      await win.show().catch(() => {});
+      await win.setFocus().catch(() => {});
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const save = () => {
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        try {
+          const max = await win.isMaximized();
+          const prev = JSON.parse(localStore.get('window') || '{}');
+          if (max) {
+            localStore.set('window', JSON.stringify({ ...prev, max: true }));
+          } else {
+            const pos = await win.outerPosition();
+            const size = (await win.innerSize()).toLogical(await win.scaleFactor());
+            localStore.set(
+              'window',
+              JSON.stringify({ v: 2, x: pos.x, y: pos.y, w: Math.round(size.width), h: Math.round(size.height), max: false }),
+            );
+          }
+        } catch {
+          /* 무시 */
+        }
+      }, 500);
+    };
+    win.onResized(save);
+    win.onMoved(save);
+  }
+
+  // ── 단축키 (설정에서 바꿀 수 있음) ─────────────────
+  function onKeydown(e: KeyboardEvent) {
+    // 단축키 입력 칸에서는 가로채지 않는다
+    if ((e.target as HTMLElement)?.dataset?.shortcutInput) return;
+    const action = matchAction(e, app.settings.shortcuts);
+    if (!action) return;
+    e.preventDefault();
+    e.stopPropagation();
+    app.runAction(action);
+  }
+
+  // 입력창 밖에서는 브라우저 기본 우클릭 메뉴를 막는다
+  function onContextMenu(e: MouseEvent) {
+    const el = e.target as HTMLElement;
+    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') e.preventDefault();
+  }
+
+  function startResize(e: PointerEvent) {
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    const move = (ev: PointerEvent) => {
+      sidebarWidth = Math.min(420, Math.max(170, startW + ev.clientX - startX));
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  }
+</script>
+
+<svelte:window onkeydowncapture={onKeydown} oncontextmenu={onContextMenu} />
+
+<div class="shell">
+  <Toolbar />
+  <div class="main">
+    <aside style:width="{sidebarWidth}px">
+      <Sidebar />
+    </aside>
+    <div class="resizer" role="separator" aria-orientation="vertical" onpointerdown={startResize}></div>
+    <section class="content">
+      <TabBar />
+      <Workspace />
+    </section>
+  </div>
+  <StatusBar />
+</div>
+
+<!-- {#key}: 내용이 바뀌면 새로 그려서 열릴 때 값으로 다시 초기화 -->
+{#key app.dialog}
+  {#if app.dialog}<SessionDialog dlg={app.dialog} />{/if}
+{/key}
+{#if app.settingsOpen}
+  <SettingsDialog />
+{/if}
+{#if app.multiPasteOpen}
+  <MultiPasteDialog />
+{/if}
+{#if app.bulkOpen}
+  <BulkCreateDialog folder={app.bulkOpen.folder} />
+{/if}
+{#key app.ask}
+  {#if app.ask}<AskDialog ask={app.ask} />{/if}
+{/key}
+{#key app.menu}
+  {#if app.menu}<ContextMenu menu={app.menu} />{/if}
+{/key}
+<Toasts />
+
+<style>
+  .shell {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+  }
+  .main {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  aside {
+    flex: none;
+    background: var(--bg-side);
+    border-right: 1px solid var(--border);
+    min-width: 0;
+  }
+  .resizer {
+    width: 4px;
+    margin-left: -2px;
+    margin-right: -2px;
+    cursor: col-resize;
+    z-index: 2;
+  }
+  .resizer:hover {
+    background: var(--accent-soft);
+  }
+  .content {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: var(--bg-term);
+  }
+</style>

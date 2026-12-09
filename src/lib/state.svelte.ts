@@ -1,0 +1,585 @@
+// 앱 전체 상태 (Svelte 5 runes). 컴포넌트는 `app`을 import해서 읽고 메서드로 바꾼다.
+import { open as openFile, save as saveFile } from '@tauri-apps/plugin-dialog';
+import * as api from './api';
+import { t } from './i18n';
+import type { ActionId } from './shortcuts';
+import {
+  DEFAULT_SETTINGS,
+  kindOf,
+  type AppSettings,
+  type Folder,
+  type Layout,
+  type MonitorData,
+  type Session,
+  type SessionType,
+  type Tab,
+  type TabKind,
+} from './types';
+
+export type DialogState =
+  | { mode: 'quick'; type: SessionType }
+  | { mode: 'new'; type: SessionType; folder: string }
+  | { mode: 'edit'; session: Session };
+
+export interface MenuItem {
+  label?: string;
+  icon?: string;
+  danger?: boolean;
+  divider?: boolean;
+  action?: () => void;
+}
+
+export interface PaneAction {
+  id: string;
+  label: string;
+  icon: string;
+  title?: string;
+  run: () => void;
+}
+
+export interface Toast {
+  id: number;
+  text: string;
+  kind: 'info' | 'success' | 'error';
+}
+
+interface AskState {
+  kind: 'confirm' | 'prompt';
+  message: string;
+  value: string;
+  danger: boolean;
+  /** 확인 버튼 문구 (없으면 위험=삭제, 아니면 확인) */
+  okLabel?: string;
+  resolve: (v: string | null) => void;
+}
+
+/** 터미널 탭이 등록하는 입력 처리기 (동시 입력 시 다른 탭에서도 호출됨) */
+/** fromSelf: 이 탭에서 직접 친 입력인지 (false면 동시입력으로 다른 탭에서 온 것) */
+type InputHandler = (data: string, fromSelf: boolean) => void;
+
+/** localStorage 래퍼 (막혀 있어도 앱이 멈추지 않게) */
+export const localStore = {
+  get(key: string): string | null {
+    try {
+      return localStorage.getItem(`seonterm.${key}`);
+    } catch {
+      return null;
+    }
+  },
+  set(key: string, value: string) {
+    try {
+      localStorage.setItem(`seonterm.${key}`, value);
+    } catch {
+      /* 저장 불가 */
+    }
+  },
+};
+
+let tabSeq = 0;
+let toastSeq = 0;
+
+class AppStore {
+  sessions = $state<Session[]>([]);
+  folders = $state<Folder[]>([]);
+  settings = $state<AppSettings>({ ...DEFAULT_SETTINGS });
+
+  tabs = $state<Tab[]>([]);
+  activeId = $state<string | null>(null);
+  layout = $state<Layout>('single');
+  broadcast = $state(false);
+
+  dialog = $state<DialogState | null>(null);
+  settingsOpen = $state(false);
+  menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
+  ask = $state<AskState | null>(null);
+  toasts = $state<Toast[]>([]);
+  monitor = $state<Record<string, MonitorData>>({});
+
+  private inputHandlers = new Map<string, InputHandler>();
+
+  get activeTab(): Tab | undefined {
+    return this.tabs.find((t) => t.id === this.activeId);
+  }
+
+  get terminalTabs(): Tab[] {
+    return this.tabs.filter((t) => t.kind === 'ssh' || t.kind === 'local');
+  }
+
+  /**
+   * 지금 화면에 보여야 하는 탭 id들
+   *  - 동시입력 켜짐: 모든 터미널 탭을 자동 분할 (SFTP 등 다른 탭을 보고 있으면 그 탭만)
+   *  - 분할 켜짐: 종류와 관계없이 열린 탭 전부
+   *  - 그 외: 활성 탭 하나
+   */
+  get visibleIds(): string[] {
+    const active = this.activeTab;
+    if (!active) return [];
+    const isTerm = active.kind === 'ssh' || active.kind === 'local';
+    if (this.broadcast && isTerm) return this.terminalTabs.map((t) => t.id);
+    if (this.layout !== 'single' && !this.broadcast) return this.tabs.map((t) => t.id);
+    return [active.id];
+  }
+
+  /** 실제로 적용되는 배치 (동시입력 중 단일 화면이면 격자로 자동 분할) */
+  get effectiveLayout(): Layout {
+    if (this.broadcast && this.layout === 'single') return 'grid';
+    return this.layout;
+  }
+
+  toggleBroadcast() {
+    this.broadcast = !this.broadcast;
+    // 켤 때 터미널이 아닌 탭을 보고 있었다면 첫 터미널 탭으로 전환
+    if (this.broadcast && this.activeTab && !this.terminalTabs.includes(this.activeTab)) {
+      const first = this.terminalTabs[0];
+      if (first) this.activeId = first.id;
+    }
+  }
+
+  // ── 초기 로드 ───────────────────────────────────
+  async init() {
+    try {
+      this.settings = { ...DEFAULT_SETTINGS, ...(await api.getSettings()) };
+    } catch (e) {
+      console.error('settings load failed', e);
+    }
+    await this.reloadSessions();
+    api.onMonitorData((d) => {
+      this.monitor[d.session_id] = d;
+    });
+    if (this.settings.restore_tabs) this.restoreTabs();
+    this.layout = (localStore.get('layout') as Layout) || 'single';
+    this.ready = true;
+  }
+
+  /** 초기 로드(탭 복원 포함)가 끝났는지 — 끝나기 전에는 탭 목록을 저장하지 않는다 */
+  ready = $state(false);
+
+  // ── 탭 복원 (localStorage) ─────────────────────
+  /** 열린 탭 목록 저장. 저장 세션은 id만, 빠른 연결은 비밀번호(점프 호스트 비밀번호 포함)를 뺀 정보만 남긴다 */
+  persistTabs() {
+    const list = this.tabs.map((t) => ({
+      kind: t.kind,
+      title: t.title,
+      sessionId: t.session && this.sessions.some((s) => s.id === t.session!.id) ? t.session.id : null,
+      quick: t.session && !this.sessions.some((s) => s.id === t.session!.id) ? { ...t.session, password: '', jump_password: '' } : null,
+      active: t.id === this.activeId,
+    }));
+    localStore.set('tabs', JSON.stringify(list));
+  }
+
+  private restoreTabs() {
+    let list: { kind: TabKind; sessionId: string | null; quick: Session | null; active: boolean }[] = [];
+    try {
+      list = JSON.parse(localStore.get('tabs') || '[]');
+    } catch {
+      return;
+    }
+    let activeIdx = -1;
+    list.forEach((item, i) => {
+      if (item.active) activeIdx = i;
+      if (item.kind === 'local') this.openLocal();
+      else if (item.sessionId) {
+        const s = this.sessions.find((x) => x.id === item.sessionId);
+        if (s) this.openSession(s);
+      } else if (item.quick) this.openSession(item.quick);
+    });
+    if (activeIdx >= 0 && this.tabs[activeIdx]) this.activeId = this.tabs[activeIdx].id;
+  }
+
+  // ── 글자 크기 (Ctrl+휠 / Ctrl+= / Ctrl+-) ─────────
+  private fontSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  zoomFont(delta: number) {
+    const next = delta === 0 ? DEFAULT_SETTINGS.font_size : Math.min(32, Math.max(8, this.settings.font_size + delta));
+    if (next === this.settings.font_size) return;
+    this.settings.font_size = next;
+    clearTimeout(this.fontSaveTimer);
+    this.fontSaveTimer = setTimeout(() => api.saveSettings({ ...this.settings }).catch(() => {}), 600);
+  }
+
+  // ── 단축키 동작 ───────────────────────────────
+  /** 활성 터미널에 찾기 창을 열라는 신호 (값이 바뀔 때마다 한 번) */
+  findRequest = $state(0);
+
+  runAction(action: ActionId) {
+    switch (action) {
+      case 'newSession':
+        this.dialog = { mode: 'quick', type: 'SSH' };
+        break;
+      case 'closeTab':
+        if (this.activeId) this.closeTab(this.activeId);
+        break;
+      case 'localShell':
+        this.openLocal();
+        break;
+      case 'nextTab':
+        this.cycleTab(1);
+        break;
+      case 'prevTab':
+        this.cycleTab(-1);
+        break;
+      case 'find':
+        this.findRequest++;
+        break;
+      case 'zoomIn':
+        this.zoomFont(1);
+        break;
+      case 'zoomOut':
+        this.zoomFont(-1);
+        break;
+      case 'zoomReset':
+        this.zoomFont(0);
+        break;
+      case 'toggleMulti':
+        this.toggleBroadcast();
+        break;
+      case 'multiPaste':
+        this.multiPasteOpen = true;
+        break;
+      case 'settings':
+        this.settingsOpen = true;
+        break;
+    }
+  }
+
+  // ── 탭별 도구 버튼 (활성 탭일 때 탭 줄 오른쪽에 표시) ─────
+  /** 탭 id → 버튼 목록. RDP 탭 등이 열릴 때 등록하고 닫힐 때 지운다 */
+  paneActions = $state<Record<string, PaneAction[]>>({});
+
+  // ── 동시 붙여넣기 / 일괄 생성 ──────────────────
+  multiPasteOpen = $state(false);
+  /** IP 범위로 세션 일괄 생성 창 (folder = 기본 폴더) */
+  bulkOpen = $state<{ folder: string } | null>(null);
+
+  /** 여러 세션 삭제 (한 번만 확인) */
+  async removeSessions(list: Session[]) {
+    if (!list.length) return;
+    if (list.length === 1) return this.removeSession(list[0]);
+    if (!(await this.confirm(t('confirm.deleteSessions', { n: list.length }), true))) return;
+    for (const s of list) await api.deleteSession(s.id);
+    await this.reloadSessions();
+  }
+
+  /** 여러 세션을 한 폴더로 이동 */
+  async moveSessions(ids: string[], folder: string) {
+    for (const id of ids) await this.moveSession(id, folder);
+  }
+
+  /** 고른 터미널들에 같은 내용을 보낸다 (연결된 터미널만 받음) */
+  pasteTo(tabIds: string[], text: string) {
+    const data = text.replace(/\r?\n/g, '\r');
+    for (const id of tabIds) this.inputHandlers.get(id)?.(data, false);
+  }
+
+  async reloadSessions() {
+    try {
+      const [sessions, folders] = await Promise.all([api.getSessions(), api.getFolders()]);
+      this.sessions = sessions.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+      // 순서 번호가 있는 폴더가 앞, 없는(0) 폴더는 이름순으로 뒤
+      const ord = (f: Folder) => (f.order ? f.order : Number.MAX_SAFE_INTEGER);
+      this.folders = folders.sort((a, b) => ord(a) - ord(b) || a.name.localeCompare(b.name));
+    } catch (e) {
+      this.toast(String(e), 'error');
+    }
+  }
+
+  // ── 탭 ─────────────────────────────────────────
+  private uniqueTitle(base: string): string {
+    const names = new Set(this.tabs.map((t) => t.title));
+    if (!names.has(base)) return base;
+    let n = 2;
+    while (names.has(`${base} (${n})`)) n++;
+    return `${base} (${n})`;
+  }
+
+  private addTab(kind: TabKind, title: string, session: Session | null): Tab {
+    const tab: Tab = {
+      id: `tab-${Date.now()}-${++tabSeq}`,
+      kind,
+      title: this.uniqueTitle(title),
+      session,
+      status: kind === 'local' ? 'connected' : 'connecting',
+      excluded: false,
+    };
+    this.tabs.push(tab);
+    this.activeId = tab.id;
+    return tab;
+  }
+
+  openSession(session: Session) {
+    const title = session.name || session.host;
+    this.addTab(kindOf(session.session_type), title, { ...session });
+  }
+
+  openLocal(title = 'Local') {
+    this.addTab('local', title, null);
+  }
+
+  /** 같은 서버에 다른 계정으로 새 탭 (login as: 부터 다시 입력) */
+  reconnectAs(tabId: string) {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (tab?.session) this.openSession({ ...tab.session, username: '', password: '' });
+  }
+
+  reconnect(tabId: string) {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (tab?.session) this.openSession(tab.session);
+    else if (tab?.kind === 'local') this.openLocal();
+  }
+
+  setStatus(tabId: string, status: Tab['status'], error?: string) {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (tab) {
+      tab.status = status;
+      tab.error = error;
+    }
+  }
+
+  activate(tabId: string) {
+    this.activeId = tabId;
+  }
+
+  closeTab(tabId: string) {
+    const idx = this.tabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+    this.tabs.splice(idx, 1);
+    delete this.monitor[tabId];
+    if (this.activeId === tabId) {
+      this.activeId = this.tabs[Math.min(idx, this.tabs.length - 1)]?.id ?? null;
+    }
+  }
+
+  closeOthers(tabId: string) {
+    this.tabs = this.tabs.filter((t) => t.id === tabId);
+    this.activeId = tabId;
+  }
+
+  /** 기준 탭의 왼쪽(-1) 또는 오른쪽(1) 탭을 모두 닫는다 */
+  closeSide(tabId: string, side: -1 | 1) {
+    const idx = this.tabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+    const keep = this.tabs.filter((_, i) => (side === 1 ? i <= idx : i >= idx));
+    const keepIds = new Set(keep.map((t) => t.id));
+    for (const t of this.tabs) if (!keepIds.has(t.id)) delete this.monitor[t.id];
+    this.tabs = keep;
+    if (!this.activeId || !keepIds.has(this.activeId)) this.activeId = tabId;
+  }
+
+  cycleTab(dir: 1 | -1) {
+    if (this.tabs.length < 2) return;
+    const idx = this.tabs.findIndex((t) => t.id === this.activeId);
+    this.activeId = this.tabs[(idx + dir + this.tabs.length) % this.tabs.length].id;
+  }
+
+  isConnected(sessionId: string): boolean {
+    return this.tabs.some((t) => t.session?.id === sessionId && t.status === 'connected');
+  }
+
+  // ── 터미널 입력 (동시 입력 지원) ───────────────
+  registerInput(tabId: string, handler: InputHandler) {
+    this.inputHandlers.set(tabId, handler);
+  }
+
+  unregisterInput(tabId: string) {
+    this.inputHandlers.delete(tabId);
+  }
+
+  sendInput(fromId: string, data: string) {
+    const from = this.tabs.find((t) => t.id === fromId);
+    if (this.broadcast && from && !from.excluded) {
+      for (const t of this.terminalTabs) {
+        if (!t.excluded) this.inputHandlers.get(t.id)?.(data, t.id === fromId);
+      }
+    } else {
+      this.inputHandlers.get(fromId)?.(data, true);
+    }
+  }
+
+  // ── 세션 저장소 ────────────────────────────────
+  async saveSession(session: Session): Promise<Session> {
+    const saved = await api.saveSession(session);
+    await this.reloadSessions();
+    return saved;
+  }
+
+  async removeSession(session: Session) {
+    if (!(await this.confirm(t('confirm.deleteSession', { name: session.name }), true))) return;
+    await api.deleteSession(session.id);
+    await this.reloadSessions();
+  }
+
+  /**
+   * 세션을 folder로 옮긴다. targetId가 있으면 그 세션의 앞(before)/뒤(after)에, 없으면 맨 뒤에.
+   */
+  async moveSession(sessionId: string, folder: string, targetId?: string, position: 'before' | 'after' = 'before') {
+    const list = this.sessions.map((s) => ({ ...s }));
+    const from = list.findIndex((s) => s.id === sessionId);
+    if (from === -1 || sessionId === targetId) return;
+    const [moved] = list.splice(from, 1);
+    moved.folder = folder;
+    let to = targetId ? list.findIndex((s) => s.id === targetId) : -1;
+    if (to !== -1 && position === 'after') to++;
+    list.splice(to === -1 ? list.length : to, 0, moved);
+    // 순서가 바뀐 세션만 저장
+    const changed = list.filter((s, i) => {
+      const orig = this.sessions.find((o) => o.id === s.id);
+      s.order = i + 1;
+      return !orig || orig.order !== s.order || orig.folder !== s.folder;
+    });
+    await Promise.all(changed.map((s) => api.saveSession(s)));
+    await this.reloadSessions();
+  }
+
+  /**
+   * 폴더를 parent 아래로 옮긴다. targetId(같은 parent 안의 폴더)가 있으면 그 앞/뒤에, 없으면 맨 뒤에.
+   * 같은 parent 안 형제 폴더들의 순서 번호를 1부터 다시 매긴다.
+   */
+  async placeFolder(folderId: string, parent: string, targetId?: string, position: 'before' | 'after' = 'before') {
+    const folder = this.folders.find((f) => f.id === folderId);
+    if (!folder || folderId === parent || folderId === targetId) return;
+    // 자기 하위 폴더 안으로는 옮길 수 없음
+    for (let p = parent, i = 0; p && i < 50; i++) {
+      if (p === folderId) return;
+      p = this.folders.find((f) => f.id === p)?.parent ?? '';
+    }
+    const siblings = this.folders.filter((f) => (f.parent ?? '') === parent && f.id !== folderId).map((f) => ({ ...f }));
+    let to = targetId ? siblings.findIndex((f) => f.id === targetId) : -1;
+    if (to !== -1 && position === 'after') to++;
+    siblings.splice(to === -1 ? siblings.length : to, 0, { ...folder, parent });
+    const changed = siblings.filter((f, i) => {
+      const orig = this.folders.find((o) => o.id === f.id);
+      f.order = i + 1;
+      return !orig || orig.order !== f.order || (orig.parent ?? '') !== f.parent;
+    });
+    await Promise.all(changed.map((f) => api.saveFolder(f)));
+    await this.reloadSessions();
+  }
+
+  /** parent가 있으면 그 폴더의 하위 폴더로 만든다 */
+  async createFolder(parent = '') {
+    const name = await this.prompt(t('prompt.folderName'), '');
+    if (!name?.trim()) return;
+    const last = Math.max(0, ...this.folders.filter((f) => (f.parent ?? '') === parent).map((f) => f.order ?? 0));
+    await api.saveFolder({ id: '', name: name.trim(), parent, order: last + 1 });
+    await this.reloadSessions();
+  }
+
+  async moveFolder(folder: Folder, parent: string) {
+    await this.placeFolder(folder.id, parent);
+  }
+
+  async renameFolder(folder: Folder) {
+    const name = await this.prompt(t('prompt.folderName'), folder.name);
+    if (!name?.trim() || name.trim() === folder.name) return;
+    await api.saveFolder({ ...folder, name: name.trim() });
+    await this.reloadSessions();
+  }
+
+  async removeFolder(folder: Folder) {
+    if (!(await this.confirm(t('confirm.deleteFolder', { name: folder.name }), true))) return;
+    await api.deleteFolder(folder.id);
+    await this.reloadSessions();
+  }
+
+  // ── 세션 내보내기 / 불러오기 ──────────────────
+  async exportSessions(includePasswords: boolean) {
+    if (includePasswords && !(await this.confirm(t('xfer.pwWarning')))) return;
+    const date = new Date().toISOString().slice(0, 10);
+    const path = await saveFile({
+      defaultPath: `seonterm-sessions-${date}.json`,
+      filters: [{ name: 'SeonTerm sessions', extensions: ['json'] }],
+    });
+    if (!path) return;
+    try {
+      const n = await api.exportSessions(path, includePasswords);
+      this.toast(t('xfer.exported', { n }), 'success');
+    } catch (e) {
+      this.toast(String(e), 'error');
+    }
+  }
+
+  async importSessions() {
+    const path = await openFile({
+      multiple: false,
+      filters: [{ name: 'SeonTerm sessions', extensions: ['json'] }],
+    });
+    if (typeof path !== 'string') return;
+    try {
+      const r = await api.importSessions(path);
+      await this.reloadSessions();
+      const extra = [
+        r.skipped ? t('xfer.skipped', { n: r.skipped }) : '',
+        r.invalid ? t('xfer.invalid', { n: r.invalid }) : '',
+      ]
+        .filter(Boolean)
+        .join(', ');
+      this.toast(t('xfer.imported', { n: r.added }) + (extra ? ` (${extra})` : ''), r.added || !r.invalid ? 'success' : 'error');
+    } catch (e) {
+      this.toast(String(e), 'error');
+    }
+  }
+
+  async saveSettings(next: AppSettings) {
+    await api.saveSettings(next);
+    this.settings = { ...next };
+  }
+
+  // ── 공용 UI ────────────────────────────────────
+  openMenu(e: MouseEvent, items: MenuItem[]) {
+    e.preventDefault();
+    e.stopPropagation();
+    this.menu = { x: e.clientX, y: e.clientY, items };
+  }
+
+  toast(text: string, kind: Toast['kind'] = 'info') {
+    const id = ++toastSeq;
+    this.toasts.push({ id, text, kind });
+    setTimeout(() => {
+      this.toasts = this.toasts.filter((t) => t.id !== id);
+    }, kind === 'error' ? 6000 : 3000);
+  }
+
+  /**
+   * 서버 신원 확인 오류면 지문을 보여주고 승인받아 known_hosts에 등록한다.
+   * true = 승인·등록 완료(다시 접속하면 됨), false = 거절했거나 신원 확인 오류가 아님
+   */
+  async confirmHostKey(err: unknown): Promise<boolean> {
+    const k = api.parseHostKeyError(err);
+    if (!k) return false;
+    const msg = t(k.changed ? 'hostkey.changed' : 'hostkey.unknown', { host: `${k.host}:${k.port}`, fp: k.fp });
+    if (!(await this.confirm(msg, k.changed, t(k.changed ? 'hostkey.replace' : 'hostkey.trust')))) return false;
+    try {
+      await api.trustHostKey(k.host, k.port);
+      return true;
+    } catch (e) {
+      this.toast(String(e), 'error');
+      return false;
+    }
+  }
+
+  /** 확인창이 이미 떠 있으면 줄을 세웠다가 앞의 것이 닫히면 띄운다
+   *  (예전에는 덮어써서 앞의 확인을 기다리던 쪽이 영원히 멈췄음 — 예: SFTP 탭 두 개가 동시에 서버 신원 확인) */
+  private askQueue: AskState[] = [];
+  private showAsk(a: AskState) {
+    const done = a.resolve;
+    a.resolve = (v) => {
+      done(v);
+      if (!this.ask) this.ask = this.askQueue.shift() ?? null;
+    };
+    if (this.ask) this.askQueue.push(a);
+    else this.ask = a;
+  }
+
+  confirm(message: string, danger = false, okLabel?: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      this.showAsk({ kind: 'confirm', message, value: '', danger, okLabel, resolve: (v) => resolve(v !== null) });
+    });
+  }
+
+  prompt(message: string, value: string): Promise<string | null> {
+    return new Promise((resolve) => {
+      this.showAsk({ kind: 'prompt', message, value, danger: false, resolve });
+    });
+  }
+}
+
+export const app = new AppStore();
