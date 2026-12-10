@@ -85,6 +85,16 @@ export function effectiveShortcuts(custom: Record<string, string> | undefined): 
   return out;
 }
 
+/** macOS 여부 (단축키 표시를 ⌘로) */
+export const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
+
+/** 화면 표시용 단축키 이름 (macOS는 Ctrl 대신 ⌘) */
+export function shortcutLabel(id: ActionId, custom: Record<string, string> | undefined): string {
+  const combo = effectiveShortcuts(custom)[id];
+  // ⌘+Tab은 macOS 앱 전환이라 Ctrl 그대로 보여 준다
+  return IS_MAC && !/\+Tab$/.test(combo) ? combo.replace(/\bCtrl\b/g, '⌘') : combo;
+}
+
 /** 이벤트에 해당하는 동작 (없으면 null) */
 export function matchAction(e: KeyboardEvent, custom: Record<string, string> | undefined): ActionId | null {
   const combo = comboFromEvent(e);

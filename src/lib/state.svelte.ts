@@ -5,6 +5,8 @@ import { t } from './i18n';
 import type { ActionId } from './shortcuts';
 import {
   DEFAULT_SETTINGS,
+  FONT_MAX,
+  FONT_MIN,
   kindOf,
   type AppSettings,
   type Folder,
@@ -73,18 +75,19 @@ export const localStore = {
       /* 저장 불가 */
     }
   },
+  /** JSON 문자열 배열 읽기 (없거나 깨졌으면 빈 배열) */
+  getList(key: string): string[] {
+    try {
+      const v: unknown = JSON.parse(this.get(key) ?? '[]');
+      return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  },
 };
 
 const RECENT_MAX = 15;
 
-function loadRecent(): string[] {
-  try {
-    const v: unknown = JSON.parse(localStore.get('recent') ?? '[]');
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, RECENT_MAX) : [];
-  } catch {
-    return [];
-  }
-}
 
 let tabSeq = 0;
 let toastSeq = 0;
@@ -168,13 +171,15 @@ class AppStore {
   // ── 탭 복원 (localStorage) ─────────────────────
   /** 열린 탭 목록 저장. 저장 세션은 id만, 빠른 연결은 비밀번호(점프 호스트 비밀번호 포함)를 뺀 정보만 남긴다 */
   persistTabs() {
-    const list = this.tabs.map((t) => ({
-      kind: t.kind,
-      title: t.title,
-      sessionId: t.session && this.sessions.some((s) => s.id === t.session!.id) ? t.session.id : null,
-      quick: t.session && !this.sessions.some((s) => s.id === t.session!.id) ? { ...t.session, password: '', jump_password: '' } : null,
-      active: t.id === this.activeId,
-    }));
+    const list = this.tabs.map((t) => {
+      const saved = !!t.session && this.sessions.some((s) => s.id === t.session!.id);
+      return {
+        kind: t.kind,
+        sessionId: saved ? t.session!.id : null,
+        quick: t.session && !saved ? { ...t.session, password: '', jump_password: '' } : null,
+        active: t.id === this.activeId,
+      };
+    });
     localStore.set('tabs', JSON.stringify(list));
   }
 
@@ -202,7 +207,7 @@ class AppStore {
   // ── 글자 크기 (Ctrl+휠 / Ctrl+= / Ctrl+-) ─────────
   private fontSaveTimer: ReturnType<typeof setTimeout> | undefined;
   zoomFont(delta: number) {
-    const next = delta === 0 ? DEFAULT_SETTINGS.font_size : Math.min(32, Math.max(8, this.settings.font_size + delta));
+    const next = delta === 0 ? DEFAULT_SETTINGS.font_size : Math.min(FONT_MAX, Math.max(FONT_MIN, this.settings.font_size + delta));
     if (next === this.settings.font_size) return;
     this.settings.font_size = next;
     clearTimeout(this.fontSaveTimer);
@@ -263,7 +268,7 @@ class AppStore {
   /** IP 범위로 세션 일괄 생성 창 (folder = 기본 폴더) */
   bulkOpen = $state<{ folder: string } | null>(null);
   /** 폴더 고르기 창 (이동). exclude = 고를 수 없는 폴더, current = 지금 위치 */
-  movePick = $state<{ title: string; exclude: string[]; current: string; pick: (folder: string) => void } | null>(null);
+  movePick = $state<{ title: string; exclude: string[]; current?: string; pick: (folder: string) => void } | null>(null);
 
   /** 여러 세션 삭제 (한 번만 확인) */
   async removeSessions(list: Session[]) {
@@ -276,7 +281,20 @@ class AppStore {
 
   /** 여러 세션을 한 폴더로 이동 */
   async moveSessions(ids: string[], folder: string) {
-    for (const id of ids) await this.moveSession(id, folder);
+    const moving = new Set(ids);
+    const picked = this.sessions.filter((s) => moving.has(s.id)).map((s) => ({ ...s, folder }));
+    await this.saveOrder([...this.sessions.filter((s) => !moving.has(s.id)).map((s) => ({ ...s })), ...picked]);
+  }
+
+  /** 세션 목록 순서대로 순서 번호를 1부터 매기고, 순서나 폴더가 바뀐 세션만 저장 */
+  private async saveOrder(list: Session[]) {
+    const changed = list.filter((s, i) => {
+      const orig = this.sessions.find((o) => o.id === s.id);
+      s.order = i + 1;
+      return !orig || orig.order !== s.order || orig.folder !== s.folder;
+    });
+    await Promise.all(changed.map((s) => api.saveSession(s)));
+    await this.reloadSessions();
   }
 
   /** 고른 터미널들에 같은 내용을 보낸다 (연결된 터미널만 받음) */
@@ -292,18 +310,27 @@ class AppStore {
       // 순서 번호가 있는 폴더가 앞, 없는(0) 폴더는 이름순으로 뒤
       const ord = (f: Folder) => (f.order ? f.order : Number.MAX_SAFE_INTEGER);
       this.folders = folders.sort((a, b) => ord(a) - ord(b) || a.name.localeCompare(b.name));
+      // 지워진 세션은 최근 목록에서 뺀다
+      const ids = new Set(this.sessions.map((s) => s.id));
+      if (this.recent.some((id) => !ids.has(id))) this.setRecent(this.recent.filter((id) => ids.has(id)));
     } catch (e) {
       this.toast(String(e), 'error');
     }
   }
 
   // ── 탭 ─────────────────────────────────────────
-  private uniqueTitle(base: string): string {
-    const names = new Set(this.tabs.map((t) => t.title));
+  private uniqueTitle(base: string, exceptId?: string): string {
+    const names = new Set(this.tabs.filter((t) => t.id !== exceptId).map((t) => t.title));
     if (!names.has(base)) return base;
     let n = 2;
     while (names.has(`${base} (${n})`)) n++;
     return `${base} (${n})`;
+  }
+
+  /** 탭 이름 바꾸기 (다른 탭과 겹치면 뒤에 번호) */
+  renameTab(id: string, base: string) {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (tab) tab.title = this.uniqueTitle(base, id);
   }
 
   private addTab(kind: TabKind, title: string, session: Session | null): Tab {
@@ -321,16 +348,20 @@ class AppStore {
   }
 
   /** 최근 접속한 저장 세션 id (최신이 앞, 이 PC에만 저장) */
-  recent = $state<string[]>(loadRecent());
+  recent = $state<string[]>(localStore.getList('recent').slice(0, RECENT_MAX));
 
   /** track = false면 최근 접속에 남기지 않는다 (앱 시작 때 탭 복원) */
   openSession(session: Session, track = true) {
-    if (track && session.id) {
-      this.recent = [session.id, ...this.recent.filter((id) => id !== session.id)].slice(0, RECENT_MAX);
-      localStore.set('recent', JSON.stringify(this.recent));
+    if (track && this.sessions.some((s) => s.id === session.id)) {
+      this.setRecent([session.id, ...this.recent.filter((id) => id !== session.id)]);
     }
     const title = session.name || session.host;
     this.addTab(kindOf(session.session_type), title, { ...session });
+  }
+
+  private setRecent(ids: string[]) {
+    this.recent = ids.slice(0, RECENT_MAX);
+    localStore.set('recent', JSON.stringify(this.recent));
   }
 
   openLocal(title = 'Local') {
@@ -443,14 +474,7 @@ class AppStore {
     let to = targetId ? list.findIndex((s) => s.id === targetId) : -1;
     if (to !== -1 && position === 'after') to++;
     list.splice(to === -1 ? list.length : to, 0, moved);
-    // 순서가 바뀐 세션만 저장
-    const changed = list.filter((s, i) => {
-      const orig = this.sessions.find((o) => o.id === s.id);
-      s.order = i + 1;
-      return !orig || orig.order !== s.order || orig.folder !== s.folder;
-    });
-    await Promise.all(changed.map((s) => api.saveSession(s)));
-    await this.reloadSessions();
+    await this.saveOrder(list);
   }
 
   /**
@@ -461,10 +485,7 @@ class AppStore {
     const folder = this.folders.find((f) => f.id === folderId);
     if (!folder || folderId === parent || folderId === targetId) return;
     // 자기 하위 폴더 안으로는 옮길 수 없음
-    for (let p = parent, i = 0; p && i < 50; i++) {
-      if (p === folderId) return;
-      p = this.folders.find((f) => f.id === p)?.parent ?? '';
-    }
+    if (this.descendantsOf(folderId).has(parent)) return;
     const siblings = this.folders.filter((f) => (f.parent ?? '') === parent && f.id !== folderId).map((f) => ({ ...f }));
     let to = targetId ? siblings.findIndex((f) => f.id === targetId) : -1;
     if (to !== -1 && position === 'after') to++;
@@ -478,6 +499,42 @@ class AppStore {
     await this.reloadSessions();
   }
 
+  /** 폴더 id → "상위 / 하위" 경로 이름 */
+  folderPaths = $derived.by(() => {
+    const byId = new Map(this.folders.map((f) => [f.id, f]));
+    const out = new Map<string, string>();
+    for (const f of this.folders) {
+      const names = [f.name];
+      const seen = new Set([f.id]);
+      for (let p = byId.get(f.parent ?? ''); p && !seen.has(p.id); p = byId.get(p.parent ?? '')) {
+        seen.add(p.id);
+        names.unshift(p.name);
+      }
+      out.set(f.id, names.join(' / '));
+    }
+    return out;
+  });
+
+  /** 폴더 선택 목록 (경로 이름순) */
+  folderOptions = $derived(
+    [...this.folderPaths].map(([id, label]) => ({ id, label })).sort((a, b) => a.label.localeCompare(b.label)),
+  );
+
+  /** folderId와 그 하위 폴더 id 전부 */
+  descendantsOf(folderId: string): Set<string> {
+    const out = new Set<string>([folderId]);
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const f of this.folders) {
+        if (f.parent && out.has(f.parent) && !out.has(f.id)) {
+          out.add(f.id);
+          grew = true;
+        }
+      }
+    }
+    return out;
+  }
+
   /** parent가 있으면 그 폴더의 하위 폴더로 만든다 */
   async createFolder(parent = '') {
     const name = await this.prompt(t('prompt.folderName'), '');
@@ -485,10 +542,6 @@ class AppStore {
     const last = Math.max(0, ...this.folders.filter((f) => (f.parent ?? '') === parent).map((f) => f.order ?? 0));
     await api.saveFolder({ id: '', name: name.trim(), parent, order: last + 1 });
     await this.reloadSessions();
-  }
-
-  async moveFolder(folder: Folder, parent: string) {
-    await this.placeFolder(folder.id, parent);
   }
 
   async renameFolder(folder: Folder) {
@@ -500,16 +553,7 @@ class AppStore {
 
   /** 폴더와 하위 폴더, 그 안의 세션을 모두 지운다 */
   async removeFolder(folder: Folder) {
-    const ids = new Set([folder.id]);
-    for (let grew = true; grew; ) {
-      grew = false;
-      for (const f of this.folders) {
-        if (f.parent && ids.has(f.parent) && !ids.has(f.id)) {
-          ids.add(f.id);
-          grew = true;
-        }
-      }
-    }
+    const ids = this.descendantsOf(folder.id);
     const sessions = this.sessions.filter((s) => s.folder && ids.has(s.folder)).length;
     const msg = t('confirm.deleteFolder', { name: folder.name, f: ids.size - 1, s: sessions });
     if (!(await this.confirm(msg, true))) return;
@@ -549,7 +593,7 @@ class AppStore {
       ]
         .filter(Boolean)
         .join(', ');
-      this.toast(t('xfer.imported', { n: r.added }) + (extra ? ` (${extra})` : ''), r.added || !r.invalid ? 'success' : 'error');
+      this.toast(t('xfer.imported', { n: r.added, f: r.folders_added }) + (extra ? ` (${extra})` : ''), r.added || !r.invalid ? 'success' : 'error');
     } catch (e) {
       this.toast(String(e), 'error');
     }

@@ -8,6 +8,7 @@
 
 <script lang="ts">
   import { onMount, type Snippet } from 'svelte';
+  import { t } from '../lib/i18n';
 
   let {
     title,
@@ -47,7 +48,7 @@
   <div class="modal" role="dialog" aria-modal="true" aria-label={title} style:width="{width}px">
     <header>
       <h3>{title}</h3>
-      <button class="icon-btn" aria-label="close" onclick={onclose}><i class="ti ti-x"></i></button>
+      <button class="icon-btn" aria-label={t('a11y.close')} onclick={onclose}><i class="ti ti-x"></i></button>
     </header>
     <div class="body">{@render children()}</div>
     {#if footer}<footer>{@render footer()}</footer>{/if}

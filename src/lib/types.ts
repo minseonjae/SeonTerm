@@ -40,6 +40,12 @@ export interface RdpOptions {
   font_smoothing: boolean;
   /** 느린 회선용 손실 압축 */
   low_bandwidth?: boolean;
+  /** 초당 최대 화면 수 (30 / 40 / 60) */
+  fps?: number;
+  /** RemoteFX 코덱으로 받기 */
+  remotefx?: boolean;
+  /** 마우스 커서를 내 PC에서 그리기 */
+  local_cursor?: boolean;
 }
 
 export const DEFAULT_RDP: RdpOptions = {
@@ -52,6 +58,9 @@ export const DEFAULT_RDP: RdpOptions = {
   animations: false,
   font_smoothing: true,
   low_bandwidth: false,
+  fps: 40,
+  remotefx: false,
+  local_cursor: true,
 };
 
 export interface Folder {
@@ -97,14 +106,8 @@ export interface FileEntry {
 export interface MonitorData {
   session_id: string;
   cpu_percent: number;
-  mem_total_mb: number;
-  mem_used_mb: number;
   mem_percent: number;
-  disk_total_gb: number;
-  disk_used_gb: number;
   disk_percent: number;
-  net_rx_bytes: number;
-  net_tx_bytes: number;
   net_rx_speed: number;
   net_tx_speed: number;
   load_avg: string;
@@ -144,6 +147,10 @@ export const DEFAULT_PORTS: Record<SessionType, number> = {
 };
 
 export const DEFAULT_LOG_FORMAT = '{T}_{A}_{U}_{Y}-{M}-{D}_{H}-{m}-{s}';
+
+/** 터미널 글자 크기 범위 */
+export const FONT_MIN = 8;
+export const FONT_MAX = 32;
 
 export const DEFAULT_SETTINGS: AppSettings = {
   font_family: "'JetBrains Mono', 'D2Coding', Consolas, monospace",

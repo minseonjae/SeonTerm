@@ -4,6 +4,7 @@
   import RFB from '@novnc/novnc';
   import { app } from '../../lib/state.svelte';
   import * as api from '../../lib/api';
+  import { t } from '../../lib/i18n';
   import type { Tab } from '../../lib/types';
   import ConnOverlay from './ConnOverlay.svelte';
 
@@ -36,7 +37,7 @@
           } catch {
             /* ignore */
           }
-          reject(new Error('Connection timed out (10s)'));
+          reject(new Error(t('vnc.timeout')));
         }, 10000);
         rfb = r;
         r.scaleViewport = true;
@@ -52,16 +53,16 @@
           if (s.password) r.sendCredentials({ username: s.username, password: s.password, target: '' });
           else {
             clearTimeout(timer);
-            reject(new Error('VNC server requires a password'));
+            reject(new Error(t('vnc.needPassword')));
           }
         });
         r.addEventListener('securityfailure', (e: any) => {
           clearTimeout(timer);
-          reject(new Error('Authentication failed: ' + (e.detail?.reason || 'unknown')));
+          reject(new Error(t('vnc.authFailed', { reason: e.detail?.reason || '?' })));
         });
         r.addEventListener('disconnect', (e: any) => {
           clearTimeout(timer);
-          if (!connected) reject(new Error(e.detail?.reason || 'Connection closed'));
+          if (!connected) reject(new Error(e.detail?.reason || t('vnc.closed')));
           else app.setStatus(id, 'disconnected');
         });
         // 서버 클립보드 → 로컬

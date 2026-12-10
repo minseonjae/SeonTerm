@@ -4,6 +4,7 @@
   import { t } from '../lib/i18n';
   import { DEFAULT_PORTS, DEFAULT_RDP, type Session, type SessionType } from '../lib/types';
   import Modal from './Modal.svelte';
+  import * as api from '../lib/api';
 
   let { folder: initFolder = '' }: { folder?: string } = $props();
 
@@ -56,20 +57,6 @@
     return { list, err: '' };
   });
 
-  // 폴더 목록 (상위 / 하위 경로)
-  const folderOptions = app.folders
-    .map((f) => {
-      const names = [f.name];
-      let cur = f;
-      for (let i = 0; i < 10 && cur.parent; i++) {
-        const p = app.folders.find((x) => x.id === cur.parent);
-        if (!p) break;
-        names.unshift(p.name);
-        cur = p;
-      }
-      return { id: f.id, label: names.join(' / ') };
-    })
-    .sort((a, b) => a.label.localeCompare(b.label));
 
   function pickType(next: SessionType) {
     if (port === DEFAULT_PORTS[type]) port = DEFAULT_PORTS[next];
@@ -97,12 +84,14 @@
           rdp: { ...DEFAULT_RDP },
           tmux: type === 'SSH' && tmux,
         };
-        await app.saveSession(s);
+        await api.saveSession(s);
       }
+      await app.reloadSessions();
       app.toast(t('bulk.done', { n: preview.list.length }), 'success');
       app.bulkOpen = null;
     } catch (e) {
       error = String(e);
+      await app.reloadSessions();
     } finally {
       busy = false;
     }
@@ -138,7 +127,7 @@
         <span>{t('dlg.folder')}</span>
         <select bind:value={folder}>
           <option value="">{t('sb.root')}</option>
-          {#each folderOptions as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
+          {#each app.folderOptions as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
         </select>
       </label>
       {#if type === 'SSH'}

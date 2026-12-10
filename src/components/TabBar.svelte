@@ -126,7 +126,7 @@
   {/if}
   <button class="add icon-btn" title={t('tb.localTip')} onclick={() => app.openLocal()}><i class="ti ti-plus"></i></button>
   {#if app.tabs.length > 1}
-    <button class="list icon-btn" class:on={!!listPos} title={t('tabs.all')} onclick={openList}>
+    <button class="list icon-btn" class:on={!!listPos} title={t('tabs.all')} data-tablist-toggle onclick={openList}>
       <i class="ti ti-chevron-down"></i>{#if canLeft || canRight}<span class="n">{app.tabs.length}</span>{/if}
     </button>
   {/if}

@@ -1,6 +1,5 @@
 use tokio::net::{TcpListener, TcpStream};
 use tauri::{AppHandle, Manager};
-use log::{info, error};
 use std::collections::HashMap;
 
 // A simple structure to hold the active VNC proxy listener tasks
@@ -37,7 +36,7 @@ pub async fn start_vnc_proxy(
     host: String,
     port: u16,
 ) -> Result<crate::ws_auth::WsEndpoint, String> {
-    info!("Starting VNC proxy for session {} to {}:{}", session_id, host, port);
+    dlog!("Starting VNC proxy for session {} to {}:{}", session_id, host, port);
 
     // Bind to any available local port
     let listener = TcpListener::bind("127.0.0.1:0").await
@@ -60,7 +59,7 @@ pub async fn start_vnc_proxy(
             while relays.try_join_next().is_some() {}
             match listener.accept().await {
                 Ok((client_stream, _)) => {
-                    info!("VNC Proxy: Accepted local connection for session {}", session_id_clone);
+                    dlog!("VNC Proxy: Accepted local connection for session {}", session_id_clone);
 
                     let target_addr_clone = target_addr.clone();
                     let sid = session_id_clone.clone();
@@ -68,12 +67,12 @@ pub async fn start_vnc_proxy(
 
                     relays.spawn(async move {
                         if let Err(e) = handle_proxy_client(client_stream, target_addr_clone, token).await {
-                            error!("VNC Proxy error for {}: {}", sid, e);
+                            dlog!("VNC Proxy error for {}: {}", sid, e);
                         }
                     });
                 }
                 Err(e) => {
-                    error!("VNC Proxy listener error for {}: {}", session_id_clone, e);
+                    dlog!("VNC Proxy listener error for {}: {}", session_id_clone, e);
                     break;
                 }
             }
@@ -92,7 +91,7 @@ pub async fn stop_vnc_proxy(
     app: AppHandle,
     session_id: String,
 ) -> Result<(), String> {
-    info!("Stopping VNC proxy for session {}", session_id);
+    dlog!("Stopping VNC proxy for session {}", session_id);
     let state = app.state::<crate::AppState>();
     let mut vnc_manager = state.vnc_manager.lock().await;
     vnc_manager.remove_proxy(&session_id);
@@ -106,7 +105,7 @@ async fn handle_proxy_client(client_stream: TcpStream, target_addr: String, toke
 
     // 1. WebSocket 핸드셰이크 (토큰이 맞는 요청만, noVNC의 "binary" 하위 프로토콜 지원)
     let ws_stream = crate::ws_auth::accept(client_stream, &token, true).await?;
-    info!("VNC Proxy: WebSocket handshake completed");
+    dlog!("VNC Proxy: WebSocket handshake completed");
 
     // 2. VNC 서버에 TCP 연결 (5초 타임아웃)
     let target_stream = match tokio::time::timeout(
@@ -115,15 +114,15 @@ async fn handle_proxy_client(client_stream: TcpStream, target_addr: String, toke
     ).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
-            error!("VNC Proxy: Failed to connect to VNC server at {}: {}", target_addr, e);
+            dlog!("VNC Proxy: Failed to connect to VNC server at {}: {}", target_addr, e);
             return Err(format!("Cannot connect to VNC server {}: {}", target_addr, e).into());
         }
         Err(_) => {
-            error!("VNC Proxy: Connection to {} timed out", target_addr);
+            dlog!("VNC Proxy: Connection to {} timed out", target_addr);
             return Err(format!("Connection to VNC server {} timed out (5s)", target_addr).into());
         }
     };
-    info!("VNC Proxy: Connected to remote VNC server at {}", target_addr);
+    dlog!("VNC Proxy: Connected to remote VNC server at {}", target_addr);
 
     // 3. WebSocket ↔ TCP 양방향 포워딩. 한쪽이 끝나면 다른 쪽도 끝낸다.
     //    (따로 spawn하지 않아야 이 작업이 abort될 때 두 방향 모두 함께 멈춘다)
@@ -146,7 +145,8 @@ async fn handle_proxy_client(client_stream: TcpStream, target_addr: String, toke
     };
 
     let server_to_client = async move {
-        let mut buf = vec![0u8; 8192];
+        // 큰 화면 갱신을 적은 WebSocket 프레임으로 보내도록 넉넉하게
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
             match tcp_rx.read(&mut buf).await {
                 Ok(n) if n > 0 => {
@@ -163,6 +163,6 @@ async fn handle_proxy_client(client_stream: TcpStream, target_addr: String, toke
         _ = client_to_server => {}
         _ = server_to_client => {}
     }
-    info!("VNC Proxy: Connection closed for {}", target_addr);
+    dlog!("VNC Proxy: Connection closed for {}", target_addr);
     Ok(())
 }

@@ -7,7 +7,6 @@ use crate::AppState;
 
 pub struct SshLogEntry {
     pub file: File,
-    pub path: PathBuf,
     pub active: bool, // Set to true once the shell is ready
     pub line_buffer: Vec<char>,
     pub cursor: usize,
@@ -19,33 +18,12 @@ pub struct SshLogManager {
 }
 
 impl SshLogManager {
+    /// 설정에서 로그 폴더를 비워 두면 홈 폴더의 seonterm-logs에 쓴다
     pub fn new() -> Self {
-        let default_dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("seonterm-logs");
-        
-        // Try to load saved directory from config
-        let config_path = Self::get_config_path();
-        let log_directory = if config_path.exists() {
-            fs::read_to_string(&config_path)
-                .ok()
-                .and_then(|s| {
-                    let trimmed = s.trim().to_string();
-                    if trimmed.is_empty() { None } else { Some(PathBuf::from(trimmed)) }
-                })
-                .unwrap_or(default_dir)
-        } else {
-            default_dir
-        };
-
         SshLogManager {
             logs: HashMap::new(),
-            log_directory,
+            log_directory: dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("seonterm-logs"),
         }
-    }
-
-    fn get_config_path() -> PathBuf {
-        crate::session::app_config_dir().join("log_directory.txt")
     }
 
     pub fn start_log(
@@ -53,7 +31,7 @@ impl SshLogManager {
         session_id: &str,
         session: &crate::session::Session,
         settings: &crate::session::AppSettings,
-    ) -> Result<String, String> {
+    ) -> Result<(), String> {
         let dir = if session.session_type == crate::session::SessionType::SFTP {
             if settings.sftp_log_directory.trim().is_empty() {
                 self.log_directory.clone()
@@ -71,8 +49,8 @@ impl SshLogManager {
         fs::create_dir_all(&dir)
             .map_err(|e| format!("Failed to create log directory: {}", e))?;
 
-        let (y, m, d, h, min, s) = Self::format_datetime();
-        
+        let (y, m, d, h, min, s) = kst_now();
+
         let type_str = format!("{:?}", session.session_type);
         let mut filename_tmpl = if session.session_type == crate::session::SessionType::SFTP {
             settings.sftp_log_filename_format.clone()
@@ -118,20 +96,17 @@ impl SshLogManager {
             .open(&filepath)
             .map_err(|e| format!("Failed to create log file: {}", e))?;
 
-        let path_str = filepath.to_string_lossy().to_string();
-
         self.logs.insert(
             session_id.to_string(),
             SshLogEntry {
                 file,
-                path: filepath,
                 active: false,
                 line_buffer: Vec::new(),
                 cursor: 0,
             },
         );
 
-        Ok(path_str)
+        Ok(())
     }
 
     pub fn write_log(&mut self, session_id: &str, data: &str) {
@@ -148,20 +123,22 @@ impl SshLogManager {
         }
     }
 
-    pub fn stop_log(&mut self, session_id: &str) -> Option<String> {
+    /// 로그를 끝낸다. 줄바꿈 없이 남은 마지막 줄도 기록한다
+    pub fn stop_log(&mut self, session_id: &str) {
         if let Some(mut entry) = self.logs.remove(session_id) {
             if !entry.line_buffer.is_empty() && entry.active {
-                let line: String = entry.line_buffer.iter().collect();
-                let trimmed = line.trim_end();
-                entry.file.write_all(trimmed.as_bytes()).ok();
-                entry.file.write_all(b"\n").ok();
-                entry.file.flush().ok();
+                Self::flush_line(&mut entry);
             }
-            drop(entry.file);
-            Some(entry.path.to_string_lossy().to_string())
-        } else {
-            None
         }
+    }
+
+    /// 지금 줄을 파일에 쓰고 비운다
+    fn flush_line(entry: &mut SshLogEntry) {
+        let line: String = entry.line_buffer.iter().collect();
+        entry.file.write_all(format!("{}\n", line.trim_end()).as_bytes()).ok();
+        entry.file.flush().ok();
+        entry.line_buffer.clear();
+        entry.cursor = 0;
     }
 
     pub fn is_logging(&self, session_id: &str) -> bool {
@@ -170,44 +147,12 @@ impl SshLogManager {
 
     /// "YYYY-MM-DD HH:MM:SS" (한국 시간)
     pub fn timestamp() -> String {
-        let (y, m, d, h, min, s) = Self::format_datetime();
+        let (y, m, d, h, min, s) = kst_now();
         format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, h, min, s)
     }
 
     pub fn get_directory(&self) -> String {
         self.log_directory.to_string_lossy().to_string()
-    }
-
-    fn format_datetime() -> (u32, u32, u32, u32, u32, u32) {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        
-        let local_secs = secs + (9 * 3600); // Hacky KST mapping
-
-        let days = local_secs / 86400;
-        let y = 1970 + (days * 4 + 2) / 1461;
-        let doy = days - (365 * (y - 1970) + (y - 1969) / 4);
-        let month_lengths = if y % 4 == 0 {
-            [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        } else {
-            [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        };
-        let mut m = 1u32;
-        let mut d = doy;
-        for (i, &ml) in month_lengths.iter().enumerate() {
-            if d < ml {
-                m = i as u32 + 1;
-                break;
-            }
-            d -= ml;
-        }
-        let h = (local_secs % 86400) / 3600;
-        let min = (local_secs % 3600) / 60;
-        let sec = local_secs % 60;
-        (y as u32, m, (d + 1) as u32, h as u32, min as u32, sec as u32)
     }
 
     fn process_data(entry: &mut SshLogEntry, input: &str) {
@@ -279,13 +224,7 @@ impl SshLogManager {
             } else if c == '\r' {
                 entry.cursor = 0;
             } else if c == '\n' {
-                let line: String = entry.line_buffer.iter().collect();
-                let trimmed = line.trim_end();
-                entry.file.write_all(trimmed.as_bytes()).ok();
-                entry.file.write_all(b"\n").ok();
-                entry.file.flush().ok();
-                entry.line_buffer.clear();
-                entry.cursor = 0;
+                Self::flush_line(entry);
             } else if c != '\x07' {
                 // Normal character
                 if entry.cursor < entry.line_buffer.len() {
@@ -297,6 +236,32 @@ impl SshLogManager {
             }
         }
     }
+}
+
+/// 유닉스 시간(초) → 한국 시간 (년, 월, 일, 시, 분, 초). 날짜 계산은 Howard Hinnant의 civil-from-days
+pub fn kst_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let local = secs + 9 * 3600;
+    let days = local.div_euclid(86400);
+    let rem = local.rem_euclid(86400);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (y, m as u32, d as u32, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+}
+
+/// 지금 시각 (한국 시간)
+fn kst_now() -> (i64, u32, u32, u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    kst_parts(secs)
 }
 
 // =============================================

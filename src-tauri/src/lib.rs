@@ -1,3 +1,12 @@
+/// 개발 빌드에서만 터미널(표준 오류)에 진단 메시지를 낸다. 배포판에서는 아무것도 하지 않는다
+macro_rules! dlog {
+    ($($arg:tt)*) => {
+        if cfg!(debug_assertions) {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 mod monitor;
 mod pty;
 mod rdp_client;
@@ -14,17 +23,16 @@ use monitor::MonitorManager;
 use session::SessionStore;
 use sftp::SftpManager;
 use ssh_logger::SshLogManager;
-use std::sync::Arc;
 use tokio::sync::Mutex;
 use vnc::VncManager;
 
 pub struct AppState {
-    pub sftp_manager: Arc<Mutex<SftpManager>>,
-    pub session_store: Arc<Mutex<SessionStore>>,
-    pub ssh_log_manager: Arc<Mutex<SshLogManager>>,
-    pub monitor_manager: Arc<Mutex<MonitorManager>>,
-    pub vnc_manager: Arc<Mutex<VncManager>>,
-    pub pty_manager: Arc<Mutex<pty::PtyManager>>,
+    pub sftp_manager: Mutex<SftpManager>,
+    pub session_store: Mutex<SessionStore>,
+    pub ssh_log_manager: Mutex<SshLogManager>,
+    pub monitor_manager: Mutex<MonitorManager>,
+    pub vnc_manager: Mutex<VncManager>,
+    pub pty_manager: pty::PtyManager,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -48,12 +56,12 @@ pub fn run() {
             Ok(())
         })
         .manage(AppState {
-            sftp_manager: Arc::new(Mutex::new(SftpManager::new())),
-            session_store: Arc::new(Mutex::new(SessionStore::new())),
-            ssh_log_manager: Arc::new(Mutex::new(SshLogManager::new())),
-            monitor_manager: Arc::new(Mutex::new(MonitorManager::new())),
-            vnc_manager: Arc::new(Mutex::new(VncManager::new())),
-            pty_manager: Arc::new(Mutex::new(pty::PtyManager::new())),
+            sftp_manager: Mutex::new(SftpManager::new()),
+            session_store: Mutex::new(SessionStore::new()),
+            ssh_log_manager: Mutex::new(SshLogManager::new()),
+            monitor_manager: Mutex::new(MonitorManager::new()),
+            vnc_manager: Mutex::new(VncManager::new()),
+            pty_manager: pty::PtyManager::new(),
         })
         .invoke_handler(tauri::generate_handler![
             // Terminal (SSH는 시스템 ssh를 PTY로 실행)

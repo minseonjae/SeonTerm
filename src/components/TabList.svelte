@@ -63,6 +63,8 @@
   }
 
   function onWindowDown(e: MouseEvent) {
+    // 목록 여는 버튼은 버튼의 클릭이 열고 닫기를 맡는다 (여기서 닫으면 클릭이 다시 연다)
+    if ((e.target as Element | null)?.closest?.('[data-tablist-toggle]')) return;
     if (el && !el.contains(e.target as Node)) onclose();
   }
 

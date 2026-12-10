@@ -23,16 +23,15 @@
     }
     const out: Row[] = [{ id: '', label: t('sb.root'), path: t('sb.root'), depth: 0 }];
     const seen = new Set<string>();
-    const walk = (pid: string, depth: number, prefix: string) => {
+    const walk = (pid: string, depth: number) => {
       for (const f of children.get(pid) ?? []) {
         if (seen.has(f.id)) continue;
         seen.add(f.id);
-        const path = prefix ? `${prefix} / ${f.name}` : f.name;
-        out.push({ id: f.id, label: f.name, path, depth });
-        walk(f.id, depth + 1, path);
+        out.push({ id: f.id, label: f.name, path: app.folderPaths.get(f.id) ?? f.name, depth });
+        walk(f.id, depth + 1);
       }
     };
-    walk('', 0, '');
+    walk('', 0);
     return out;
   });
 
@@ -45,12 +44,9 @@
     return q ? list.filter((r) => r.path.toLowerCase().includes(q)) : list;
   });
 
+  // 방향키로 움직이면 고른 줄이 보이게 스크롤
   $effect(() => {
-    void query;
-    cursor = 0;
-  });
-
-  $effect(() => {
+    void cursor;
     listEl?.querySelector('.cur')?.scrollIntoView({ block: 'nearest' });
   });
 
@@ -81,7 +77,7 @@
   <div class="search">
     <i class="ti ti-search"></i>
     <!-- svelte-ignore a11y_autofocus -->
-    <input bind:value={query} placeholder={t('move.search')} spellcheck="false" autofocus onkeydown={onKeydown} />
+    <input bind:value={query} placeholder={t('move.search')} spellcheck="false" autofocus oninput={() => (cursor = 0)} onkeydown={onKeydown} />
   </div>
   <div class="list" bind:this={listEl} role="listbox">
     {#each shown as r, i (r.id)}

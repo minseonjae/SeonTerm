@@ -72,13 +72,6 @@ impl client::Handler for CheckingHandler {
         let fp = fp.trim_start_matches("SHA256:").to_string();
         match check_known_hosts(&self.host, self.port, server_key) {
             Ok(true) => Ok(true),
-            Ok(false) => {
-                if self.policy == HostKeyPolicy::KnownOnly {
-                    return Err(anyhow::anyhow!("Host key of {} is not in known_hosts", id));
-                }
-                pending().lock().unwrap().insert(id, (server_key.clone(), None));
-                Err(anyhow::anyhow!("HOSTKEY_UNKNOWN|{}|{}|{}", self.host, self.port, fp))
-            }
             Err(russh::keys::Error::KeyChanged { .. }) if self.policy == HostKeyPolicy::KnownOnly => {
                 Err(anyhow::anyhow!("Host key of {} has changed", id))
             }
@@ -86,11 +79,11 @@ impl client::Handler for CheckingHandler {
                 pending().lock().unwrap().insert(id, (server_key.clone(), Some(line)));
                 Err(anyhow::anyhow!("HOSTKEY_CHANGED|{}|{}|{}", self.host, self.port, fp))
             }
-            // known_hosts를 읽을 수 없는 경우 등: 처음 보는 서버와 같게 취급
-            Err(_) if self.policy == HostKeyPolicy::KnownOnly => {
-                Err(anyhow::anyhow!("Cannot verify host key of {}", id))
-            }
-            Err(_) => {
+            // 처음 보는 서버, 또는 known_hosts를 읽을 수 없는 경우
+            Ok(false) | Err(_) => {
+                if self.policy == HostKeyPolicy::KnownOnly {
+                    return Err(anyhow::anyhow!("Host key of {} is not in known_hosts", id));
+                }
                 pending().lock().unwrap().insert(id, (server_key.clone(), None));
                 Err(anyhow::anyhow!("HOSTKEY_UNKNOWN|{}|{}|{}", self.host, self.port, fp))
             }
@@ -122,7 +115,7 @@ pub fn trust_host_key(host: String, port: u16) -> Result<(), String> {
                 n != line
             })
             .collect();
-        std::fs::write(&path, kept.join("\n") + "\n").map_err(|e| e.to_string())?;
+        crate::session::write_atomic(&path, (kept.join("\n") + "\n").as_bytes()).map_err(|e| e.to_string())?;
     }
     learn_known_hosts(&host, port, &key).map_err(|e| format!("Failed to save host key: {}", e))
 }

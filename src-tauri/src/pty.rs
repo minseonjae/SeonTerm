@@ -1,4 +1,3 @@
-use log::{error, info};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, NativePtySystem, PtySize, PtySystem};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -42,7 +41,7 @@ pub async fn spawn_pty(
     username: Option<String>,
     port: Option<u16>,
 ) -> Result<(), String> {
-    info!("Spawning PTY for session {}: {} {:?}", session_id, command, args);
+    dlog!("Spawning PTY for session {}: {} {:?}", session_id, command, args);
 
     let pair = NativePtySystem::default()
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
@@ -87,8 +86,7 @@ pub async fn spawn_pty(
 
     let state = app.state::<crate::AppState>();
     {
-        let manager = state.pty_manager.lock().await;
-        manager.ptys.lock().unwrap().insert(
+        state.pty_manager.ptys.lock().unwrap().insert(
             session_id.clone(),
             PtyEntry { input, master: pair.master, killer },
         );
@@ -113,7 +111,7 @@ pub async fn spawn_pty(
             let mut manager = state.ssh_log_manager.lock().await;
             match manager.start_log(&session_id, &log_sess, &settings) {
                 Ok(_) => logging = true,
-                Err(e) => error!("Failed to start log for {}: {}", session_id, e),
+                Err(e) => dlog!("Failed to start log for {}: {}", session_id, e),
             }
         }
     }
@@ -165,7 +163,7 @@ pub async fn spawn_pty(
                     }
                     Ok(_) => break,
                     Err(e) => {
-                        info!("PTY read ended for {}: {}", sid, e);
+                        dlog!("PTY read ended for {}: {}", sid, e);
                         break;
                     }
                 }
@@ -179,7 +177,7 @@ pub async fn spawn_pty(
         let sid = session_id.clone();
         std::thread::spawn(move || {
             let _ = child.wait();
-            info!("PTY process for {} exited", sid);
+            dlog!("PTY process for {} exited", sid);
             // 읽기 스레드·로그 작업에 남은 마지막 출력("logout" 등)이 로그에 쓰일 시간을 준다
             std::thread::sleep(std::time::Duration::from_millis(300));
             let app2 = app.clone();
@@ -187,7 +185,7 @@ pub async fn spawn_pty(
             tauri::async_runtime::block_on(async move {
                 let state = app2.state::<crate::AppState>();
                 // master를 놓으면 읽기 스레드도 정리된다
-                state.pty_manager.lock().await.ptys.lock().unwrap().remove(&sid2);
+                state.pty_manager.ptys.lock().unwrap().remove(&sid2);
                 state.ssh_log_manager.lock().await.stop_log(&sid2);
             });
             let _ = app.emit(&format!("pty-exit-{}", sid), ());
@@ -200,8 +198,7 @@ pub async fn spawn_pty(
 #[tauri::command]
 pub async fn write_pty(app: AppHandle, session_id: String, data: Vec<u8>) -> Result<(), String> {
     let state = app.state::<crate::AppState>();
-    let manager = state.pty_manager.lock().await;
-    let ptys = manager.ptys.lock().unwrap();
+    let ptys = state.pty_manager.ptys.lock().unwrap();
     let entry = ptys.get(&session_id).ok_or("PTY not found")?;
     // 쓰기 스레드로 넘기기만 한다 (막히지 않음)
     entry.input.send(data).map_err(|_| "PTY input closed".to_string())
@@ -244,8 +241,7 @@ pub async fn resize_pty(app: AppHandle, session_id: String, rows: u16, cols: u16
         return Ok(());
     }
     let state = app.state::<crate::AppState>();
-    let manager = state.pty_manager.lock().await;
-    let ptys = manager.ptys.lock().unwrap();
+    let ptys = state.pty_manager.ptys.lock().unwrap();
     let entry = ptys.get(&session_id).ok_or("PTY not found")?;
     entry
         .master
@@ -257,11 +253,10 @@ pub async fn resize_pty(app: AppHandle, session_id: String, rows: u16, cols: u16
 #[tauri::command]
 pub async fn close_pty(app: AppHandle, session_id: String) -> Result<(), String> {
     let state = app.state::<crate::AppState>();
-    let manager = state.pty_manager.lock().await;
-    let entry = manager.ptys.lock().unwrap().remove(&session_id);
+    let entry = state.pty_manager.ptys.lock().unwrap().remove(&session_id);
     if let Some(mut entry) = entry {
         let _ = entry.killer.kill();
-        info!("Closed PTY for {}", session_id);
+        dlog!("Closed PTY for {}", session_id);
     }
     Ok(())
 }

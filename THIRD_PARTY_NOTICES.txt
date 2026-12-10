@@ -1,5 +1,5 @@
 SeonTerm — Third-party software notices / 오픈소스 라이선스 고지
-Generated 2026-12-09 by scripts/gen-notices.cjs (npm run notices)
+Generated 2026-12-10 by scripts/gen-notices.cjs (npm run notices)
 
 SeonTerm includes the open-source software listed below. Each component is
 distributed under its own license; the full license texts follow.

@@ -117,13 +117,13 @@ export const sftpUpload = (sessionId: string, transferId: string, localPaths: st
   invoke<TransferResult>('sftp_upload', { sessionId, transferId, localPaths, remoteDir });
 export const sftpCancel = (transferId: string) => invoke<void>('sftp_cancel', { transferId });
 export const sftpChmod = (sessionId: string, path: string, mode: number) =>
-  invoke<boolean>('sftp_chmod', { sessionId, path, mode });
+  invoke<void>('sftp_chmod', { sessionId, path, mode });
 export const isCancelled = (e: unknown) => String(e).includes('CANCELLED');
 export const sftpDelete = (sessionId: string, path: string, isDir: boolean) =>
-  invoke<boolean>('sftp_delete', { sessionId, path, isDir });
-export const sftpMkdir = (sessionId: string, path: string) => invoke<boolean>('sftp_mkdir', { sessionId, path });
+  invoke<void>('sftp_delete', { sessionId, path, isDir });
+export const sftpMkdir = (sessionId: string, path: string) => invoke<void>('sftp_mkdir', { sessionId, path });
 export const sftpRename = (sessionId: string, oldPath: string, newPath: string) =>
-  invoke<boolean>('sftp_rename', { sessionId, oldPath, newPath });
+  invoke<void>('sftp_rename', { sessionId, oldPath, newPath });
 export const disconnectSftp = (sessionId: string) => invoke<void>('disconnect_sftp', { sessionId });
 
 // ── VNC / RDP ─────────────────────────────────────
@@ -149,7 +149,7 @@ export const startRdpSession = (opts: {
 }) => invoke<WsEndpoint>('start_rdp_session', opts);
 
 // ── 서버 모니터링 (Linux /proc 기반) ──────────────
-export const startMonitor = (sessionId: string, opts: ConnectOpts) => invoke<boolean>('start_monitor', { sessionId, opts });
+export const startMonitor = (sessionId: string, opts: ConnectOpts) => invoke<void>('start_monitor', { sessionId, opts });
 export const stopMonitor = (sessionId: string) => invoke<void>('stop_monitor', { sessionId });
 export const onMonitorData = (cb: (d: MonitorData) => void) =>
   listen<MonitorData>('monitor-data', (e) => cb(e.payload));

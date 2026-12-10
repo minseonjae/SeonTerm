@@ -35,7 +35,7 @@
   // 열린 탭·배치·사이드바 폭 저장 (초기 복원이 끝난 뒤부터)
   $effect(() => {
     if (!app.ready) return;
-    void app.tabs.map((t) => t.id + t.title).join();
+    void app.tabs.map((t) => t.id).join();
     void app.activeId;
     app.persistTabs();
   });

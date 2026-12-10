@@ -24,7 +24,6 @@ russh = "0.65"
 russh-sftp = "4"
 uuid = { version = "1", features = ["v4"] }
 dirs = "7"
-log = "0.4"
 anyhow = "1"
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
@@ -38,7 +37,6 @@ ironrdp-pdu = "0.11"
 ironrdp-blocking = "0.12"
 ironrdp-cliprdr = "0.9"
 ironrdp-core = "0.3"
-tokio-rustls = { version = "0.26", features = ["ring"] }
 rustls = { version = "0.23", features = ["std", "ring"] }
 sha2 = "0.11"
 arboard = { version = "3", default-features = false }

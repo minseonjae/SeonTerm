@@ -2,6 +2,7 @@
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
   import * as api from '../lib/api';
+  import { shortcutLabel } from '../lib/shortcuts';
   import type { Layout, SessionType } from '../lib/types';
 
   const quick: { type: SessionType; icon: string }[] = [
@@ -43,7 +44,7 @@
 </script>
 
 <header class="toolbar">
-  <button class="tool" title={t('tb.newSessionTip')} onclick={() => (app.dialog = { mode: 'new', type: 'SSH', folder: '' })}>
+  <button class="tool" title={t('tb.newSessionTip', { key: shortcutLabel('newSession', app.settings.shortcuts) })} onclick={() => (app.dialog = { mode: 'new', type: 'SSH', folder: '' })}>
     <i class="ti ti-plus"></i><span>{t('tb.session')}</span>
   </button>
   <div class="sep"></div>
@@ -62,7 +63,7 @@
   <button class="tool" class:on={app.broadcast} title={t('tb.multiTip')} onclick={() => app.toggleBroadcast()}>
     <i class="ti ti-broadcast"></i><span>{t('tb.multi')}</span>
   </button>
-  <button class="tool" title={t('tb.multiPasteTip')} onclick={() => (app.multiPasteOpen = true)}>
+  <button class="tool" title={t('tb.multiPasteTip', { key: shortcutLabel('multiPaste', app.settings.shortcuts) })} onclick={() => (app.multiPasteOpen = true)}>
     <i class="ti ti-clipboard-list"></i><span>{t('tb.multiPaste')}</span>
   </button>
   <button class="tool" title={t('tb.logTip')} onclick={openLogs}>

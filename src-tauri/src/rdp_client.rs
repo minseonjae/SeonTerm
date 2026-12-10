@@ -18,19 +18,38 @@ use ironrdp_cliprdr::pdu::{
     FormatDataResponse, LockDataId,
 };
 use ironrdp_cliprdr::CliprdrClient;
-use log::info;
 
 use crate::session::RdpOptions;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+/// RDP 진단 로그 파일 (임시 폴더의 seonterm_rdp.log). 한 번만 열고, 1MB를 넘었으면 처음 열 때 비운다
+fn rdp_log_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::temp_dir().join("seonterm_rdp.log");
+        let too_big = std::fs::metadata(&path).map(|m| m.len() > 1 << 20).unwrap_or(false);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true);
+        if too_big {
+            opts.write(true).truncate(true);
+        } else {
+            opts.append(true);
+        }
+        opts.open(&path).ok().map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
 macro_rules! rdp_log {
     ($($arg:tt)*) => {{
-        println!($($arg)*);
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("seonterm_rdp.log")) {
-            let _ = writeln!(f, $($arg)*);
+        dlog!($($arg)*);
+        if let Some(f) = rdp_log_file() {
+            use std::io::Write;
+            if let Ok(mut f) = f.lock() {
+                let _ = writeln!(f, $($arg)*);
+            }
         }
     }};
 }
@@ -38,7 +57,6 @@ macro_rules! rdp_log {
 // ─── Tauri Command ───────────────────────────────────────────────────────────
 
 /// 접속에 필요한 값 묶음 (프런트에서 받은 그대로 RDP 스레드까지 전달)
-#[derive(Clone)]
 struct RdpParams {
     host: String,
     port: u16,
@@ -86,7 +104,7 @@ pub async fn start_rdp_session(
         options: options.unwrap_or_default(),
     };
 
-    info!("[RDP] WebSocket bridge listening on 127.0.0.1:{}", local_port);
+    rdp_log!("[RDP] WebSocket bridge listening on 127.0.0.1:{}", local_port);
 
     let token = crate::ws_auth::new_token();
     let expected = token.clone();
@@ -98,7 +116,7 @@ pub async fn start_rdp_session(
                 let Ok((tcp, addr)) = listener.accept().await else { return None };
                 match crate::ws_auth::accept(tcp, &expected, false).await {
                     Ok(ws) => {
-                        info!("[RDP] Frontend connected from {addr}");
+                        rdp_log!("[RDP] Frontend connected from {addr}");
                         return Some(ws);
                     }
                     Err(e) => rdp_log!("[RDP] Rejected local connection from {addr}: {e}"),
@@ -198,6 +216,7 @@ fn rdp_blocking_thread(
 
     let host = params.host.clone();
     let port = params.port;
+    let fps = params.options.fps;
     let config = build_config(&params);
 
     // 1. TCP connect  ─────────────────────────────────────────────────────────
@@ -304,9 +323,10 @@ fn rdp_blocking_thread(
     .build();
     let mut input_db = InputDatabase::new();
     let mut last_mouse_ms = 0u64;
-    let mut dirty: Option<Dirty> = None;
+    let mut dirty = Dirty::default();
     let mut last_flush = std::time::Instant::now();
-    const FRAME_INTERVAL: Duration = Duration::from_millis(25); // 최대 약 40fps
+    // 세션 설정의 초당 최대 화면 수 (30~60)
+    let frame_interval = Duration::from_millis(1000 / u64::from(fps.clamp(30, 60)));
     // 내 PC 쪽 클립보드 텍스트 (프런트가 보내 줌) — 서버가 요청하면 이 값을 준다
     let mut local_clip = String::new();
 
@@ -351,7 +371,7 @@ fn rdp_blocking_thread(
                                         break 'main;
                                     }
                                 }
-                                ActiveStageOutput::GraphicsUpdate(r) => Dirty::add(&mut dirty, r.left, r.top, r.right.saturating_add(1), r.bottom.saturating_add(1)),
+                                ActiveStageOutput::GraphicsUpdate(r) => dirty.add(r.left, r.top, r.right.saturating_add(1), r.bottom.saturating_add(1)),
                                 _ => {}
                             }
                         }
@@ -384,7 +404,19 @@ fn rdp_blocking_thread(
                                     break 'main;
                                 }
                             }
-                            ActiveStageOutput::GraphicsUpdate(r) => Dirty::add(&mut dirty, r.left, r.top, r.right.saturating_add(1), r.bottom.saturating_add(1)),
+                            ActiveStageOutput::GraphicsUpdate(r) => dirty.add(r.left, r.top, r.right.saturating_add(1), r.bottom.saturating_add(1)),
+                            // 커서를 내 PC에서 그릴 때: 모양이 바뀌면 화면 코드로 보낸다
+                            ActiveStageOutput::PointerBitmap(p) => {
+                                if !send_cursor(&p, &frame_tx) {
+                                    break 'main;
+                                }
+                            }
+                            ActiveStageOutput::PointerDefault => {
+                                let _ = frame_tx.blocking_send(br#"{"type":"cursor","kind":"default"}"#.to_vec());
+                            }
+                            ActiveStageOutput::PointerHidden => {
+                                let _ = frame_tx.blocking_send(br#"{"type":"cursor","kind":"none"}"#.to_vec());
+                            }
                             ActiveStageOutput::Terminate(reason) => {
                                 rdp_log!("[RDP] Server terminated session: {:?}", reason);
                                 break 'main;
@@ -400,11 +432,12 @@ fn rdp_blocking_thread(
             }
         }
 
-        // 5c. Flush: 서버가 잠잠하거나(idle) 프레임 간격이 지났으면 모아둔 영역을 한 번에 전송  ─────
-        if dirty.is_some() && (idle || last_flush.elapsed() >= FRAME_INTERVAL) {
-            let d = dirty.take().unwrap();
-            if !send_region(&image, d, &frame_tx) {
-                break 'main;
+        // 5c. Flush: 서버가 잠잠하거나(idle) 프레임 간격이 지났으면 모아둔 영역들을 전송  ─────
+        if !dirty.is_empty() && (idle || last_flush.elapsed() >= frame_interval) {
+            for d in dirty.take() {
+                if !send_region(&image, d, &frame_tx) {
+                    break 'main;
+                }
             }
             last_flush = std::time::Instant::now();
         }
@@ -503,29 +536,68 @@ impl CliprdrBackend for ClipBackend {
     fn on_unlock(&mut self, _: LockDataId) {}
 }
 
-/// 바뀐 화면 영역 (left, top, right, bottom — right/bottom은 포함하지 않음)
+/// 바뀐 화면 영역 하나 (left, top, right, bottom — right/bottom은 포함하지 않음)
 #[derive(Clone, Copy)]
-struct Dirty {
+struct Rect {
     l: u16,
     t: u16,
     r: u16,
     b: u16,
 }
 
+impl Rect {
+    /// 겹치거나 GAP 픽셀 안으로 가까우면 하나로 합친다
+    fn near(&self, o: &Rect) -> bool {
+        const GAP: u16 = 32;
+        self.l <= o.r.saturating_add(GAP)
+            && o.l <= self.r.saturating_add(GAP)
+            && self.t <= o.b.saturating_add(GAP)
+            && o.t <= self.b.saturating_add(GAP)
+    }
+    fn union(&self, o: &Rect) -> Rect {
+        Rect { l: self.l.min(o.l), t: self.t.min(o.t), r: self.r.max(o.r), b: self.b.max(o.b) }
+    }
+}
+
+/// 다음 전송 때까지 모아 둔 바뀐 영역들.
+/// 예전에는 전부를 큰 사각형 하나로 묶어서, 화면 양 끝이 함께 바뀌면 화면 전체를 보냈다.
+/// 지금은 떨어진 곳은 따로 두고 가까운 곳끼리만 합친다.
+#[derive(Default)]
+struct Dirty {
+    rects: Vec<Rect>,
+}
+
 impl Dirty {
-    fn add(slot: &mut Option<Dirty>, l: u16, t: u16, r: u16, b: u16) {
+    /// 조각이 이보다 많아지면 전부 하나로 합친다 (전송 횟수가 너무 늘지 않게)
+    const MAX_RECTS: usize = 16;
+
+    fn add(&mut self, l: u16, t: u16, r: u16, b: u16) {
         if r <= l || b <= t {
             return;
         }
-        *slot = Some(match *slot {
-            None => Dirty { l, t, r, b },
-            Some(d) => Dirty { l: d.l.min(l), t: d.t.min(t), r: d.r.max(r), b: d.b.max(b) },
-        });
+        let mut cur = Rect { l, t, r, b };
+        // 합친 결과가 다른 조각과 또 가까워질 수 있으므로 더 합칠 게 없을 때까지 반복
+        while let Some(i) = self.rects.iter().position(|x| x.near(&cur)) {
+            cur = cur.union(&self.rects.swap_remove(i));
+        }
+        self.rects.push(cur);
+        if self.rects.len() > Self::MAX_RECTS {
+            let all = self.rects.iter().skip(1).fold(self.rects[0], |a, x| a.union(x));
+            self.rects = vec![all];
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    fn take(&mut self) -> Vec<Rect> {
+        std::mem::take(&mut self.rects)
     }
 }
 
 /// 영역의 RGBA 픽셀을 "FRME" 헤더와 함께 프런트로 보낸다. 채널이 닫혔으면 false.
-fn send_region(image: &DecodedImage, d: Dirty, frame_tx: &mpsc::Sender<Vec<u8>>) -> bool {
+fn send_region(image: &DecodedImage, d: Rect, frame_tx: &mpsc::Sender<Vec<u8>>) -> bool {
     let (iw, ih) = (image.width(), image.height());
     let r = d.r.min(iw);
     let b = d.b.min(ih);
@@ -545,6 +617,20 @@ fn send_region(image: &DecodedImage, d: Dirty, frame_tx: &mpsc::Sender<Vec<u8>>)
         let start = row as usize * stride + x as usize * 4;
         out.extend_from_slice(&data[start..start + w as usize * 4]);
     }
+    frame_tx.blocking_send(out).is_ok()
+}
+
+/// 커서 모양을 "CURS" + w,h,hotspotX,hotspotY(u16 LE) + RGBA 로 보낸다. 채널이 닫혔으면 false.
+fn send_cursor(p: &ironrdp_graphics::pointer::DecodedPointer, frame_tx: &mpsc::Sender<Vec<u8>>) -> bool {
+    if p.width == 0 || p.height == 0 || p.bitmap_data.len() < p.width as usize * p.height as usize * 4 {
+        return true;
+    }
+    let mut out = Vec::with_capacity(12 + p.bitmap_data.len());
+    out.extend_from_slice(b"CURS");
+    for v in [p.width, p.height, p.hotspot_x, p.hotspot_y] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&p.bitmap_data[..p.width as usize * p.height as usize * 4]);
     frame_tx.blocking_send(out).is_ok()
 }
 
@@ -714,8 +800,8 @@ fn web_code_to_scancode(code: &str) -> Option<Scancode> {
 
 // ─── TLS Upgrade ─────────────────────────────────────────────────────────────
 
-type TlsStream = tokio_rustls::rustls::StreamOwned<
-    tokio_rustls::rustls::ClientConnection,
+type TlsStream = rustls::StreamOwned<
+    rustls::ClientConnection,
     TcpStream,
 >;
 
@@ -768,12 +854,11 @@ pub fn trust_rdp_cert(host: String, port: u16) -> Result<(), String> {
     let mut certs = load_certs();
     certs.insert(id, fp);
     let text = serde_json::to_string_pretty(&certs).map_err(|e| e.to_string())?;
-    std::fs::write(cert_store_path(), text).map_err(|e| format!("Failed to save certificate: {}", e))
+    crate::session::write_atomic(&cert_store_path(), text.as_bytes()).map_err(|e| format!("Failed to save certificate: {}", e))
 }
 
 fn tls_upgrade(stream: TcpStream, server_name: String) -> anyhow::Result<(TlsStream, Vec<u8>, Vec<u8>)> {
     use anyhow::Context as _;
-    use tokio_rustls::rustls;
 
     let mut config = rustls::ClientConfig::builder()
         .dangerous()
@@ -852,10 +937,11 @@ fn build_config(p: &RdpParams) -> connector::Config {
             width: p.width,
             height: p.height,
         },
-        // 저대역폭 모드: 손실 압축 허용 (코덱은 기본 RemoteFX 등 그대로)
-        bitmap: if p.options.low_bandwidth {
+        // 저대역폭 모드나 RemoteFX를 켜면 RemoteFX 코덱을 알린다 (저대역폭 모드는 손실 압축도 허용).
+        // 둘 다 끄면 코덱 없이 예전 비트맵 방식으로 받는다 (오래된 서버와 가장 잘 맞음)
+        bitmap: if p.options.low_bandwidth || p.options.remotefx {
             Some(connector::BitmapConfig {
-                lossy_compression: true,
+                lossy_compression: p.options.low_bandwidth,
                 color_depth: 32,
                 codecs: ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities(&[]).unwrap_or_default(),
             })
@@ -875,7 +961,8 @@ fn build_config(p: &RdpParams) -> connector::Config {
         request_data: None,
         autologon: true,
         enable_audio_playback: false,
-        pointer_software_rendering: true,
+        // 커서를 내 PC에서 그리면 서버가 보낸 커서 모양만 받아 화면 코드가 CSS 커서로 쓴다
+        pointer_software_rendering: !p.options.local_cursor,
         performance_flags: performance_flags(&p.options),
         desktop_scale_factor: 0,
         hardware_id: None,
@@ -907,47 +994,47 @@ fn build_config(p: &RdpParams) -> connector::Config {
 #[derive(Debug)]
 struct NoCertVerification;
 
-impl tokio_rustls::rustls::client::danger::ServerCertVerifier for NoCertVerification {
+impl rustls::client::danger::ServerCertVerifier for NoCertVerification {
     fn verify_server_cert(
         &self,
-        _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
-        _: &[tokio_rustls::rustls::pki_types::CertificateDer<'_>],
-        _: &tokio_rustls::rustls::pki_types::ServerName<'_>,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
         _: &[u8],
-        _: tokio_rustls::rustls::pki_types::UnixTime,
+        _: rustls::pki_types::UnixTime,
     ) -> Result<
-        tokio_rustls::rustls::client::danger::ServerCertVerified,
-        tokio_rustls::rustls::Error,
+        rustls::client::danger::ServerCertVerified,
+        rustls::Error,
     > {
-        Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
         &self,
         _: &[u8],
-        _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
-        _: &tokio_rustls::rustls::DigitallySignedStruct,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
     ) -> Result<
-        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
-        tokio_rustls::rustls::Error,
+        rustls::client::danger::HandshakeSignatureValid,
+        rustls::Error,
     > {
-        Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
 
     fn verify_tls13_signature(
         &self,
         _: &[u8],
-        _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
-        _: &tokio_rustls::rustls::DigitallySignedStruct,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
     ) -> Result<
-        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
-        tokio_rustls::rustls::Error,
+        rustls::client::danger::HandshakeSignatureValid,
+        rustls::Error,
     > {
-        Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
 
-    fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
-        use tokio_rustls::rustls::SignatureScheme;
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        use rustls::SignatureScheme;
         vec![
             SignatureScheme::RSA_PKCS1_SHA1,
             SignatureScheme::ECDSA_SHA1_Legacy,

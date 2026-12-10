@@ -493,7 +493,7 @@ pub async fn sftp_upload(
 
 /// 삭제. 폴더는 안의 내용까지 모두 지운다.
 #[tauri::command]
-pub async fn sftp_delete(state: tauri::State<'_, AppState>, session_id: String, path: String, is_dir: bool) -> Result<bool, String> {
+pub async fn sftp_delete(state: tauri::State<'_, AppState>, session_id: String, path: String, is_dir: bool) -> Result<(), String> {
     let sftp = session(&state, &session_id).await?;
     let r: Result<(), String> = async {
         // 폴더를 가리키는 링크는 목록에 폴더로 보이지만, 링크만 지워야 한다 (대상 내용은 건드리지 않음)
@@ -515,31 +515,31 @@ pub async fn sftp_delete(state: tauri::State<'_, AppState>, session_id: String, 
         Ok(())
     }
     .await;
-    log_result(&state, &session_id, format!("DELETE {}", path), r).await.map(|_| true)
+    log_result(&state, &session_id, format!("DELETE {}", path), r).await
 }
 
 #[tauri::command]
-pub async fn sftp_mkdir(state: tauri::State<'_, AppState>, session_id: String, path: String) -> Result<bool, String> {
+pub async fn sftp_mkdir(state: tauri::State<'_, AppState>, session_id: String, path: String) -> Result<(), String> {
     let sftp = session(&state, &session_id).await?;
     let r = sftp.create_dir(&path).await.map_err(|e| err("Failed to create folder", e));
-    log_result(&state, &session_id, format!("MKDIR {}", path), r).await.map(|_| true)
+    log_result(&state, &session_id, format!("MKDIR {}", path), r).await
 }
 
 #[tauri::command]
-pub async fn sftp_rename(state: tauri::State<'_, AppState>, session_id: String, old_path: String, new_path: String) -> Result<bool, String> {
+pub async fn sftp_rename(state: tauri::State<'_, AppState>, session_id: String, old_path: String, new_path: String) -> Result<(), String> {
     let sftp = session(&state, &session_id).await?;
     let r = sftp.rename(&old_path, &new_path).await.map_err(|e| err("Failed to rename", e));
-    log_result(&state, &session_id, format!("RENAME {} -> {}", old_path, new_path), r).await.map(|_| true)
+    log_result(&state, &session_id, format!("RENAME {} -> {}", old_path, new_path), r).await
 }
 
 /// 권한 변경 (mode 예: 0o755)
 #[tauri::command]
-pub async fn sftp_chmod(state: tauri::State<'_, AppState>, session_id: String, path: String, mode: u32) -> Result<bool, String> {
+pub async fn sftp_chmod(state: tauri::State<'_, AppState>, session_id: String, path: String, mode: u32) -> Result<(), String> {
     let sftp = session(&state, &session_id).await?;
     let mut attrs = russh_sftp::protocol::FileAttributes::empty();
     attrs.permissions = Some(mode & 0o7777);
     let r = sftp.set_metadata(&path, attrs).await.map_err(|e| err("Failed to change permissions", e));
-    log_result(&state, &session_id, format!("CHMOD {:o} {}", mode & 0o7777, path), r).await.map(|_| true)
+    log_result(&state, &session_id, format!("CHMOD {:o} {}", mode & 0o7777, path), r).await
 }
 
 #[tauri::command]
@@ -553,22 +553,10 @@ pub async fn disconnect_sftp(state: tauri::State<'_, AppState>, session_id: Stri
     Ok(())
 }
 
-/// 유닉스 시간 → 로컬(한국 시간 기준) "YYYY-MM-DD HH:MM"
+/// 유닉스 시간 → 한국 시간 "YYYY-MM-DD HH:MM"
 fn format_time(secs: i64) -> String {
-    let local = secs + 9 * 3600;
-    let days = local.div_euclid(86400);
-    let rem = local.rem_euclid(86400);
-    // civil-from-days (Howard Hinnant)
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, rem / 3600, (rem % 3600) / 60)
+    let (y, m, d, h, min, _) = crate::ssh_logger::kst_parts(secs);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, h, min)
 }
 
 fn format_permissions(mode: u32) -> String {

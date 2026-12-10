@@ -4,17 +4,10 @@
   import type { Folder, Session } from '../lib/types';
 
   let query = $state('');
+  /** 검색어 (앞뒤 공백 제거, 소문자) — 비어 있으면 검색 안 함 */
+  const q = $derived(query.trim().toLowerCase());
   // 닫아 둔 폴더 (앱을 다시 켜도 유지)
-  let collapsed = $state<Record<string, boolean>>(loadCollapsed());
-
-  function loadCollapsed(): Record<string, boolean> {
-    try {
-      const ids: unknown = JSON.parse(localStore.get('collapsed') ?? '[]');
-      return Array.isArray(ids) ? Object.fromEntries(ids.filter((x) => typeof x === 'string').map((id) => [id, true])) : {};
-    } catch {
-      return {};
-    }
-  }
+  let collapsed = $state<Record<string, boolean>>(Object.fromEntries(localStore.getList('collapsed').map((id) => [id, true])));
 
   $effect(() => {
     // 폴더 목록을 불러온 뒤에는 지워진 폴더 id를 빼고 저장한다
@@ -49,7 +42,6 @@
 
   // 트리 구조: 상위 폴더가 없어진 폴더·세션은 최상위로 본다
   const tree = $derived.by(() => {
-    const q = query.trim().toLowerCase();
     const ids = new Set(app.folders.map((f) => f.id));
     const parentOf = (f: Folder) => (f.parent && ids.has(f.parent) && f.parent !== f.id ? f.parent : '');
     const folderOf = (s: Session) => (s.folder && ids.has(s.folder) ? s.folder : '');
@@ -84,7 +76,6 @@
 
   /** 즐겨찾기·최근 보기의 세션 목록 (검색어 적용) */
   const flatList = $derived.by(() => {
-    const q = query.trim().toLowerCase();
     const ok = q ? matcher(q) : () => true;
     if (view === 'fav') return app.sessions.filter((s) => s.favorite && ok(s));
     if (view === 'recent') {
@@ -94,43 +85,22 @@
     return [];
   });
 
-  /** "상위 / 하위" 폴더 경로 (즐겨찾기·최근 보기에서 세션 옆에 표시) */
-  function folderPath(id: string): string {
-    const names: string[] = [];
-    for (let cur = id, i = 0; cur && i < 50; i++) {
-      const f = app.folders.find((x) => x.id === cur);
-      if (!f) break;
-      names.unshift(f.name);
-      cur = f.parent ?? '';
-    }
-    return names.join(' / ');
-  }
 
   const collapseAll = () => (collapsed = Object.fromEntries(app.folders.map((f) => [f.id, true])));
   const expandAll = () => (collapsed = {});
 
-  /** folderId와 그 하위 폴더 id 전부 (폴더를 자기 안으로 옮기는 것 방지) */
-  function descendants(folderId: string): Set<string> {
-    const out = new Set<string>([folderId]);
-    let grew = true;
-    while (grew) {
-      grew = false;
-      for (const f of app.folders) {
-        if (f.parent && out.has(f.parent) && !out.has(f.id)) {
-          out.add(f.id);
-          grew = true;
-        }
-      }
-    }
-    return out;
-  }
+  const descendants = (folderId: string) => app.descendantsOf(folderId);
 
-  /** "폴더로 이동…" 메뉴 항목. 누르면 폴더 고르기 창을 연다 (current = null이면 현재 위치 표시 없음) */
-  function moveItem(name: string, exclude: string[], current: string | null, pick: (to: string) => void): MenuItem {
+  // 세션 줄마다 탭 목록을 훑지 않도록 한 번만 계산
+  const activeSid = $derived(app.activeTab?.session?.id);
+  const connectedSids = $derived(new Set(app.tabs.filter((t) => t.status === 'connected' && t.session).map((t) => t.session!.id)));
+
+  /** "폴더로 이동…" 메뉴 항목. 누르면 폴더 고르기 창을 연다 (current가 없으면 현재 위치 표시 없음) */
+  function moveItem(name: string, exclude: string[], current: string | undefined, pick: (to: string) => void): MenuItem {
     return {
       label: t('menu.move'),
       icon: 'ti-folder-symlink',
-      action: () => (app.movePick = { title: t('move.title', { name }), exclude, current: current ?? '\0', pick }),
+      action: () => (app.movePick = { title: t('move.title', { name }), exclude, current, pick }),
     };
   }
 
@@ -143,7 +113,7 @@
     if (view !== 'all') return flatList.map((s) => s.id);
     const out: string[] = [];
     const walk = (fid: string) => {
-      for (const f of tree.childFolders.get(fid) ?? []) if (!collapsed[f.id] || query) walk(f.id);
+      for (const f of tree.childFolders.get(fid) ?? []) if (!collapsed[f.id] || q) walk(f.id);
       for (const s of tree.sessionsIn.get(fid) ?? []) out.push(s.id);
     };
     walk('');
@@ -186,7 +156,7 @@
     ];
     const same = list.every((s) => (s.folder ?? '') === (list[0].folder ?? ''));
     items.push(
-      moveItem(t('move.nSessions', { n: list.length }), [], same ? (list[0].folder ?? '') : null, (to) =>
+      moveItem(t('move.nSessions', { n: list.length }), [], same ? (list[0].folder ?? '') : undefined, (to) =>
         app.moveSessions(list.map((s) => s.id), to),
       ),
     );
@@ -205,7 +175,7 @@
       {
         label: t('menu.duplicate'),
         icon: 'ti-copy',
-        action: () => app.saveSession({ ...s, id: '', name: `${s.name} (copy)`, order: 0, favorite: false }),
+        action: () => app.saveSession({ ...s, id: '', name: t('sb.copyName', { name: s.name }), order: 0, favorite: false }),
       },
       {
         label: t(s.favorite ? 'menu.favRemove' : 'menu.favAdd'),
@@ -228,7 +198,7 @@
       { label: t('menu.rename'), icon: 'ti-edit', action: () => app.renameFolder(f) },
       { divider: true },
     ];
-    items.push(moveItem(f.name, [...blocked], f.parent ?? '', (to) => app.moveFolder(f, to)));
+    items.push(moveItem(f.name, [...blocked], f.parent ?? '', (to) => app.placeFolder(f.id, to)));
     items.push({ divider: true }, { label: t('menu.delete'), icon: 'ti-trash', danger: true, action: () => app.removeFolder(f) });
     app.openMenu(e, items);
   }
@@ -334,14 +304,14 @@
 {#snippet sessionRow(s: Session, depth: number, flat = false)}
   <div
     class="row item"
-    class:active={app.activeTab?.session?.id === s.id}
+    class:active={activeSid === s.id}
     class:picked={picked.has(s.id)}
     class:dragging={drag?.id === s.id}
     class:drop-before={dropTarget === `sb:${s.id}`}
     class:drop-after={dropTarget === `sa:${s.id}`}
     style:padding-left="{8 + depth * 16}px"
     role="treeitem"
-    aria-selected={app.activeTab?.session?.id === s.id}
+    aria-selected={activeSid === s.id}
     tabindex="0"
     draggable={!flat}
     title="{s.username ? s.username + '@' : ''}{s.host}:{s.port}"
@@ -355,9 +325,9 @@
     ondragleave={(e) => leave(e, s.id)}
     ondrop={drop}
   >
-    <span class="dot" class:connected={app.isConnected(s.id)}></span>
+    <span class="dot" class:connected={connectedSids.has(s.id)}></span>
     <span class="name">{s.name || s.host}</span>
-    {#if flat && s.folder && folderPath(s.folder)}<span class="path">{folderPath(s.folder)}</span>{/if}
+    {#if flat && s.folder && app.folderPaths.get(s.folder)}<span class="path">{app.folderPaths.get(s.folder)}</span>{/if}
     {#if s.favorite && !flat}<i class="ti ti-star fav"></i>{/if}
     {#if s.tmux && s.session_type === 'SSH'}<i class="ti ti-layout-board tmux" title="tmux"></i>{/if}
     <span class="kind-tag k-{s.session_type.toLowerCase()}">{s.session_type}</span>
@@ -365,8 +335,8 @@
 {/snippet}
 
 {#snippet folderNode(f: Folder, depth: number)}
-  {@const open = !collapsed[f.id] || !!query}
-  {#if !query || (tree.deep.get(f.id) ?? 0) > 0}
+  {@const open = !collapsed[f.id] || !!q}
+  {#if !q || (tree.deep.get(f.id) ?? 0) > 0}
     <div
       class="row folder"
       class:dragging={drag?.id === f.id}
@@ -378,7 +348,7 @@
       aria-selected="false"
       aria-expanded={open}
       tabindex="0"
-      draggable={!query}
+      draggable={!q}
       onclick={() => toggle(f.id)}
       onkeydown={(e) => e.key === 'Enter' && toggle(f.id)}
       oncontextmenu={(e) => folderMenu(e, f)}
@@ -410,7 +380,7 @@
       <i class="ti ti-search"></i>
       <input placeholder={t('sb.search')} bind:value={query} spellcheck="false" />
       {#if query}
-        <button class="clear" aria-label="clear" onclick={() => (query = '')}><i class="ti ti-x"></i></button>
+        <button class="clear" aria-label={t('a11y.clear')} onclick={() => (query = '')}><i class="ti ti-x"></i></button>
       {/if}
     </div>
     <button class="icon-btn" title={t('sb.newSession')} onclick={() => (app.dialog = { mode: 'new', type: 'SSH', folder: '' })}>
@@ -444,7 +414,7 @@
       {#each flatList as s (s.id)}
         {@render sessionRow(s, 0, true)}
       {:else}
-        <p class="empty">{query ? t('sb.noMatch') : t(view === 'fav' ? 'sb.favEmpty' : 'sb.recentEmpty')}</p>
+        <p class="empty">{q ? t('sb.noMatch') : t(view === 'fav' ? 'sb.favEmpty' : 'sb.recentEmpty')}</p>
       {/each}
     </div>
   {:else}
@@ -468,7 +438,7 @@
       {#if app.sessions.length === 0}
         <p class="empty">{t('sb.empty')}</p>
         <button class="btn import" onclick={() => app.importSessions()}><i class="ti ti-file-import"></i>{t('xfer.import')}</button>
-      {:else if query && tree.total === 0}
+      {:else if q && tree.total === 0}
         <p class="empty">{t('sb.noMatch')}</p>
       {/if}
     </div>

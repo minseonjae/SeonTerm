@@ -33,20 +33,6 @@
     if (typeof f === 'string') keyPath = f;
   }
 
-  // 폴더 선택 목록: "상위 / 하위" 경로 이름으로 정렬
-  const folderOptions = app.folders
-    .map((f) => {
-      const names = [f.name];
-      let cur = f;
-      for (let i = 0; i < 10 && cur.parent; i++) {
-        const p = app.folders.find((x) => x.id === cur.parent);
-        if (!p) break;
-        names.unshift(p.name);
-        cur = p;
-      }
-      return { id: f.id, label: names.join(' / ') };
-    })
-    .sort((a, b) => a.label.localeCompare(b.label));
   let showPw = $state(false);
   let error = $state('');
 
@@ -158,7 +144,7 @@
       <span>{type === 'SSH' ? t('dlg.passwordSsh') : t('dlg.password')}</span>
       <div class="pw">
         <input type={showPw ? 'text' : 'password'} bind:value={password} autocomplete="off" />
-        <button class="icon-btn" type="button" aria-label="show password" onclick={() => (showPw = !showPw)}>
+        <button class="icon-btn" type="button" aria-label={t('a11y.showPassword')} onclick={() => (showPw = !showPw)}>
           <i class="ti {showPw ? 'ti-eye-off' : 'ti-eye'}"></i>
         </button>
       </div>
@@ -247,8 +233,16 @@
           <label class="check"><input type="checkbox" bind:checked={rdp.animations} /><span>{t('rdp.animations')}</span></label>
           <label class="check"><input type="checkbox" bind:checked={rdp.font_smoothing} /><span>{t('rdp.fontSmoothing')}</span></label>
           <label class="check"><input type="checkbox" bind:checked={rdp.low_bandwidth} /><span>{t('rdp.lowBandwidth')}</span></label>
+          <label class="check"><input type="checkbox" bind:checked={rdp.remotefx} /><span>{t('rdp.remotefx')}</span></label>
+          <label class="check"><input type="checkbox" bind:checked={rdp.local_cursor} /><span>{t('rdp.localCursor')}</span></label>
+          <label class="check fps">
+            <span>{t('rdp.fps')}</span>
+            <select bind:value={rdp.fps}>
+              {#each [30, 40, 60] as n}<option value={n}>{n}</option>{/each}
+            </select>
+          </label>
         </div>
-        <small>{t('rdp.perfHint')}</small>
+        <small>{t('rdp.perfHint')} {t('rdp.codecHint')}</small>
       </fieldset>
     {/if}
 
@@ -263,13 +257,13 @@
       <div class="row">
         <label class="grow">
           <span>{t('dlg.name')}</span>
-          <input bind:value={name} placeholder={host || 'My server'} />
+          <input bind:value={name} placeholder={host || t('dlg.namePlaceholder')} />
         </label>
         <label class="grow">
           <span>{t('dlg.folder')}</span>
           <select bind:value={folder}>
             <option value="">{t('sb.root')}</option>
-            {#each folderOptions as f (f.id)}
+            {#each app.folderOptions as f (f.id)}
               <option value={f.id}>{f.label}</option>
             {/each}
           </select>
@@ -391,6 +385,10 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 8px;
+  }
+  .check.fps select {
+    width: auto;
+    padding: 2px 6px;
   }
   .adv-toggle {
     display: flex;

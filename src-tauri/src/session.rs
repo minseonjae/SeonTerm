@@ -7,8 +7,6 @@ use uuid::Uuid;
 
 use crate::AppState;
 
-/// 앱 설정 폴더 (<OS 설정 폴더>/seonterm).
-/// 예전 이름(sunjterm) 폴더만 있으면 그 안의 파일을 새 폴더로 한 번 복사해 온다.
 /// 파일을 쓴다. macOS·Linux에서는 본인만 읽을 수 있게(0600) 만든다 (비밀번호가 들어 있을 수 있음)
 pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -28,6 +26,17 @@ pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     }
 }
 
+/// 임시 파일에 다 쓴 뒤 이름을 바꿔 교체한다 (쓰는 도중 앱이 꺼져도 원래 파일은 그대로 남음)
+pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    write_private(&tmp, data)?;
+    fs::rename(&tmp, path)
+}
+
+/// 앱 설정 폴더 (<OS 설정 폴더>/seonterm).
+/// 예전 이름(sunjterm) 폴더만 있으면 그 안의 파일을 새 폴더로 한 번 복사해 온다.
 pub fn app_config_dir() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join("seonterm");
@@ -100,6 +109,12 @@ pub struct RdpOptions {
     pub font_smoothing: bool,
     /// 느린 회선용: 손실 압축 허용 (화질 조금 낮추고 전송량 줄임)
     pub low_bandwidth: bool,
+    /// 화면을 보내는 최대 횟수(초당). 30 / 40 / 60
+    pub fps: u8,
+    /// RemoteFX 코덱으로 받기 (서버가 지원하면 전송량·서버 부하가 줄어듦)
+    pub remotefx: bool,
+    /// 마우스 커서를 내 PC에서 그리기 (원격 화면에 그려 받지 않음 → 커서가 바로 따라옴)
+    pub local_cursor: bool,
 }
 
 impl Default for RdpOptions {
@@ -114,6 +129,9 @@ impl Default for RdpOptions {
             animations: false,
             font_smoothing: true,
             low_bandwidth: false,
+            fps: 40,
+            remotefx: false,
+            local_cursor: true,
         }
     }
 }
@@ -211,7 +229,7 @@ pub enum SessionType {
     RDP,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 pub struct SessionStore {
     sessions: HashMap<String, Session>,
     #[serde(default)]
@@ -301,12 +319,8 @@ impl SessionStore {
     }
 
     fn save(&self) -> Result<(), String> {
-        // 임시 파일에 다 쓴 뒤 이름을 바꿔 교체한다. 쓰는 도중 앱이 꺼져도 기존 파일은 그대로 남는다.
         let data = serde_json::to_string_pretty(&self).map_err(|e| e.to_string())?;
-        let tmp = self.file_path.with_extension("json.tmp");
-        write_private(&tmp, data.as_bytes())
-            .and_then(|_| fs::rename(&tmp, &self.file_path))
-            .map_err(|e| format!("Failed to save sessions: {}", e))
+        write_atomic(&self.file_path, data.as_bytes()).map_err(|e| format!("Failed to save sessions: {}", e))
     }
 
     pub fn get_all(&self) -> Vec<Session> {
@@ -315,7 +329,14 @@ impl SessionStore {
         sessions
     }
 
-    pub fn add(&mut self, mut session: Session) -> Result<Session, String> {
+    pub fn add(&mut self, session: Session) -> Result<Session, String> {
+        let session = self.insert_session(session);
+        self.save()?;
+        Ok(session)
+    }
+
+    /// 저장하지 않고 넣기만 한다 (여러 개를 넣은 뒤 flush로 한 번에 저장)
+    pub fn insert_session(&mut self, mut session: Session) -> Session {
         if session.id.is_empty() {
             session.id = Uuid::new_v4().to_string();
         }
@@ -325,8 +346,12 @@ impl SessionStore {
             session.order = max_order + 1;
         }
         self.sessions.insert(session.id.clone(), session.clone());
-        self.save()?;
-        Ok(session)
+        session
+    }
+
+    /// 지금 내용을 파일에 저장
+    pub fn flush(&self) -> Result<(), String> {
+        self.save()
     }
 
     pub fn remove(&mut self, id: &str) -> Result<bool, String> {
@@ -337,25 +362,31 @@ impl SessionStore {
         Ok(removed)
     }
 
-    pub fn get_session(&self, id: &str) -> Option<Session> {
-        self.sessions.get(id).cloned()
-    }
-    
     // Folders
     pub fn get_folders(&self) -> Vec<Folder> {
         self.folders.values().cloned().collect()
     }
 
-    pub fn save_folder(&mut self, mut folder: Folder) -> Result<Folder, String> {
-        if folder.id.is_empty() {
-            folder.id = Uuid::new_v4().to_string();
-        }
-        self.folders.insert(folder.id.clone(), folder.clone());
+    pub fn save_folder(&mut self, folder: Folder) -> Result<Folder, String> {
+        let folder = self.insert_folder(folder);
         self.save()?;
         Ok(folder)
     }
 
-    /// 폴더 삭제: 안에 있던 세션과 하위 폴더는 삭제한 폴더의 상위 폴더로 옮긴다
+    /// 저장하지 않고 넣기만 한다
+    pub fn insert_folder(&mut self, mut folder: Folder) -> Folder {
+        if folder.id.is_empty() {
+            folder.id = Uuid::new_v4().to_string();
+        }
+        self.folders.insert(folder.id.clone(), folder.clone());
+        folder
+    }
+
+    /// 같은 상위 폴더 안에서 이름이 같은 폴더의 id
+    pub fn find_folder(&self, name: &str, parent: &str) -> Option<String> {
+        self.folders.values().find(|f| f.name == name && f.parent == parent).map(|f| f.id.clone())
+    }
+
     /// 폴더와 그 하위 폴더, 그 안의 세션을 모두 지운다
     pub fn delete_folder(&mut self, id: &str) -> Result<bool, String> {
         if !self.folders.contains_key(id) {

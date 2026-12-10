@@ -80,7 +80,7 @@
         };
         sock.onmessage = onMessage;
         sock.onerror = () => {
-          if (!opened) reject(new Error('RDP bridge connection failed'));
+          if (!opened) reject(new Error(t('rdp.bridgeFailed')));
         };
         sock.onclose = (ev) => {
           if (ws !== sock || failed) return;
@@ -107,6 +107,9 @@
           desktopH = canvas.height = msg.height;
           app.setStatus(id, 'connected');
           canvas.focus();
+        } else if (msg.type === 'cursor') {
+          // 서버가 기본 커서 / 숨김을 알림 (커서를 내 PC에서 그릴 때)
+          cursorCss = msg.kind === 'none' ? 'none' : 'default';
         } else if (msg.type === 'clipboard') {
           // 원격에서 복사한 텍스트 → 내 PC 클립보드
           lastClip = msg.text ?? '';
@@ -129,9 +132,10 @@
       return;
     }
     const buf = ev.data as ArrayBuffer;
-    if (buf.byteLength < 16) return;
+    if (buf.byteLength < 12) return;
     const v = new DataView(buf);
-    if (v.getUint32(0, false) !== 0x46524d45) return; // "FRME"
+    if (v.getUint32(0, false) === 0x43555253) return setCursor(v, buf); // "CURS"
+    if (buf.byteLength < 16 || v.getUint32(0, false) !== 0x46524d45) return; // "FRME"
     const x = v.getUint16(4, true);
     const y = v.getUint16(6, true);
     const w = v.getUint16(8, true);
@@ -139,6 +143,27 @@
     if (!w || !h) return;
     ctx.putImageData(new ImageData(new Uint8ClampedArray(buf, 16, w * h * 4), w, h), x, y);
     if (tab.status !== 'connected') app.setStatus(id, 'connected');
+  }
+
+  // 원격 커서 모양 (커서를 내 PC에서 그릴 때 서버가 보내 줌)
+  let cursorCss = $state('default');
+  const cursorCanvas = document.createElement('canvas');
+
+  /** "CURS" + w,h,hotspotX,hotspotY(u16 LE) + RGBA → CSS 커서 */
+  function setCursor(v: DataView, buf: ArrayBuffer) {
+    const w = v.getUint16(4, true);
+    const h = v.getUint16(6, true);
+    const hx = v.getUint16(8, true);
+    const hy = v.getUint16(10, true);
+    // 웹뷰가 받아 주는 커서 크기는 128px까지
+    if (!w || !h || w > 128 || h > 128 || buf.byteLength < 12 + w * h * 4) {
+      cursorCss = 'default';
+      return;
+    }
+    cursorCanvas.width = w;
+    cursorCanvas.height = h;
+    cursorCanvas.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(buf, 12, w * h * 4), w, h), 0, 0);
+    cursorCss = `url(${cursorCanvas.toDataURL('image/png')}) ${Math.min(hx, w - 1)} ${Math.min(hy, h - 1)}, default`;
   }
 
   /** 처음 보는 / 바뀐 RDP 서버 인증서 → 지문 확인 후 승인하면 다시 접속 (비밀번호는 승인 후에만 전송) */
@@ -268,6 +293,7 @@
     width="1600"
     height="900"
     tabindex="0"
+    style:cursor={cursorCss}
     onfocus={syncLocalClipboard}
     onmouseenter={syncLocalClipboard}
     onmousemove={(e) => send({ type: 'mouse', ...pos(e), buttons: e.buttons })}

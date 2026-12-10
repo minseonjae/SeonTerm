@@ -42,8 +42,8 @@
       </span>
     {/each}
     <span class="cell mono"><i class="ti ti-arrow-down"></i>{rate(stats.net_rx_speed)} <i class="ti ti-arrow-up"></i>{rate(stats.net_tx_speed)}</span>
-    {#if stats.load_avg}<span class="cell dim mono">load {stats.load_avg}</span>{/if}
-    {#if stats.uptime}<span class="cell dim">up {stats.uptime}</span>{/if}
+    {#if stats.load_avg}<span class="cell dim mono">{t('st.load')} {stats.load_avg}</span>{/if}
+    {#if stats.uptime}<span class="cell dim">{t('st.up')} {stats.uptime}</span>{/if}
   {/if}
 
   <span class="grow"></span>
@@ -54,7 +54,7 @@
   {#if app.broadcast}
     <button class="cell multi" onclick={() => (app.broadcast = false)}><i class="ti ti-broadcast"></i>{t('st.multiOn')}</button>
   {/if}
-  <span class="cell dim">{app.tabs.length} tabs</span>
+  <span class="cell dim">{t('st.tabs', { n: app.tabs.length })}</span>
 </footer>
 
 <style>

@@ -1,8 +1,20 @@
 <script lang="ts">
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
+  import { shortcutLabel } from '../lib/shortcuts';
+  import type { Session } from '../lib/types';
 
-  const recent = $derived(app.sessions.slice(0, 8));
+  // 최근 접속 8개, 기록이 없으면 저장된 세션 앞 8개
+  const recentList = $derived.by(() => {
+    const byId = new Map(app.sessions.map((s) => [s.id, s]));
+    return app.recent.map((id) => byId.get(id)).filter((s): s is Session => !!s).slice(0, 8);
+  });
+  const recent = $derived(recentList.length ? recentList : app.sessions.slice(0, 8));
+  const keys = $derived({
+    new: shortcutLabel('newSession', app.settings.shortcuts),
+    close: shortcutLabel('closeTab', app.settings.shortcuts),
+    next: shortcutLabel('nextTab', app.settings.shortcuts),
+  });
 </script>
 
 <div class="welcome">
@@ -18,7 +30,7 @@
 
   {#if recent.length}
     <div class="recent">
-      <h2>{t('welcome.recent')}</h2>
+      <h2>{t(recentList.length ? 'welcome.recent' : 'welcome.saved')}</h2>
       <div class="grid">
         {#each recent as s (s.id)}
           <button class="card" onclick={() => app.openSession(s)}>
@@ -31,7 +43,7 @@
     </div>
   {/if}
 
-  <p class="keys">{t('welcome.keys')}</p>
+  <p class="keys">{t('welcome.keys', keys)}</p>
 </div>
 
 <style>

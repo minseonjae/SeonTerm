@@ -13,14 +13,8 @@ use crate::AppState;
 pub struct MonitorData {
     pub session_id: String,
     pub cpu_percent: f64,
-    pub mem_total_mb: u64,
-    pub mem_used_mb: u64,
     pub mem_percent: f64,
-    pub disk_total_gb: f64,
-    pub disk_used_gb: f64,
     pub disk_percent: f64,
-    pub net_rx_bytes: u64,
-    pub net_tx_bytes: u64,
     pub net_rx_speed: f64, // bytes/sec
     pub net_tx_speed: f64, // bytes/sec
     pub load_avg: String,
@@ -60,13 +54,21 @@ async fn exec_command(
     Ok(output)
 }
 
-/// Parse /proc/stat for CPU usage (returns user, nice, system, idle, iowait, irq, softirq, steal)
+/// 한 번에 실행하는 수집 명령. 결과는 SECTION 줄로 나눈다
+const SECTION: &str = "@@SEONTERM@@";
+const STATS_CMD: &str = "cat /proc/stat; echo @@SEONTERM@@; cat /proc/meminfo; echo @@SEONTERM@@; \
+df -BG / 2>/dev/null; echo @@SEONTERM@@; cat /proc/net/dev; echo @@SEONTERM@@; \
+cat /proc/uptime; echo @@SEONTERM@@; cat /proc/loadavg";
+
+/// /proc/stat의 cpu 줄 (user, nice, system, idle, iowait, irq, softirq, steal).
+/// 뒤의 guest·guest_nice는 이미 user·nice에 들어 있으므로 더하지 않는다
 fn parse_cpu_stats(stat_output: &str) -> Option<Vec<u64>> {
     for line in stat_output.lines() {
         if line.starts_with("cpu ") {
             let parts: Vec<u64> = line
                 .split_whitespace()
                 .skip(1)
+                .take(8)
                 .filter_map(|s| s.parse().ok())
                 .collect();
             if parts.len() >= 4 {
@@ -150,10 +152,9 @@ fn parse_net_dev(net_output: &str) -> (u64, u64) {
     (rx_total, tx_total)
 }
 
-fn parse_uptime(uptime_output: &str) -> (String, String) {
-    // Parse /proc/uptime: "12345.67 98765.43"
-    // Parse /proc/loadavg: "0.15 0.20 0.18 1/234 5678"
-    let uptime = uptime_output
+/// /proc/uptime ("12345.67 98765.43") → "1d 2h 3m"
+fn parse_uptime(uptime_output: &str) -> String {
+    uptime_output
         .lines()
         .next()
         .unwrap_or("")
@@ -172,9 +173,7 @@ fn parse_uptime(uptime_output: &str) -> (String, String) {
                 format!("{}m", mins)
             }
         })
-        .unwrap_or_else(|| "N/A".to_string());
-
-    (uptime, String::new())
+        .unwrap_or_else(|| "N/A".to_string())
 }
 
 #[tauri::command]
@@ -183,12 +182,12 @@ pub async fn start_monitor(
     state: tauri::State<'_, AppState>,
     session_id: String,
     opts: crate::ssh_client::ConnectOpts,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     // 접속까지 모두 작업 안에서 하고, 작업은 접속을 기다리기 전에 바로 등록한다.
     // 그래야 접속하는 몇 초 사이에 탭이 닫혀도 stop_monitor가 이 작업을 찾아 멈출 수 있다.
     let mut manager = state.monitor_manager.lock().await;
     if manager.tasks.get(&session_id).is_some_and(|t| !t.is_finished()) {
-        return Ok(true); // Already monitoring
+        return Ok(()); // 이미 모니터링 중
     }
 
     let sid = session_id.clone();
@@ -200,20 +199,21 @@ pub async fn start_monitor(
         let conn = match crate::ssh_client::connect(&opts, crate::ssh_client::HostKeyPolicy::KnownOnly).await {
             Ok(c) => c,
             Err(e) => {
-                log::warn!("Monitor {}: {}", sid, e);
+                dlog!("Monitor {}: {}", sid, e);
                 return;
             }
         };
         let handle = &conn.handle;
         let mut prev_cpu: Option<Vec<u64>> = None;
-        let mut prev_net: Option<(u64, u64)> = None;
+        // 직전 네트워크 누적값과 잰 시각 (속도 = 차이 / 실제 경과 시간)
+        let mut prev_net: Option<(u64, u64, std::time::Instant)> = None;
         // 연속으로 실패한 횟수. 서버 연결이 끊기면 명령이 계속 실패하므로 3번 연속이면 멈춘다
         // (예전에는 끊긴 뒤에도 2초마다 0% 값을 계속 보냈음)
         let mut failures = 0;
 
         loop {
-            // Collect all stats in one SSH session
-            let stat = match exec_command(handle, "cat /proc/stat").await {
+            // 명령 하나로 모두 모은다 (예전에는 2초마다 채널 6개를 열었음)
+            let out = match exec_command(handle, STATS_CMD).await {
                 Ok(s) => {
                     failures = 0;
                     s
@@ -228,14 +228,12 @@ pub async fn start_monitor(
                     continue;
                 }
             };
-            let meminfo = exec_command(handle, "cat /proc/meminfo").await.unwrap_or_default();
-            let df = exec_command(handle, "df -BG /").await.unwrap_or_default();
-            let net_dev = exec_command(handle, "cat /proc/net/dev").await.unwrap_or_default();
-            let uptime_raw = exec_command(handle, "cat /proc/uptime").await.unwrap_or_default();
-            let loadavg = exec_command(handle, "cat /proc/loadavg").await.unwrap_or_default();
+            let mut parts = out.split(SECTION);
+            let mut next = || parts.next().unwrap_or("");
+            let (stat, meminfo, df, net_dev, uptime_raw, loadavg) = (next(), next(), next(), next(), next(), next());
 
             // Parse CPU
-            let curr_cpu = parse_cpu_stats(&stat);
+            let curr_cpu = parse_cpu_stats(stat);
             let cpu_percent = if let (Some(prev), Some(curr)) = (&prev_cpu, &curr_cpu) {
                 calc_cpu_percent(prev, curr)
             } else {
@@ -244,7 +242,7 @@ pub async fn start_monitor(
             prev_cpu = curr_cpu;
 
             // Parse memory
-            let (mem_total_mb, mem_used_mb) = parse_meminfo(&meminfo);
+            let (mem_total_mb, mem_used_mb) = parse_meminfo(meminfo);
             let mem_percent = if mem_total_mb > 0 {
                 (mem_used_mb as f64 / mem_total_mb as f64 * 100.0).min(100.0)
             } else {
@@ -252,7 +250,7 @@ pub async fn start_monitor(
             };
 
             // Parse disk
-            let (disk_total_gb, disk_used_gb) = parse_df(&df);
+            let (disk_total_gb, disk_used_gb) = parse_df(df);
             let disk_percent = if disk_total_gb > 0.0 {
                 (disk_used_gb / disk_total_gb * 100.0).min(100.0)
             } else {
@@ -260,19 +258,18 @@ pub async fn start_monitor(
             };
 
             // Parse network
-            let (rx, tx) = parse_net_dev(&net_dev);
-            let (net_rx_speed, net_tx_speed) = if let Some((prev_rx, prev_tx)) = prev_net {
-                (
-                    (rx.saturating_sub(prev_rx) as f64) / 2.0,
-                    (tx.saturating_sub(prev_tx) as f64) / 2.0,
-                )
-            } else {
-                (0.0, 0.0)
+            let (rx, tx) = parse_net_dev(net_dev);
+            let now = std::time::Instant::now();
+            let (net_rx_speed, net_tx_speed) = match prev_net {
+                Some((prev_rx, prev_tx, at)) => {
+                    let secs = now.duration_since(at).as_secs_f64().max(0.001);
+                    (rx.saturating_sub(prev_rx) as f64 / secs, tx.saturating_sub(prev_tx) as f64 / secs)
+                }
+                None => (0.0, 0.0),
             };
-            prev_net = Some((rx, tx));
+            prev_net = Some((rx, tx, now));
 
-            // Parse uptime
-            let (uptime, _) = parse_uptime(&uptime_raw);
+            let uptime = parse_uptime(uptime_raw);
             let load_avg = loadavg
                 .split_whitespace()
                 .take(3)
@@ -282,14 +279,8 @@ pub async fn start_monitor(
             let data = MonitorData {
                 session_id: sid.clone(),
                 cpu_percent,
-                mem_total_mb,
-                mem_used_mb,
                 mem_percent,
-                disk_total_gb,
-                disk_used_gb,
                 disk_percent,
-                net_rx_bytes: rx,
-                net_tx_bytes: tx,
                 net_rx_speed,
                 net_tx_speed,
                 load_avg,
@@ -309,7 +300,7 @@ pub async fn start_monitor(
         old.abort();
     }
 
-    Ok(true)
+    Ok(())
 }
 
 #[tauri::command]

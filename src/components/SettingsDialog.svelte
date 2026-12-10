@@ -2,10 +2,10 @@
   import { open } from '@tauri-apps/plugin-dialog';
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { DEFAULT_LOG_FORMAT, DEFAULT_SETTINGS, type AppSettings } from '../lib/types';
+  import { DEFAULT_LOG_FORMAT, DEFAULT_SETTINGS, FONT_MAX, FONT_MIN, type AppSettings } from '../lib/types';
   import Modal from './Modal.svelte';
   import * as api from '../lib/api';
-  import { ACTION_IDS, DEFAULT_SHORTCUTS, comboFromEvent, conflicts, effectiveShortcuts, type ActionId } from '../lib/shortcuts';
+  import { ACTION_IDS, DEFAULT_SHORTCUTS, IS_MAC, comboFromEvent, conflicts, effectiveShortcuts, shortcutLabel, type ActionId } from '../lib/shortcuts';
 
   let draft = $state<AppSettings>({ ...app.settings, shortcuts: { ...(app.settings.shortcuts ?? {}) } });
   let error = $state('');
@@ -66,7 +66,7 @@
     try {
       await app.saveSettings({
         ...draft,
-        font_size: Math.min(32, Math.max(8, Number(draft.font_size) || 14)),
+        font_size: Math.min(FONT_MAX, Math.max(FONT_MIN, Number(draft.font_size) || DEFAULT_SETTINGS.font_size)),
         scrollback: scrollbackValue(draft.scrollback),
         ssh_log_filename_format: draft.ssh_log_filename_format.trim() || DEFAULT_LOG_FORMAT,
         sftp_log_filename_format: draft.sftp_log_filename_format.trim() || DEFAULT_LOG_FORMAT,
@@ -143,13 +143,20 @@
       </label>
       <label class="size">
         <span>{t('set.fontSize')}</span>
-        <input type="number" min="8" max="32" bind:value={draft.font_size} />
+        <input type="number" min={FONT_MIN} max={FONT_MAX} bind:value={draft.font_size} />
       </label>
     </div>
     <div class="preview" style:font-family={draft.font_family} style:font-size="{draft.font_size}px">
       user@server:~$ ls -al /var/log · 한글 0O1lI
     </div>
-    <small>{t('set.zoomHelp')}</small>
+    <small>
+      {t('set.zoomHelp', {
+        mod: IS_MAC ? '⌘' : 'Ctrl',
+        in: shortcutLabel('zoomIn', draft.shortcuts),
+        out: shortcutLabel('zoomOut', draft.shortcuts),
+        reset: shortcutLabel('zoomReset', draft.shortcuts),
+      })}
+    </small>
     <label class="scroll">
       <span>{t('set.scrollback')}</span>
       <input type="number" min="0" step="1000" bind:value={draft.scrollback} />

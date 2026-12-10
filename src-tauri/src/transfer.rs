@@ -107,12 +107,11 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
             }
             let parent = folder_map.get(&f.parent).cloned().unwrap_or_default();
             let name = f.name.trim().to_string();
-            let existing = store.get_folders().into_iter().find(|x| x.name == name && x.parent == parent);
-            let new_id = match existing {
-                Some(x) => x.id,
+            let new_id = match store.find_folder(&name, &parent) {
+                Some(id) => id,
                 None => {
                     result.folders_added += 1;
-                    store.save_folder(Folder { id: String::new(), name, parent, order: f.order })?.id
+                    store.insert_folder(Folder { id: String::new(), name, parent, order: f.order }).id
                 }
             };
             folder_map.insert(f.id, new_id);
@@ -150,10 +149,12 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
         s.id = String::new(); // 새 id 발급 (기존 세션과 충돌 방지)
         s.order = 0; // 맨 뒤에 붙임
         s.folder = folder_map.get(&s.folder).cloned().unwrap_or_default();
-        store.add(s)?;
+        store.insert_session(s);
         existing.push(key);
         result.added += 1;
     }
 
+    // 다 넣은 뒤 한 번만 저장 (예전에는 항목마다 파일 전체를 다시 썼음)
+    store.flush()?;
     Ok(result)
 }

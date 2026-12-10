@@ -209,7 +209,7 @@
         api.closePty(id).catch(() => {});
         return;
       }
-      if (tab.title.startsWith('Local')) tab.title = tab.title.replace('Local', shell.name);
+      if (tab.title.startsWith('Local')) app.renameTab(id, shell.name);
       app.setStatus(id, 'connected');
     } catch (e) {
       term.write(`\x1b[31m${t('term.shellFailed')}: ${e}\x1b[0m\r\n`);
@@ -354,7 +354,7 @@
       lineHeight: 1.15,
       cursorBlink: true,
       cursorStyle: 'bar',
-      scrollback: app.settings.scrollback ?? 10000,
+      scrollback: app.settings.scrollback,
       allowProposedApi: true,
       // macOS 기본값(true)이면 우클릭할 때 단어가 먼저 선택돼 자동 복사되고 붙여넣기가 안 된다
       rightClickSelectsWord: false,
@@ -456,7 +456,7 @@
 
   // 출력 최대 줄 수 변경 반영
   $effect(() => {
-    const n = app.settings.scrollback ?? 10000;
+    const n = app.settings.scrollback;
     if (term) term.options.scrollback = n;
   });
 
