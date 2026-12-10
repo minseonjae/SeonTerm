@@ -75,6 +75,17 @@ export const localStore = {
   },
 };
 
+const RECENT_MAX = 15;
+
+function loadRecent(): string[] {
+  try {
+    const v: unknown = JSON.parse(localStore.get('recent') ?? '[]');
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, RECENT_MAX) : [];
+  } catch {
+    return [];
+  }
+}
+
 let tabSeq = 0;
 let toastSeq = 0;
 
@@ -181,8 +192,8 @@ class AppStore {
       if (item.kind === 'local') this.openLocal();
       else if (item.sessionId) {
         const s = this.sessions.find((x) => x.id === item.sessionId);
-        if (s) this.openSession(s);
-      } else if (item.quick) this.openSession(item.quick);
+        if (s) this.openSession(s, false);
+      } else if (item.quick) this.openSession(item.quick, false);
       if (item.active && this.tabs.length > before) activeTab = this.tabs[this.tabs.length - 1].id;
     });
     if (activeTab) this.activeId = activeTab;
@@ -251,6 +262,8 @@ class AppStore {
   multiPasteOpen = $state(false);
   /** IP 범위로 세션 일괄 생성 창 (folder = 기본 폴더) */
   bulkOpen = $state<{ folder: string } | null>(null);
+  /** 폴더 고르기 창 (이동). exclude = 고를 수 없는 폴더, current = 지금 위치 */
+  movePick = $state<{ title: string; exclude: string[]; current: string; pick: (folder: string) => void } | null>(null);
 
   /** 여러 세션 삭제 (한 번만 확인) */
   async removeSessions(list: Session[]) {
@@ -307,7 +320,15 @@ class AppStore {
     return tab;
   }
 
-  openSession(session: Session) {
+  /** 최근 접속한 저장 세션 id (최신이 앞, 이 PC에만 저장) */
+  recent = $state<string[]>(loadRecent());
+
+  /** track = false면 최근 접속에 남기지 않는다 (앱 시작 때 탭 복원) */
+  openSession(session: Session, track = true) {
+    if (track && session.id) {
+      this.recent = [session.id, ...this.recent.filter((id) => id !== session.id)].slice(0, RECENT_MAX);
+      localStore.set('recent', JSON.stringify(this.recent));
+    }
     const title = session.name || session.host;
     this.addTab(kindOf(session.session_type), title, { ...session });
   }
@@ -477,8 +498,21 @@ class AppStore {
     await this.reloadSessions();
   }
 
+  /** 폴더와 하위 폴더, 그 안의 세션을 모두 지운다 */
   async removeFolder(folder: Folder) {
-    if (!(await this.confirm(t('confirm.deleteFolder', { name: folder.name }), true))) return;
+    const ids = new Set([folder.id]);
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const f of this.folders) {
+        if (f.parent && ids.has(f.parent) && !ids.has(f.id)) {
+          ids.add(f.id);
+          grew = true;
+        }
+      }
+    }
+    const sessions = this.sessions.filter((s) => s.folder && ids.has(s.folder)).length;
+    const msg = t('confirm.deleteFolder', { name: folder.name, f: ids.size - 1, s: sessions });
+    if (!(await this.confirm(msg, true))) return;
     await api.deleteFolder(folder.id);
     await this.reloadSessions();
   }

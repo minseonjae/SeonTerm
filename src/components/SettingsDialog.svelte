@@ -2,7 +2,7 @@
   import { open } from '@tauri-apps/plugin-dialog';
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { DEFAULT_LOG_FORMAT, type AppSettings } from '../lib/types';
+  import { DEFAULT_LOG_FORMAT, DEFAULT_SETTINGS, type AppSettings } from '../lib/types';
   import Modal from './Modal.svelte';
   import * as api from '../lib/api';
   import { ACTION_IDS, DEFAULT_SHORTCUTS, comboFromEvent, conflicts, effectiveShortcuts, type ActionId } from '../lib/shortcuts';
@@ -55,11 +55,19 @@
     if (typeof dir === 'string') draft[key] = dir;
   }
 
+  /** 0 이상의 정수 (비우거나 잘못 넣으면 기본값) */
+  function scrollbackValue(v: unknown): number {
+    const n = Math.floor(Number(v));
+    if (!Number.isFinite(n) || n < 0 || String(v ?? '').trim() === '') return DEFAULT_SETTINGS.scrollback;
+    return Math.min(n, 4294967295);
+  }
+
   async function save() {
     try {
       await app.saveSettings({
         ...draft,
         font_size: Math.min(32, Math.max(8, Number(draft.font_size) || 14)),
+        scrollback: scrollbackValue(draft.scrollback),
         ssh_log_filename_format: draft.ssh_log_filename_format.trim() || DEFAULT_LOG_FORMAT,
         sftp_log_filename_format: draft.sftp_log_filename_format.trim() || DEFAULT_LOG_FORMAT,
         // 기본값과 같은 단축키는 저장하지 않는다 (나중에 기본값이 바뀌면 따라가도록)
@@ -142,6 +150,11 @@
       user@server:~$ ls -al /var/log · 한글 0O1lI
     </div>
     <small>{t('set.zoomHelp')}</small>
+    <label class="scroll">
+      <span>{t('set.scrollback')}</span>
+      <input type="number" min="0" step="1000" bind:value={draft.scrollback} />
+    </label>
+    <small>{t('set.scrollbackHelp')}</small>
     <label class="check">
       <input type="checkbox" bind:checked={draft.highlight_keywords} />
       <span>{t('set.highlight')}</span>
@@ -242,6 +255,9 @@
   }
   .size {
     width: 100px;
+  }
+  .scroll {
+    width: 200px;
   }
   .preview {
     background: var(--bg-term);

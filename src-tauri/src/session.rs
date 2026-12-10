@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use tauri::Manager;
@@ -79,6 +79,9 @@ pub struct Session {
     /// 점프 호스트 비밀번호 (SFTP·모니터링용, 비우면 세션 비밀번호 사용)
     #[serde(default)]
     pub jump_password: String,
+    /// 사이드바 즐겨찾기
+    #[serde(default)]
+    pub favorite: bool,
 }
 
 /// RDP 접속 옵션. 예전 세션 파일에는 없으므로 모든 필드에 기본값이 있다.
@@ -157,6 +160,13 @@ pub struct AppSettings {
     /// 사용자 지정 단축키 (동작 이름 → "Ctrl+Shift+N" 형식). 없으면 기본값
     #[serde(default)]
     pub shortcuts: std::collections::BTreeMap<String, String>,
+    /// 터미널 출력 최대 줄 수 (화면에 남겨 두는 양)
+    #[serde(default = "default_scrollback")]
+    pub scrollback: u32,
+}
+
+fn default_scrollback() -> u32 {
+    10000
 }
 
 fn default_language() -> String {
@@ -187,6 +197,7 @@ impl Default for AppSettings {
             restore_tabs: true,
             theme: default_theme(),
             shortcuts: Default::default(),
+            scrollback: default_scrollback(),
         }
     }
 }
@@ -345,19 +356,25 @@ impl SessionStore {
     }
 
     /// 폴더 삭제: 안에 있던 세션과 하위 폴더는 삭제한 폴더의 상위 폴더로 옮긴다
+    /// 폴더와 그 하위 폴더, 그 안의 세션을 모두 지운다
     pub fn delete_folder(&mut self, id: &str) -> Result<bool, String> {
-        let Some(removed) = self.folders.remove(id) else { return Ok(false) };
-        let parent = removed.parent;
-        for session in self.sessions.values_mut() {
-            if session.folder == id {
-                session.folder = parent.clone();
+        if !self.folders.contains_key(id) {
+            return Ok(false);
+        }
+        let mut ids: HashSet<String> = HashSet::from([id.to_string()]);
+        loop {
+            let before = ids.len();
+            for f in self.folders.values() {
+                if ids.contains(&f.parent) {
+                    ids.insert(f.id.clone());
+                }
+            }
+            if ids.len() == before {
+                break;
             }
         }
-        for folder in self.folders.values_mut() {
-            if folder.parent == id {
-                folder.parent = parent.clone();
-            }
-        }
+        self.folders.retain(|k, _| !ids.contains(k));
+        self.sessions.retain(|_, s| !ids.contains(&s.folder));
         self.save()?;
         Ok(true)
     }

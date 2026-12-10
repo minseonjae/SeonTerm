@@ -1,17 +1,51 @@
 <script lang="ts">
-  import { app, type MenuItem } from '../lib/state.svelte';
+  import { app, localStore, type MenuItem } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
   import type { Folder, Session } from '../lib/types';
 
   let query = $state('');
-  let collapsed = $state<Record<string, boolean>>({});
+  // 닫아 둔 폴더 (앱을 다시 켜도 유지)
+  let collapsed = $state<Record<string, boolean>>(loadCollapsed());
+
+  function loadCollapsed(): Record<string, boolean> {
+    try {
+      const ids: unknown = JSON.parse(localStore.get('collapsed') ?? '[]');
+      return Array.isArray(ids) ? Object.fromEntries(ids.filter((x) => typeof x === 'string').map((id) => [id, true])) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  $effect(() => {
+    // 폴더 목록을 불러온 뒤에는 지워진 폴더 id를 빼고 저장한다
+    const exists = new Set(app.folders.map((f) => f.id));
+    const ids = Object.keys(collapsed).filter((id) => collapsed[id] && (!exists.size || exists.has(id)));
+    localStore.set('collapsed', JSON.stringify(ids));
+  });
   // 드래그 중인 항목과 놓을 위치
   //  dropTarget: 'sb:<세션>'(앞) 'sa:<세션>'(뒤) 'fb:<폴더>'(앞) 'fa:<폴더>'(뒤) 'fi:<폴더>'(안) 'root'
   let drag = $state<{ kind: 'session' | 'folder'; id: string } | null>(null);
   let dropTarget = $state<string | null>(null);
 
-  const matches = (s: Session, q: string) =>
-    s.name.toLowerCase().includes(q) || s.host.toLowerCase().includes(q) || s.username.toLowerCase().includes(q);
+  // 보기: 전체(폴더 트리) / 즐겨찾기 / 최근 접속
+  type View = 'all' | 'fav' | 'recent';
+  let view = $state<View>((['all', 'fav', 'recent'] as const).find((v) => v === localStore.get('sbView')) ?? 'all');
+  $effect(() => localStore.set('sbView', view));
+
+  /** 검색: 세션 이름·호스트, 또는 세션이 들어 있는 폴더(상위 폴더 포함)의 이름 */
+  function matcher(q: string): (s: Session) => boolean {
+    const byId = new Map(app.folders.map((f) => [f.id, f]));
+    const hit = new Map<string, boolean>();
+    const folderHit = (id: string, depth = 0): boolean => {
+      if (!id || depth > 50) return false;
+      if (hit.has(id)) return hit.get(id)!;
+      const f = byId.get(id);
+      const r = !!f && (f.name.toLowerCase().includes(q) || folderHit(f.parent ?? '', depth + 1));
+      hit.set(id, r);
+      return r;
+    };
+    return (s) => s.name.toLowerCase().includes(q) || s.host.toLowerCase().includes(q) || folderHit(s.folder ?? '');
+  }
 
   // 트리 구조: 상위 폴더가 없어진 폴더·세션은 최상위로 본다
   const tree = $derived.by(() => {
@@ -19,7 +53,7 @@
     const ids = new Set(app.folders.map((f) => f.id));
     const parentOf = (f: Folder) => (f.parent && ids.has(f.parent) && f.parent !== f.id ? f.parent : '');
     const folderOf = (s: Session) => (s.folder && ids.has(s.folder) ? s.folder : '');
-    const visible = q ? app.sessions.filter((s) => matches(s, q)) : app.sessions;
+    const visible = q ? app.sessions.filter(matcher(q)) : app.sessions;
 
     const childFolders = new Map<string, Folder[]>();
     for (const f of app.folders) {
@@ -48,6 +82,33 @@
     return { childFolders, sessionsIn, deep, total: visible.length };
   });
 
+  /** 즐겨찾기·최근 보기의 세션 목록 (검색어 적용) */
+  const flatList = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    const ok = q ? matcher(q) : () => true;
+    if (view === 'fav') return app.sessions.filter((s) => s.favorite && ok(s));
+    if (view === 'recent') {
+      const byId = new Map(app.sessions.map((s) => [s.id, s]));
+      return app.recent.map((id) => byId.get(id)).filter((s): s is Session => !!s && ok(s));
+    }
+    return [];
+  });
+
+  /** "상위 / 하위" 폴더 경로 (즐겨찾기·최근 보기에서 세션 옆에 표시) */
+  function folderPath(id: string): string {
+    const names: string[] = [];
+    for (let cur = id, i = 0; cur && i < 50; i++) {
+      const f = app.folders.find((x) => x.id === cur);
+      if (!f) break;
+      names.unshift(f.name);
+      cur = f.parent ?? '';
+    }
+    return names.join(' / ');
+  }
+
+  const collapseAll = () => (collapsed = Object.fromEntries(app.folders.map((f) => [f.id, true])));
+  const expandAll = () => (collapsed = {});
+
   /** folderId와 그 하위 폴더 id 전부 (폴더를 자기 안으로 옮기는 것 방지) */
   function descendants(folderId: string): Set<string> {
     const out = new Set<string>([folderId]);
@@ -64,20 +125,14 @@
     return out;
   }
 
-  /** "상위 / 하위" 형태 경로 이름 (메뉴 표시용) */
-  function pathName(f: Folder): string {
-    const names = [f.name];
-    let cur = f;
-    for (let i = 0; i < 10 && cur.parent; i++) {
-      const p = app.folders.find((x) => x.id === cur.parent);
-      if (!p) break;
-      names.unshift(p.name);
-      cur = p;
-    }
-    return names.join(' / ');
+  /** "폴더로 이동…" 메뉴 항목. 누르면 폴더 고르기 창을 연다 (current = null이면 현재 위치 표시 없음) */
+  function moveItem(name: string, exclude: string[], current: string | null, pick: (to: string) => void): MenuItem {
+    return {
+      label: t('menu.move'),
+      icon: 'ti-folder-symlink',
+      action: () => (app.movePick = { title: t('move.title', { name }), exclude, current: current ?? '\0', pick }),
+    };
   }
-
-  const sortedFolders = $derived([...app.folders].sort((a, b) => pathName(a).localeCompare(pathName(b))));
 
   // ── 여러 세션 선택 (클릭 / Ctrl+클릭 / Shift+클릭) ──────────
   let picked = $state<Set<string>>(new Set());
@@ -85,6 +140,7 @@
 
   /** 지금 화면에 보이는 순서대로 세션 id (펼친 폴더 기준) */
   function visibleOrder(): string[] {
+    if (view !== 'all') return flatList.map((s) => s.id);
     const out: string[] = [];
     const walk = (fid: string) => {
       for (const f of tree.childFolders.get(fid) ?? []) if (!collapsed[f.id] || query) walk(f.id);
@@ -128,10 +184,12 @@
       { label: t('sb.connectN', { n: list.length }), icon: 'ti-plug-connected', action: openPicked },
       { divider: true },
     ];
-    for (const f of sortedFolders) {
-      items.push({ label: t('menu.moveTo', { name: pathName(f) }), icon: 'ti-folder', action: () => app.moveSessions(list.map((s) => s.id), f.id) });
-    }
-    items.push({ label: t('menu.moveTo', { name: t('sb.root') }), icon: 'ti-folder-off', action: () => app.moveSessions(list.map((s) => s.id), '') });
+    const same = list.every((s) => (s.folder ?? '') === (list[0].folder ?? ''));
+    items.push(
+      moveItem(t('move.nSessions', { n: list.length }), [], same ? (list[0].folder ?? '') : null, (to) =>
+        app.moveSessions(list.map((s) => s.id), to),
+      ),
+    );
     items.push({ divider: true }, { label: t('sb.deleteN', { n: list.length }), icon: 'ti-trash', danger: true, action: () => app.removeSessions(list) });
     app.openMenu(e, items);
   }
@@ -147,14 +205,16 @@
       {
         label: t('menu.duplicate'),
         icon: 'ti-copy',
-        action: () => app.saveSession({ ...s, id: '', name: `${s.name} (copy)`, order: 0 }),
+        action: () => app.saveSession({ ...s, id: '', name: `${s.name} (copy)`, order: 0, favorite: false }),
+      },
+      {
+        label: t(s.favorite ? 'menu.favRemove' : 'menu.favAdd'),
+        icon: s.favorite ? 'ti-star-off' : 'ti-star',
+        action: () => app.saveSession({ ...s, favorite: !s.favorite }),
       },
       { divider: true },
     ];
-    for (const f of sortedFolders) {
-      if (f.id !== s.folder) items.push({ label: t('menu.moveTo', { name: pathName(f) }), icon: 'ti-folder', action: () => app.moveSession(s.id, f.id) });
-    }
-    if (s.folder) items.push({ label: t('menu.moveTo', { name: t('sb.root') }), icon: 'ti-folder-off', action: () => app.moveSession(s.id, '') });
+    items.push(moveItem(s.name || s.host, [], s.folder ?? '', (to) => app.moveSession(s.id, to)));
     items.push({ divider: true }, { label: t('menu.delete'), icon: 'ti-trash', danger: true, action: () => app.removeSession(s) });
     app.openMenu(e, items);
   }
@@ -168,11 +228,7 @@
       { label: t('menu.rename'), icon: 'ti-edit', action: () => app.renameFolder(f) },
       { divider: true },
     ];
-    for (const target of sortedFolders) {
-      if (!blocked.has(target.id) && target.id !== f.parent)
-        items.push({ label: t('menu.moveTo', { name: pathName(target) }), icon: 'ti-folder', action: () => app.moveFolder(f, target.id) });
-    }
-    if (f.parent) items.push({ label: t('menu.moveTo', { name: t('sb.root') }), icon: 'ti-folder-off', action: () => app.moveFolder(f, '') });
+    items.push(moveItem(f.name, [...blocked], f.parent ?? '', (to) => app.moveFolder(f, to)));
     items.push({ divider: true }, { label: t('menu.delete'), icon: 'ti-trash', danger: true, action: () => app.removeFolder(f) });
     app.openMenu(e, items);
   }
@@ -195,6 +251,7 @@
 
   function startDrag(e: DragEvent, kind: 'session' | 'folder', id: string) {
     e.stopPropagation();
+    if (view !== 'all') return e.preventDefault();
     drag = { kind, id };
     e.dataTransfer?.setData('text/plain', id);
     if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
@@ -264,10 +321,17 @@
     if (dropTarget?.endsWith(target)) dropTarget = null;
   }
 
-  const toggle = (id: string) => (collapsed[id] = !collapsed[id]);
+  /** 폴더를 닫으면 하위 폴더도 모두 닫아서, 다시 열 때 한 단계만 펼쳐지게 한다 */
+  function toggle(id: string) {
+    if (collapsed[id]) {
+      collapsed[id] = false;
+      return;
+    }
+    for (const d of descendants(id)) collapsed[d] = true;
+  }
 </script>
 
-{#snippet sessionRow(s: Session, depth: number)}
+{#snippet sessionRow(s: Session, depth: number, flat = false)}
   <div
     class="row item"
     class:active={app.activeTab?.session?.id === s.id}
@@ -279,7 +343,7 @@
     role="treeitem"
     aria-selected={app.activeTab?.session?.id === s.id}
     tabindex="0"
-    draggable="true"
+    draggable={!flat}
     title="{s.username ? s.username + '@' : ''}{s.host}:{s.port}"
     onclick={(e) => clickSession(e, s)}
     ondblclick={() => app.openSession(s)}
@@ -293,6 +357,8 @@
   >
     <span class="dot" class:connected={app.isConnected(s.id)}></span>
     <span class="name">{s.name || s.host}</span>
+    {#if flat && s.folder && folderPath(s.folder)}<span class="path">{folderPath(s.folder)}</span>{/if}
+    {#if s.favorite && !flat}<i class="ti ti-star fav"></i>{/if}
     {#if s.tmux && s.session_type === 'SSH'}<i class="ti ti-layout-board tmux" title="tmux"></i>{/if}
     <span class="kind-tag k-{s.session_type.toLowerCase()}">{s.session_type}</span>
   </div>
@@ -353,6 +419,35 @@
     <button class="icon-btn" title={t('xfer.more')} onclick={moreMenu}><i class="ti ti-dots-vertical"></i></button>
   </div>
 
+  <div class="views">
+    <div class="vtabs" role="tablist">
+      <button role="tab" aria-selected={view === 'all'} class:on={view === 'all'} onclick={() => (view = 'all')}>{t('sb.tabAll')}</button>
+      <button role="tab" aria-selected={view === 'fav'} class:on={view === 'fav'} onclick={() => (view = 'fav')}>
+        <i class="ti ti-star"></i>{t('sb.tabFav')}
+      </button>
+      <button role="tab" aria-selected={view === 'recent'} class:on={view === 'recent'} onclick={() => (view = 'recent')}>
+        <i class="ti ti-history"></i>{t('sb.tabRecent')}
+      </button>
+    </div>
+    {#if view === 'all' && app.folders.length}
+      <button class="icon-btn sm" title={t('sb.collapseAll')} aria-label={t('sb.collapseAll')} onclick={collapseAll}>
+        <i class="ti ti-fold-up"></i>
+      </button>
+      <button class="icon-btn sm" title={t('sb.expandAll')} aria-label={t('sb.expandAll')} onclick={expandAll}>
+        <i class="ti ti-fold-down"></i>
+      </button>
+    {/if}
+  </div>
+
+  {#if view !== 'all'}
+    <div class="tree" role="tree">
+      {#each flatList as s (s.id)}
+        {@render sessionRow(s, 0, true)}
+      {:else}
+        <p class="empty">{query ? t('sb.noMatch') : t(view === 'fav' ? 'sb.favEmpty' : 'sb.recentEmpty')}</p>
+      {/each}
+    </div>
+  {:else}
   <div class="tree" role="tree">
     {#each tree.childFolders.get('') ?? [] as f (f.id)}
       {@render folderNode(f, 0)}
@@ -378,6 +473,7 @@
       {/if}
     </div>
   </div>
+  {/if}
 </div>
 
 <style>
@@ -488,6 +584,52 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .views {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 6px 4px 8px;
+  }
+  .vtabs {
+    flex: 1;
+    display: flex;
+    gap: 2px;
+    min-width: 0;
+  }
+  .vtabs button {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: var(--radius);
+    font-size: 12px;
+    color: var(--text-dim);
+    white-space: nowrap;
+  }
+  .vtabs button:hover {
+    background: var(--bg-hover);
+  }
+  .vtabs button.on {
+    background: var(--bg-active);
+    color: var(--text-strong);
+  }
+  .icon-btn.sm {
+    width: 24px;
+    height: 24px;
+    font-size: 14px;
+  }
+  .fav {
+    font-size: 12px;
+    color: var(--warn);
+  }
+  .path {
+    max-width: 45%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--text-mute);
   }
   .count {
     font-size: 11px;

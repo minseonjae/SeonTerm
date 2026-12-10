@@ -24,6 +24,8 @@ export interface Session {
   jump_host?: string;
   /** 점프 호스트 비밀번호 (SFTP·모니터링용) */
   jump_password?: string;
+  /** 사이드바 즐겨찾기 */
+  favorite?: boolean;
 }
 
 export interface RdpOptions {
@@ -79,6 +81,8 @@ export interface AppSettings {
   theme: string;
   /** 동작 이름 → 'Ctrl+Shift+N' (없으면 기본값) */
   shortcuts: Record<string, string>;
+  /** 터미널 출력 최대 줄 수 */
+  scrollback: number;
 }
 
 export interface FileEntry {
@@ -155,6 +159,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   restore_tabs: true,
   theme: 'dark',
   shortcuts: {},
+  scrollback: 10000,
 };
 
 export function kindOf(type: SessionType): TabKind {

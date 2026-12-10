@@ -13,6 +13,7 @@
   import { resolveTheme } from './lib/theme';
   import MultiPasteDialog from './components/MultiPasteDialog.svelte';
   import BulkCreateDialog from './components/BulkCreateDialog.svelte';
+  import FolderPickDialog from './components/FolderPickDialog.svelte';
   import Toolbar from './components/Toolbar.svelte';
   import Sidebar from './components/Sidebar.svelte';
   import TabBar from './components/TabBar.svelte';
@@ -205,6 +206,9 @@
 {/if}
 {#if app.bulkOpen}
   <BulkCreateDialog folder={app.bulkOpen.folder} />
+{/if}
+{#if app.movePick}
+  <FolderPickDialog pick={app.movePick} />
 {/if}
 {#key app.ask}
   {#if app.ask}<AskDialog ask={app.ask} />{/if}

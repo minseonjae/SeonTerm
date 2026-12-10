@@ -354,7 +354,7 @@
       lineHeight: 1.15,
       cursorBlink: true,
       cursorStyle: 'bar',
-      scrollback: 10000,
+      scrollback: app.settings.scrollback ?? 10000,
       allowProposedApi: true,
       // macOS 기본값(true)이면 우클릭할 때 단어가 먼저 선택돼 자동 복사되고 붙여넣기가 안 된다
       rightClickSelectsWord: false,
@@ -452,6 +452,12 @@
     term.options.fontFamily = family;
     term.options.fontSize = size;
     refit();
+  });
+
+  // 출력 최대 줄 수 변경 반영
+  $effect(() => {
+    const n = app.settings.scrollback ?? 10000;
+    if (term) term.options.scrollback = n;
   });
 
   // 테마 변경 반영
