@@ -1,8 +1,9 @@
 <script lang="ts">
-  // 비밀번호(또는 사용자)가 저장되지 않은 SFTP·RDP·VNC 세션에서 접속 전에 입력받는 폼
+  // 비밀번호(또는 사용자)가 저장되지 않은 SFTP·FTP·S3·RDP·VNC 세션에서 접속 전에 입력받는 폼
+  // (S3는 사용자 = Access Key, 비밀번호 = Secret Key)
   // passwordOnly: VNC처럼 비밀번호만 묻는 경우
   import { t } from '../../lib/i18n';
-  import type { Session } from '../../lib/types';
+  import { sessionAddr, type Session } from '../../lib/types';
 
   let {
     session,
@@ -13,10 +14,13 @@
   // svelte-ignore state_referenced_locally
   let username = $state(session.username);
   let password = $state('');
+  const isS3 = $derived(session.session_type === 'S3');
 
   function submit(e: Event) {
     e.preventDefault();
     if (!passwordOnly && !username.trim()) return;
+    // S3는 Secret Key 없이는 서명할 수 없다
+    if (isS3 && !password.trim()) return;
     onsubmit(username.trim(), password);
   }
 
@@ -31,12 +35,12 @@
       <i class="ti ti-lock"></i>
       <div>
         <strong>{session.name || session.host}</strong>
-        <span>{session.host}:{session.port}</span>
+        <span>{isS3 ? sessionAddr(session) : `${session.host}:${session.port}`}</span>
       </div>
     </div>
     {#if !passwordOnly}
       <label>
-        <span>{t('dlg.user')}</span>
+        <span>{isS3 ? t('s3.accessKeyShort') : t('dlg.user')}</span>
         {#if session.username}
           <input bind:value={username} spellcheck="false" />
         {:else}
@@ -45,14 +49,14 @@
       </label>
     {/if}
     <label>
-      <span>{t('dlg.password')}</span>
+      <span>{isS3 ? t('s3.secretKeyShort') : t('dlg.password')}</span>
       {#if session.username || passwordOnly}
         <input type="password" bind:value={password} use:focus />
       {:else}
         <input type="password" bind:value={password} />
       {/if}
     </label>
-    <button class="btn primary" type="submit" disabled={!passwordOnly && !username.trim()}><i class="ti ti-plug-connected"></i>{t('dlg.connect')}</button>
+    <button class="btn primary" type="submit" disabled={(!passwordOnly && !username.trim()) || (isS3 && !password.trim())}><i class="ti ti-plug-connected"></i>{t('dlg.connect')}</button>
   </form>
 </div>
 

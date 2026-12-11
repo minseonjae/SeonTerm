@@ -1,11 +1,11 @@
 SeonTerm — Third-party software notices / 오픈소스 라이선스 고지
-Generated 2026-12-10 by scripts/gen-notices.cjs (npm run notices)
+Generated 2026-12-11 by scripts/gen-notices.cjs (npm run notices)
 
 SeonTerm includes the open-source software listed below. Each component is
 distributed under its own license; the full license texts follow.
 SeonTerm에는 아래 오픈소스 소프트웨어가 포함되어 있으며, 각 구성 요소는 해당 라이선스를 따릅니다.
 
-Components: 709 Rust crates, 30 npm packages, 0 libraries bundled in noVNC
+Components: 712 Rust crates, 30 npm packages, 0 libraries bundled in noVNC
 (The Rust list covers Windows, macOS and Linux builds together.)
 
 ==============================================================================
@@ -28668,7 +28668,59 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[182] libappindicator 0.9.0
+[182] lazy-regex 3.6.2
+License: MIT
+Source: https://github.com/Canop/lazy-regex
+==============================================================================
+MIT License
+
+Copyright (c) 2018 Canop
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+[183] lazy-regex-proc_macros 3.6.2
+License: MIT
+Source: https://github.com/Canop/lazy-regex/tree/main/src/proc_macros
+==============================================================================
+Copyright (c) Canop <cano.petrole@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+[184] libappindicator 0.9.0
 License: Apache-2.0 OR MIT
 Source: https://crates.io/crates/libappindicator
 ==============================================================================
@@ -28900,7 +28952,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[183] libappindicator-sys 0.9.0
+[185] libappindicator-sys 0.9.0
 License: Apache-2.0 OR MIT
 Source: https://crates.io/crates/libappindicator-sys
 ==============================================================================
@@ -28925,7 +28977,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[184] libc 0.2.191
+[186] libc 0.2.191
 License: MIT OR Apache-2.0
 Source: https://github.com/rust-lang/libc
 ==============================================================================
@@ -29135,7 +29187,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[185] libloading 0.7.4, libloading 0.8.9
+[187] libloading 0.7.4, libloading 0.8.9
 License: ISC
 Source: https://github.com/nagisa/rust_libloading/
 ==============================================================================
@@ -29153,7 +29205,7 @@ NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE US
 THIS SOFTWARE.
 
 ==============================================================================
-[186] libredox 0.1.25
+[188] libredox 0.1.25
 License: MIT
 Source: https://gitlab.redox-os.org/redox-os/libredox.git
 ==============================================================================
@@ -29180,7 +29232,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[187] libz-sys 1.1.33
+[189] libz-sys 1.1.33
 License: MIT OR Apache-2.0
 Source: https://github.com/rust-lang/libz-sys
 ==============================================================================
@@ -29416,7 +29468,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[188] linux-raw-sys 0.12.1
+[190] linux-raw-sys 0.12.1
 License: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 Source: https://github.com/sunfishcode/linux-raw-sys
 ==============================================================================
@@ -29901,7 +29953,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[189] lock_api 0.4.14, parking_lot 0.12.5, parking_lot_core 0.9.12, rustc_version 0.4.1
+[191] lock_api 0.4.14, parking_lot 0.12.5, parking_lot_core 0.9.12, rustc_version 0.4.1
 License: MIT OR Apache-2.0
 Source: https://github.com/Amanieu/parking_lot , https://github.com/djc/rustc-version-rs
 ==============================================================================
@@ -30136,7 +30188,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[190] magic-string 0.30.21
+[192] magic-string 0.30.21
 License: MIT
 Source: https://github.com/Rich-Harris/magic-string.git
 ==============================================================================
@@ -30149,7 +30201,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[191] md-5 0.10.6, sha2 0.10.9
+[193] md-5 0.10.6, sha2 0.10.9
 License: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/hashes
 ==============================================================================
@@ -30386,7 +30438,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[192] md-5 0.11.0, sha1 0.11.0, sha2 0.11.1
+[194] md-5 0.11.0, sha1 0.11.0, sha2 0.11.1
 License: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/hashes
 ==============================================================================
@@ -30624,7 +30676,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[193] md4 0.11.0
+[195] md4 0.11.0
 License: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/hashes
 ==============================================================================
@@ -30860,7 +30912,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[194] md5 0.8.1
+[196] md5 0.8.1
 License: Apache-2.0 OR MIT
 Source: https://github.com/stainless-steel/md5
 ==============================================================================
@@ -30915,7 +30967,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 ==============================================================================
-[195] memoffset 0.9.1
+[197] memoffset 0.9.1
 License: MIT
 Source: https://github.com/Gilnaa/memoffset
 ==============================================================================
@@ -30940,7 +30992,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[196] mime 0.3.18
+[198] mime 0.3.18
 License: MIT OR Apache-2.0
 Source: https://github.com/hyperium/mime
 ==============================================================================
@@ -31169,7 +31221,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[197] minimal-lexical 0.2.1
+[199] minimal-lexical 0.2.1
 License: MIT/Apache-2.0
 Source: https://github.com/Alexhuszagh/minimal-lexical
 ==============================================================================
@@ -31441,7 +31493,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-[198] miniz_oxide 0.8.9, miniz_oxide 0.9.1
+[200] miniz_oxide 0.8.9, miniz_oxide 0.9.1
 License: MIT OR Zlib OR Apache-2.0
 Source: https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
 ==============================================================================
@@ -31694,7 +31746,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-[199] mio 1.2.5
+[201] mio 1.2.5
 License: MIT
 Source: https://github.com/tokio-rs/mio
 ==============================================================================
@@ -31719,7 +31771,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[200] ml-kem 0.3.4, module-lattice 0.2.4, primefield 0.14.0
+[202] ml-kem 0.3.4, module-lattice 0.2.4, primefield 0.14.0
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/KEMs , https://github.com/RustCrypto/elliptic-curves
 ==============================================================================
@@ -31948,7 +32000,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[201] muda 0.20.0
+[203] muda 0.20.0
 License: Apache-2.0 OR MIT
 Source: https://github.com/tauri-apps/muda
 ==============================================================================
@@ -32200,7 +32252,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/muda.git
 Creator: Person: Daniel Thompson-Yvetot
 
 ==============================================================================
-[202] ndk 0.9.0
+[204] ndk 0.9.0
 License: MIT OR Apache-2.0
 Source: https://github.com/rust-mobile/ndk
 ==============================================================================
@@ -32225,7 +32277,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[203] ndk-context 0.1.1, ndk-sys 0.6.0+11769913
+[205] ndk-context 0.1.1, ndk-sys 0.6.0+11769913
 License: MIT OR Apache-2.0
 Source: https://github.com/rust-windowing/android-ndk-rs , https://github.com/rust-mobile/ndk
 ==============================================================================
@@ -32250,7 +32302,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[204] new_debug_unreachable 1.0.6
+[206] new_debug_unreachable 1.0.6
 License: MIT
 Source: https://github.com/mbrubeck/rust-debug-unreachable
 ==============================================================================
@@ -32281,7 +32333,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[205] nix 0.28.0, nix 0.31.4
+[207] nix 0.28.0, nix 0.31.4
 License: MIT
 Source: https://github.com/nix-rust/nix
 ==============================================================================
@@ -32308,7 +32360,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[206] nom 7.1.3
+[208] nom 7.1.3
 License: MIT
 Source: https://github.com/Geal/nom
 ==============================================================================
@@ -32334,7 +32386,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[207] num_enum 0.7.6, num_enum_derive 0.7.6
+[209] num_enum 0.7.6, num_enum_derive 0.7.6
 License: BSD-3-Clause OR MIT OR Apache-2.0
 Source: https://github.com/illicitonion/num_enum
 ==============================================================================
@@ -32571,7 +32623,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[208] num-conv 0.2.2
+[210] num-conv 0.2.2
 License: MIT OR Apache-2.0
 Source: https://github.com/jhpratt/num-conv
 ==============================================================================
@@ -32776,7 +32828,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[209] objc2-app-kit 0.3.2
+[211] objc2-app-kit 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -32801,7 +32853,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[210] objc2-cloud-kit 0.3.2
+[212] objc2-cloud-kit 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -32826,7 +32878,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[211] objc2-core-data 0.3.2
+[213] objc2-core-data 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -32851,7 +32903,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[212] objc2-core-foundation 0.3.2
+[214] objc2-core-foundation 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -32876,7 +32928,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[213] objc2-core-graphics 0.3.2
+[215] objc2-core-graphics 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -32901,7 +32953,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[214] objc2-core-image 0.3.2
+[216] objc2-core-image 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -32926,7 +32978,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[215] objc2-core-location 0.3.2
+[217] objc2-core-location 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -32951,7 +33003,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[216] objc2-core-text 0.3.2
+[218] objc2-core-text 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -32976,7 +33028,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[217] objc2-foundation 0.3.2
+[219] objc2-foundation 0.3.2
 License: MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -33001,7 +33053,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[218] objc2-io-surface 0.3.2
+[220] objc2-io-surface 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -33026,7 +33078,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[219] objc2-quartz-core 0.3.2
+[221] objc2-quartz-core 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -33051,7 +33103,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[220] objc2-ui-kit 0.3.2
+[222] objc2-ui-kit 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -33076,7 +33128,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[221] objc2-user-notifications 0.3.2
+[223] objc2-user-notifications 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -33101,7 +33153,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[222] objc2-web-kit 0.3.2
+[224] objc2-web-kit 0.3.2
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/madsmtm/objc2
 ==============================================================================
@@ -33126,7 +33178,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[223] oid 0.2.1
+[225] oid 0.2.1
 License: MIT OR Apache-2.0
 Source: https://github.com/UnnecessaryEngineering/oid
 ==============================================================================
@@ -33361,7 +33413,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[224] open 5.4.5
+[226] open 5.4.5
 License: MIT
 Source: https://github.com/Byron/open-rs
 ==============================================================================
@@ -33392,7 +33444,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[225] option-ext 0.2.0
+[227] option-ext 0.2.0
 License: MPL-2.0
 Source: https://github.com/soc/option-ext.git
 ==============================================================================
@@ -33771,7 +33823,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
   defined by the Mozilla Public License, v. 2.0.
 
 ==============================================================================
-[226] p384 0.14.0
+[228] p384 0.14.0
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/elliptic-curves
 ==============================================================================
@@ -34006,7 +34058,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[227] pageant 0.2.5, russh 0.65.1, russh-cryptovec 0.62.0, russh-util 0.52.0
+[229] pageant 0.2.5, russh 0.65.1, russh-cryptovec 0.62.0, russh-util 0.52.0
 License: Apache-2.0
 Source: https://github.com/warp-tech/russh
 ==============================================================================
@@ -34213,7 +34265,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-[228] parking 2.2.1
+[230] parking 2.2.1
 License: Apache-2.0 OR MIT
 Source: https://github.com/smol-rs/parking
 ==============================================================================
@@ -34457,7 +34509,7 @@ option. All files in the project carrying such notice may not be
 copied, modified, or distributed except according to those terms.
 
 ==============================================================================
-[229] pbkdf2 0.13.0
+[231] pbkdf2 0.13.0
 License: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/password-hashes
 ==============================================================================
@@ -34693,7 +34745,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[230] pem-rfc7468 1.0.0, pkcs1 0.8.0-rc.4, x509-cert 0.3.1
+[232] pem-rfc7468 1.0.0, pkcs1 0.8.0-rc.4, x509-cert 0.3.1
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/formats
 ==============================================================================
@@ -34928,7 +34980,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[231] phf 0.13.1, phf 0.14.0, phf_codegen 0.13.1, phf_codegen 0.14.0, phf_generator 0.13.1, phf_generator 0.14.0, phf_macros 0.13.1, phf_macros 0.14.0, phf_shared 0.13.1, phf_shared 0.14.0
+[233] phf 0.13.1, phf 0.14.0, phf_codegen 0.13.1, phf_codegen 0.14.0, phf_generator 0.13.1, phf_generator 0.14.0, phf_macros 0.13.1, phf_macros 0.14.0, phf_shared 0.13.1, phf_shared 0.14.0
 License: MIT
 Source: https://github.com/rust-phf/rust-phf
 ==============================================================================
@@ -34954,7 +35006,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[232] pin-utils 0.1.1
+[234] pin-utils 0.1.1
 License: MIT OR Apache-2.0
 Source: https://github.com/rust-lang/pin-utils
 ==============================================================================
@@ -35189,7 +35241,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[233] pkcs1 0.7.5, spki 0.7.3
+[235] pkcs1 0.7.5, spki 0.7.3
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/formats/tree/master/pkcs1 , https://github.com/RustCrypto/formats/tree/master/spki
 ==============================================================================
@@ -35424,7 +35476,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[234] plist 1.10.4
+[236] plist 1.10.4
 License: MIT
 Source: https://github.com/ebarnard/rust-plist/
 ==============================================================================
@@ -35449,7 +35501,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[235] png 0.18.1
+[237] png 0.18.1
 License: MIT OR Apache-2.0
 Source: https://github.com/image-rs/image-png
 ==============================================================================
@@ -35684,7 +35736,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[236] poly1305 0.9.1
+[238] poly1305 0.9.1
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/universal-hashes
 ==============================================================================
@@ -35919,7 +35971,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[237] portpicker 0.1.1
+[239] portpicker 0.1.1
 License: Unlicense
 Source: https://github.com/Dentosal/portpicker-rs
 ==============================================================================
@@ -35949,7 +36001,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 For more information, please refer to <http://unlicense.org>
 
 ==============================================================================
-[238] powerfmt 0.2.1
+[240] powerfmt 0.2.1
 License: MIT OR Apache-2.0
 Source: https://github.com/jhpratt/powerfmt
 ==============================================================================
@@ -36179,7 +36231,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[239] ppv-lite86 0.2.21
+[241] ppv-lite86 0.2.21
 License: MIT OR Apache-2.0
 Source: https://github.com/cryptocorrosion/cryptocorrosion
 ==============================================================================
@@ -36414,7 +36466,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[240] precomputed-hash 0.1.1
+[242] precomputed-hash 0.1.1
 License: MIT
 Source: https://github.com/emilio/precomputed-hash
 ==============================================================================
@@ -36441,7 +36493,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[241] primeorder 0.14.0
+[243] primeorder 0.14.0
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/elliptic-curves
 ==============================================================================
@@ -36676,7 +36728,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[242] proc-macro-error 1.0.4, proc-macro-error-attr 1.0.4
+[244] proc-macro-error 1.0.4, proc-macro-error-attr 1.0.4
 License: MIT OR Apache-2.0
 Source: https://gitlab.com/CreepySkeleton/proc-macro-error
 ==============================================================================
@@ -36907,7 +36959,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[243] quick-xml 0.42.0
+[245] quick-xml 0.42.0
 License: MIT
 Source: https://github.com/tafia/quick-xml
 ==============================================================================
@@ -36936,7 +36988,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[244] r-efi 5.3.0, r-efi 6.0.0
+[246] r-efi 5.3.0, r-efi 6.0.0
 License: MIT OR Apache-2.0 OR LGPL-2.1-or-later
 Source: https://github.com/r-efi/r-efi
 ==============================================================================
@@ -36961,7 +37013,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[245] radium 0.7.0
+[247] radium 0.7.0
 License: MIT
 Source: https://github.com/bitvecto-rs/radium
 ==============================================================================
@@ -36988,7 +37040,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[246] rand 0.8.8, rand 0.9.5, rand 0.10.4, rand_chacha 0.9.0
+[248] rand 0.8.8, rand 0.9.5, rand 0.10.4, rand_chacha 0.9.0
 License: MIT OR Apache-2.0
 Source: https://github.com/rust-random/rand
 ==============================================================================
@@ -37213,7 +37265,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[247] rand_chacha 0.3.1
+[249] rand_chacha 0.3.1
 License: MIT OR Apache-2.0
 Source: https://github.com/rust-random/rand
 ==============================================================================
@@ -37463,7 +37515,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[248] rand_core 0.6.4, rand_core 0.9.5
+[250] rand_core 0.6.4, rand_core 0.9.5
 License: MIT OR Apache-2.0
 Source: https://github.com/rust-random/rand
 ==============================================================================
@@ -37699,7 +37751,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[249] rand_core 0.10.1
+[251] rand_core 0.10.1
 License: MIT OR Apache-2.0
 Source: https://github.com/rust-random/rand_core
 ==============================================================================
@@ -37931,7 +37983,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[250] raw-window-handle 0.6.2
+[252] raw-window-handle 0.6.2
 License: MIT OR Apache-2.0 OR Zlib
 Source: https://github.com/rust-windowing/raw-window-handle
 ==============================================================================
@@ -38151,7 +38203,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-[251] rc2 0.9.0
+[253] rc2 0.9.0
 License: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/block-ciphers
 ==============================================================================
@@ -38388,7 +38440,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[252] redox_syscall 0.5.18
+[254] redox_syscall 0.5.18
 License: MIT
 Source: https://gitlab.redox-os.org/redox-os/syscall
 ==============================================================================
@@ -38416,7 +38468,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[253] redox_users 0.5.3
+[255] redox_users 0.5.3
 License: MIT
 Source: https://gitlab.redox-os.org/redox-os/users
 ==============================================================================
@@ -38443,7 +38495,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[254] reqwest 0.12.28
+[256] reqwest 0.12.28
 License: MIT OR Apache-2.0
 Source: https://github.com/seanmonstar/reqwest
 ==============================================================================
@@ -38672,7 +38724,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[255] reqwest 0.13.5
+[257] reqwest 0.13.5
 License: MIT OR Apache-2.0
 Source: https://github.com/seanmonstar/reqwest
 ==============================================================================
@@ -38901,7 +38953,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[256] rfd 0.17.2
+[258] rfd 0.17.2
 License: MIT
 Source: https://github.com/PolyMeilex/rfd
 ==============================================================================
@@ -38928,7 +38980,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[257] ring 0.17.14
+[259] ring 0.17.14
 License: Apache-2.0 AND ISC
 Source: https://github.com/briansmith/ring
 ==============================================================================
@@ -39233,7 +39285,7 @@ OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
 CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ==============================================================================
-[258] rustix 1.1.6
+[260] rustix 1.1.6
 License: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 Source: https://github.com/bytecodealliance/rustix
 ==============================================================================
@@ -39718,7 +39770,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[259] rustls-native-certs 0.8.5
+[261] rustls-native-certs 0.8.5
 License: Apache-2.0 OR ISC OR MIT
 Source: https://github.com/rustls/rustls-native-certs
 ==============================================================================
@@ -39981,7 +40033,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[260] rustls-pki-types 1.16.0
+[262] rustls-pki-types 1.16.0
 License: MIT OR Apache-2.0
 Source: https://github.com/rustls/pki-types
 ==============================================================================
@@ -40216,7 +40268,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[261] rustls-webpki 0.103.17
+[263] rustls-webpki 0.103.17
 License: ISC
 Source: https://github.com/rustls/webpki
 ==============================================================================
@@ -40241,7 +40293,7 @@ The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
 
 ==============================================================================
-[262] ryu 1.0.23
+[264] ryu 1.0.23
 License: Apache-2.0 OR BSL-1.0
 Source: https://github.com/dtolnay/ryu
 ==============================================================================
@@ -40449,7 +40501,7 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[263] safe_arch 0.7.4
+[265] safe_arch 0.7.4
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/Lokathor/safe_arch
 ==============================================================================
@@ -40541,7 +40593,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-[264] salsa20 0.11.0
+[266] salsa20 0.11.0
 License: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/stream-ciphers
 ==============================================================================
@@ -40777,7 +40829,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[265] same-file 1.0.6, winapi-util 0.1.11
+[267] same-file 1.0.6, winapi-util 0.1.11
 License: Unlicense/MIT | Unlicense OR MIT
 Source: https://github.com/BurntSushi/same-file , https://github.com/BurntSushi/winapi-util
 ==============================================================================
@@ -40836,7 +40888,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 For more information, please refer to <http://unlicense.org/>
 
 ==============================================================================
-[266] schannel 0.1.30
+[268] schannel 0.1.30
 License: MIT
 Source: https://github.com/steffengy/schannel-rs
 ==============================================================================
@@ -40849,7 +40901,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[267] schemars 0.8.22, schemars 0.9.0, schemars 1.2.3, schemars_derive 0.8.22
+[269] schemars 0.8.22, schemars 0.9.0, schemars 1.2.3, schemars_derive 0.8.22
 License: MIT
 Source: https://github.com/GREsau/schemars
 ==============================================================================
@@ -40876,7 +40928,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[268] scopeguard 1.2.0
+[270] scopeguard 1.2.0
 License: MIT OR Apache-2.0
 Source: https://github.com/bluss/scopeguard
 ==============================================================================
@@ -41111,7 +41163,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[269] secrecy 0.10.3
+[271] secrecy 0.10.3
 License: Apache-2.0 OR MIT
 Source: https://github.com/iqlusioninc/crates/tree/main/secrecy
 ==============================================================================
@@ -41343,7 +41395,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[270] security-framework 3.7.0, security-framework-sys 2.17.0
+[272] security-framework 3.7.0, security-framework-sys 2.17.0
 License: MIT OR Apache-2.0
 Source: https://github.com/kornelski/rust-security-framework
 ==============================================================================
@@ -41573,14 +41625,14 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[271] selectors 0.38.0, selectors 0.41.0
+[273] selectors 0.38.0, selectors 0.41.0
 License: MPL-2.0
 Source: https://github.com/servo/stylo
 ==============================================================================
 Licensed under MPL-2.0. See https://github.com/servo/stylo
 
 ==============================================================================
-[272] serde_spanned 0.6.9, toml 0.8.2, toml_edit 0.19.15, toml_edit 0.20.2
+[274] serde_spanned 0.6.9, toml 0.8.2, toml_edit 0.19.15, toml_edit 0.20.2
 License: MIT OR Apache-2.0
 Source: https://github.com/toml-rs/toml
 ==============================================================================
@@ -41809,7 +41861,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[273] serde_spanned 1.1.3, toml 1.2.2+spec-1.1.0, toml_datetime 1.1.3+spec-1.1.0, toml_edit 0.25.20+spec-1.1.0, toml_parser 1.1.6+spec-1.1.0, toml_writer 1.2.0+spec-1.1.0
+[275] serde_spanned 1.1.3, toml 1.2.2+spec-1.1.0, toml_datetime 1.1.3+spec-1.1.0, toml_edit 0.25.20+spec-1.1.0, toml_parser 1.1.6+spec-1.1.0, toml_writer 1.2.0+spec-1.1.0
 License: MIT OR Apache-2.0
 Source: https://github.com/toml-rs/toml
 ==============================================================================
@@ -42038,7 +42090,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[274] serde_urlencoded 0.7.1
+[276] serde_urlencoded 0.7.1
 License: MIT/Apache-2.0
 Source: https://github.com/nox/serde_urlencoded
 ==============================================================================
@@ -42248,7 +42300,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[275] serde_with 3.25.0, serde_with_macros 3.25.0
+[277] serde_with 3.25.0, serde_with_macros 3.25.0
 License: MIT OR Apache-2.0
 Source: https://github.com/jonasbb/serde_with/
 ==============================================================================
@@ -42483,7 +42535,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[276] serdect 0.4.3
+[278] serdect 0.4.3
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/formats
 ==============================================================================
@@ -42715,7 +42767,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[277] serial2 0.2.39
+[279] serial2 0.2.39
 License: BSD-2-Clause OR Apache-2.0
 Source: https://github.com/de-vri-es/serial2-rs
 ==============================================================================
@@ -42761,7 +42813,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-[278] serialize-to-javascript 0.1.2, serialize-to-javascript-impl 0.1.2
+[280] serialize-to-javascript 0.1.2, serialize-to-javascript-impl 0.1.2
 License: MIT OR Apache-2.0
 Source: https://github.com/chippers/serialize-to-javascript
 ==============================================================================
@@ -42992,7 +43044,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[279] sha3 0.12.0
+[281] sha3 0.12.0
 License: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/hashes
 ==============================================================================
@@ -43231,7 +43283,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[280] shake 0.1.0, sponge-cursor 0.1.0
+[282] shake 0.1.0, sponge-cursor 0.1.0
 License: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/XOFs , https://github.com/RustCrypto/utils
 ==============================================================================
@@ -43466,7 +43518,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[281] shared_library 0.1.9
+[283] shared_library 0.1.9
 License: Apache-2.0/MIT
 Source: https://github.com/tomaka/shared_library/
 ==============================================================================
@@ -43701,7 +43753,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[282] shell-words 1.1.1
+[284] shell-words 1.1.1
 License: MIT/Apache-2.0
 Source: https://github.com/tmiasko/shell-words
 ==============================================================================
@@ -43936,7 +43988,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[283] shlex 2.0.1
+[285] shlex 2.0.1
 License: MIT OR Apache-2.0
 Source: https://github.com/comex/rust-shlex
 ==============================================================================
@@ -43979,7 +44031,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[284] signal-hook-registry 1.4.8
+[286] signal-hook-registry 1.4.8
 License: MIT OR Apache-2.0
 Source: https://github.com/vorner/signal-hook
 ==============================================================================
@@ -44214,7 +44266,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[285] signature 3.0.0
+[287] signature 3.0.0
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/traits
 ==============================================================================
@@ -44449,7 +44501,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[286] simd-adler32 0.3.10
+[288] simd-adler32 0.3.10
 License: MIT
 Source: https://github.com/mcountryman/simd-adler32
 ==============================================================================
@@ -44476,7 +44528,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[287] siphasher 1.0.4
+[289] siphasher 1.0.4
 License: MIT OR Apache-2.0
 Source: https://github.com/jedisct1/rust-siphash
 ==============================================================================
@@ -44713,7 +44765,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[288] slab 0.4.12
+[290] slab 0.4.12
 License: MIT
 Source: https://github.com/tokio-rs/slab
 ==============================================================================
@@ -44744,7 +44796,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[289] smallvec 1.16.6
+[291] smallvec 1.16.6
 License: MIT OR Apache-2.0
 Source: https://github.com/smallvec/smallvec
 ==============================================================================
@@ -44979,7 +45031,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[290] softbuffer 0.4.8
+[292] softbuffer 0.4.8
 License: MIT OR Apache-2.0
 Source: https://github.com/rust-windowing/softbuffer
 ==============================================================================
@@ -45208,7 +45260,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[291] spin 0.9.9
+[293] spin 0.9.9
 License: MIT
 Source: https://github.com/mvdnes/spin-rs.git
 ==============================================================================
@@ -45235,7 +45287,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[292] stable_deref_trait 1.2.1
+[294] stable_deref_trait 1.2.1
 License: MIT OR Apache-2.0
 Source: https://github.com/storyyeller/stable_deref_trait
 ==============================================================================
@@ -45470,7 +45522,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[293] static_vcruntime 3.0.0
+[295] static_vcruntime 3.0.0
 License: MIT OR Apache-2.0 OR Zlib
 Source: https://github.com/ChrisDenton/static_vcruntime
 ==============================================================================
@@ -45565,7 +45617,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-[294] strsim 0.11.1
+[296] strsim 0.11.1
 License: MIT
 Source: https://github.com/rapidfuzz/strsim-rs
 ==============================================================================
@@ -45594,7 +45646,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[295] subtle 2.6.1
+[297] subtle 2.6.1
 License: BSD-3-Clause
 Source: https://github.com/dalek-cryptography/subtle
 ==============================================================================
@@ -45629,7 +45681,32 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-[296] svelte 5.59.1
+[298] suppaftp 13.1.0
+License: MIT OR Apache-2.0
+Source: https://github.com/veeso/suppaftp
+==============================================================================
+Copyright (c) Christian Visintin <christian.visintin@veeso.dev>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+[299] svelte 5.59.1
 License: MIT
 Source: https://github.com/sveltejs/svelte.git
 ==============================================================================
@@ -45642,7 +45719,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[297] swift-rs 1.0.9
+[300] swift-rs 1.0.9
 License: MIT OR Apache-2.0
 Source: https://github.com/Brendonovich/swift-rs
 ==============================================================================
@@ -45871,7 +45948,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[298] sync_wrapper 1.0.2
+[301] sync_wrapper 1.0.2
 License: Apache-2.0
 Source: https://github.com/Actyx/sync_wrapper
 ==============================================================================
@@ -46054,7 +46131,7 @@ Source: https://github.com/Actyx/sync_wrapper
    END OF TERMS AND CONDITIONS
 
 ==============================================================================
-[299] synstructure 0.13.2, synstructure 0.14.0
+[302] synstructure 0.13.2, synstructure 0.14.0
 License: MIT
 Source: https://github.com/mystor/synstructure
 ==============================================================================
@@ -46067,7 +46144,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[300] tao 0.37.3
+[303] tao 0.37.3
 License: Apache-2.0
 Source: https://github.com/tauri-apps/tao
 ==============================================================================
@@ -46295,7 +46372,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/tao.git
 Creator: Person: Daniel Thompson-Yvetot
 
 ==============================================================================
-[301] tao-macros 0.1.4
+[304] tao-macros 0.1.4
 License: MIT OR Apache-2.0
 Source: https://github.com/tauri-apps/tao
 ==============================================================================
@@ -46547,7 +46624,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/tao.git
 Creator: Person: Daniel Thompson-Yvetot
 
 ==============================================================================
-[302] tap 1.0.1
+[305] tap 1.0.1
 License: MIT
 Source: https://github.com/myrrlyn/tap
 ==============================================================================
@@ -46574,7 +46651,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[303] target-lexicon 0.12.16
+[306] target-lexicon 0.12.16
 License: Apache-2.0 WITH LLVM-exception
 Source: https://github.com/bytecodealliance/target-lexicon
 ==============================================================================
@@ -46799,7 +46876,7 @@ the License, but only in their entirety and only with respect to the Combined
 Software.
 
 ==============================================================================
-[304] tauri 2.12.7, tauri-build 2.7.6, tauri-codegen 2.7.6, tauri-macros 2.7.6, tauri-runtime 2.12.4, tauri-runtime-wry 2.12.5, tauri-utils 2.10.4, @tauri-apps/api 2.12.5
+[307] tauri 2.12.7, tauri-build 2.7.6, tauri-codegen 2.7.6, tauri-macros 2.7.6, tauri-runtime 2.12.4, tauri-runtime-wry 2.12.5, tauri-utils 2.10.4, @tauri-apps/api 2.12.5
 License: Apache-2.0 OR MIT
 Source: https://github.com/tauri-apps/tauri , https://github.com/tauri-apps/tauri.git
 ==============================================================================
@@ -47006,7 +47083,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[305] tauri-plugin 2.7.4
+[308] tauri-plugin 2.7.4
 License: Apache-2.0 OR MIT
 Source: https://github.com/tauri-apps/tauri
 ==============================================================================
@@ -47031,7 +47108,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[306] tauri-plugin-dialog 2.8.4, tauri-plugin-fs 2.7.1, tauri-plugin-opener 2.7.3
+[309] tauri-plugin-dialog 2.8.4, tauri-plugin-fs 2.7.1, tauri-plugin-opener 2.7.3
 License: Apache-2.0 OR MIT
 Source: https://github.com/tauri-apps/plugins-workspace
 ==============================================================================
@@ -47260,7 +47337,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[307] tauri-winres 0.3.7
+[310] tauri-winres 0.3.7
 License: MIT
 Source: https://github.com/tauri-apps/winres
 ==============================================================================
@@ -47294,7 +47371,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[308] tempfile 3.27.0
+[311] tempfile 3.27.0
 License: MIT OR Apache-2.0
 Source: https://github.com/Stebalien/tempfile
 ==============================================================================
@@ -47529,7 +47606,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[309] tendril 0.5.1
+[312] tendril 0.5.1
 License: MIT OR Apache-2.0
 Source: https://github.com/servo/html5ever
 ==============================================================================
@@ -47764,7 +47841,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[310] time 0.3.55, time-core 0.1.9, time-macros 0.2.32
+[313] time 0.3.55, time-core 0.1.9, time-macros 0.2.32
 License: MIT OR Apache-2.0
 Source: https://github.com/time-rs/time
 ==============================================================================
@@ -47969,7 +48046,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[311] tinyvec 1.13.3
+[314] tinyvec 1.13.3
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/Lokathor/tinyvec
 ==============================================================================
@@ -48198,7 +48275,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-[312] tls_codec 0.4.2, tls_codec_derive 0.4.2
+[315] tls_codec 0.4.2, tls_codec_derive 0.4.2
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/formats
 ==============================================================================
@@ -48433,7 +48510,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[313] tokio 1.54.1, tokio-util 0.7.20
+[316] tokio 1.54.1, tokio-util 0.7.20
 License: MIT
 Source: https://github.com/tokio-rs/tokio
 ==============================================================================
@@ -48460,7 +48537,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[314] tokio-macros 2.7.2
+[317] tokio-macros 2.7.2
 License: MIT
 Source: https://github.com/tokio-rs/tokio
 ==============================================================================
@@ -48488,7 +48565,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[315] tokio-rustls 0.26.6
+[318] tokio-rustls 0.26.6
 License: MIT OR Apache-2.0
 Source: https://github.com/rustls/tokio-rustls
 ==============================================================================
@@ -48723,7 +48800,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[316] tokio-tungstenite 0.30.0
+[319] tokio-tungstenite 0.30.0
 License: MIT
 Source: https://github.com/snapview/tokio-tungstenite
 ==============================================================================
@@ -48749,7 +48826,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[317] tower 0.5.3, tower-layer 0.3.3, tower-service 0.3.3
+[320] tower 0.5.3, tower-layer 0.3.3, tower-service 0.3.3
 License: MIT
 Source: https://github.com/tower-rs/tower
 ==============================================================================
@@ -48780,7 +48857,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[318] tower-http 0.6.11
+[321] tower-http 0.6.11
 License: MIT
 Source: https://github.com/tower-rs/tower-http
 ==============================================================================
@@ -48811,7 +48888,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[319] tracing 0.1.44, tracing-attributes 0.1.31, tracing-core 0.1.36
+[322] tracing 0.1.44, tracing-attributes 0.1.31, tracing-core 0.1.36
 License: MIT
 Source: https://github.com/tokio-rs/tracing
 ==============================================================================
@@ -48842,7 +48919,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[320] tray-icon 0.25.1
+[323] tray-icon 0.25.1
 License: MIT OR Apache-2.0
 Source: https://github.com/tauri-apps/tray-icon
 ==============================================================================
@@ -49094,7 +49171,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/tray-icon.git
 Creator: Person: Daniel Thompson-Yvetot
 
 ==============================================================================
-[321] try-lock 0.2.5
+[324] try-lock 0.2.5
 License: MIT
 Source: https://github.com/seanmonstar/try-lock
 ==============================================================================
@@ -49120,7 +49197,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[322] tungstenite 0.30.0
+[325] tungstenite 0.30.0
 License: MIT OR Apache-2.0
 Source: https://github.com/snapview/tungstenite-rs
 ==============================================================================
@@ -49350,7 +49427,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[323] typenum 1.20.1
+[326] typenum 1.20.1
 License: MIT OR Apache-2.0
 Source: https://github.com/paholg/typenum
 ==============================================================================
@@ -49584,7 +49661,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[324] uds_windows 1.2.1
+[327] uds_windows 1.2.1
 License: MIT
 Source: https://github.com/haraldh/rust_uds_windows
 ==============================================================================
@@ -49611,7 +49688,7 @@ Source: https://github.com/haraldh/rust_uds_windows
     SOFTWARE
 
 ==============================================================================
-[325] unicode-ident 1.0.27
+[328] unicode-ident 1.0.27
 License: (MIT OR Apache-2.0) AND Unicode-3.0
 Source: https://github.com/dtolnay/unicode-ident
 ==============================================================================
@@ -49860,7 +49937,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ==============================================================================
-[326] unicode-segmentation 1.13.3
+[329] unicode-segmentation 1.13.3
 License: MIT OR Apache-2.0
 Source: https://github.com/unicode-rs/unicode-segmentation
 ==============================================================================
@@ -50104,7 +50181,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[327] universal-hash 0.6.1
+[330] universal-hash 0.6.1
 License: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/traits
 ==============================================================================
@@ -50339,7 +50416,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[328] untrusted 0.9.0
+[331] untrusted 0.9.0
 License: ISC
 Source: https://github.com/briansmith/untrusted
 ==============================================================================
@@ -50358,7 +50435,7 @@ Source: https://github.com/briansmith/untrusted
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ==============================================================================
-[329] urlpattern 0.6.0
+[332] urlpattern 0.6.0
 License: MIT
 Source: https://github.com/denoland/rust-urlpattern
 ==============================================================================
@@ -50385,7 +50462,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[330] utf_types 1.0.0
+[333] utf_types 1.0.0
 License: Apache-2.0 OR MIT
 Source: https://github.com/hsivonen/utf_types
 ==============================================================================
@@ -50643,7 +50720,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[331] utf8_iter 1.1.0
+[334] utf8_iter 1.1.0
 License: Apache-2.0 OR MIT
 Source: https://github.com/hsivonen/utf8_iter
 ==============================================================================
@@ -50923,7 +51000,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[332] uuid 1.29.3
+[335] uuid 1.29.3
 License: Apache-2.0 OR MIT
 Source: https://github.com/uuid-rs/uuid
 ==============================================================================
@@ -51159,7 +51236,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[333] vcpkg 0.2.15
+[336] vcpkg 0.2.15
 License: MIT/Apache-2.0
 Source: https://github.com/mcgoo/vcpkg-rs
 ==============================================================================
@@ -51394,7 +51471,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[334] version_check 0.9.5
+[337] version_check 0.9.5
 License: MIT/Apache-2.0
 Source: https://github.com/SergioBenitez/version_check
 ==============================================================================
@@ -51623,7 +51700,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[335] version-compare 0.2.1
+[338] version-compare 0.2.1
 License: MIT
 Source: https://gitlab.com/timvisee/version-compare
 ==============================================================================
@@ -51648,7 +51725,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[336] vswhom 0.1.0, vswhom-sys 0.1.3
+[339] vswhom 0.1.0, vswhom-sys 0.1.3
 License: MIT
 Source: https://github.com/nabijaczleweli/vswhom.rs , https://github.com/nabijaczleweli/vswhom-sys.rs
 ==============================================================================
@@ -51675,7 +51752,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[337] want 0.3.2
+[340] want 0.3.2
 License: MIT
 Source: https://github.com/seanmonstar/want
 ==============================================================================
@@ -51700,7 +51777,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[338] wasi 0.11.1+wasi-snapshot-preview1, wasip2 1.0.4+wasi-0.2.12, wit-bindgen 0.57.1
+[341] wasi 0.11.1+wasi-snapshot-preview1, wasip2 1.0.4+wasi-0.2.12, wit-bindgen 0.57.1
 License: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 Source: https://github.com/bytecodealliance/wasi , https://github.com/bytecodealliance/wasi-rs , https://github.com/bytecodealliance/wit-bindgen
 ==============================================================================
@@ -52154,7 +52231,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[339] web-time 1.1.0
+[342] web-time 1.1.0
 License: MIT OR Apache-2.0
 Source: https://github.com/daxpedda/web-time
 ==============================================================================
@@ -52385,7 +52462,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[340] webkit2gtk 2.0.2
+[343] webkit2gtk 2.0.2
 License: MIT
 Source: https://github.com/tauri-apps/webkit2gtk-rs
 ==============================================================================
@@ -52411,7 +52488,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[341] webkit2gtk-sys 2.0.2
+[344] webkit2gtk-sys 2.0.2
 License: MIT
 Source: https://github.com/tauri-apps/webkit2gtk-rs
 ==============================================================================
@@ -52435,7 +52512,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[342] webview2-com 0.39.1
+[345] webview2-com 0.39.1
 License: MIT
 Source: https://github.com/wravery/webview2-rs
 ==============================================================================
@@ -52460,7 +52537,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[343] webview2-com-macros 0.8.1
+[346] webview2-com-macros 0.8.1
 License: MIT
 Source: https://github.com/wravery/webview2-rs
 ==============================================================================
@@ -52485,7 +52562,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[344] webview2-com-sys 0.39.1
+[347] webview2-com-sys 0.39.1
 License: MIT
 Source: https://github.com/wravery/webview2-rs
 ==============================================================================
@@ -52510,7 +52587,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[345] wide 0.7.33
+[348] wide 0.7.33
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://github.com/Lokathor/wide
 ==============================================================================
@@ -52527,7 +52604,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-[346] winapi 0.3.9
+[349] winapi 0.3.9
 License: MIT/Apache-2.0
 Source: https://github.com/retep998/winapi-rs
 ==============================================================================
@@ -52756,7 +52833,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[347] winapi-i686-pc-windows-gnu 0.4.0, winapi-x86_64-pc-windows-gnu 0.4.0
+[350] winapi-i686-pc-windows-gnu 0.4.0, winapi-x86_64-pc-windows-gnu 0.4.0
 License: MIT/Apache-2.0
 Source: https://github.com/retep998/winapi-rs
 ==============================================================================
@@ -52781,7 +52858,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[348] window-vibrancy 0.8.1
+[351] window-vibrancy 0.8.1
 License: Apache-2.0 OR MIT
 Source: https://github.com/tauri-apps/tauri-plugin-vibrancy
 ==============================================================================
@@ -53033,7 +53110,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/window-vibrancy.git
 Creator: Person: Daniel Thompson-Yvetot
 
 ==============================================================================
-[349] windows 0.62.2, windows-collections 0.3.2, windows-core 0.62.2, windows-future 0.3.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.2.1, windows-numerics 0.3.1, windows-registry 0.6.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.45.0, windows-sys 0.52.0, windows-sys 0.61.2, windows-targets 0.42.2, windows-targets 0.52.6, windows-threading 0.2.1, windows-version 0.1.7, windows_aarch64_gnullvm 0.42.2, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.42.2, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.42.2, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.42.2, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.42.2, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.42.2, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.42.2, windows_x86_64_msvc 0.52.6
+[352] windows 0.62.2, windows-collections 0.3.2, windows-core 0.62.2, windows-future 0.3.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.2.1, windows-numerics 0.3.1, windows-registry 0.6.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.45.0, windows-sys 0.52.0, windows-sys 0.61.2, windows-targets 0.42.2, windows-targets 0.52.6, windows-threading 0.2.1, windows-version 0.1.7, windows_aarch64_gnullvm 0.42.2, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.42.2, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.42.2, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.42.2, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.42.2, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.42.2, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.42.2, windows_x86_64_msvc 0.52.6
 License: MIT OR Apache-2.0
 Source: https://github.com/microsoft/windows-rs
 ==============================================================================
@@ -53264,7 +53341,7 @@ Source: https://github.com/microsoft/windows-rs
     SOFTWARE
 
 ==============================================================================
-[350] winreg 0.10.1, winreg 0.56.0
+[353] winreg 0.10.1, winreg 0.56.0
 License: MIT
 Source: https://github.com/gentoo90/winreg-rs
 ==============================================================================
@@ -53289,7 +53366,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-[351] winscard 0.4.0
+[354] winscard 0.4.0
 License: MIT/Apache-2.0
 Source: https://github.com/devolutions/sspi-rs
 ==============================================================================
@@ -53314,7 +53391,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[352] wnaf 0.14.1
+[355] wnaf 0.14.1
 License: Apache-2.0 OR MIT
 Source: https://github.com/RustCrypto/elliptic-curves
 ==============================================================================
@@ -53550,7 +53627,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[353] wry 0.57.3
+[356] wry 0.57.3
 License: Apache-2.0 OR MIT
 Source: https://github.com/tauri-apps/wry
 ==============================================================================
@@ -53803,7 +53880,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/wry.git
 Creator: Person: Daniel Thompson-Yvetot
 
 ==============================================================================
-[354] x11rb 0.13.2, x11rb-protocol 0.13.2
+[357] x11rb 0.13.2, x11rb-protocol 0.13.2
 License: MIT OR Apache-2.0
 Source: https://github.com/psychon/x11rb
 ==============================================================================
@@ -54039,7 +54116,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[355] x25519-dalek 3.0.0
+[358] x25519-dalek 3.0.0
 License: BSD-3-Clause
 Source: https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek
 ==============================================================================
@@ -54074,7 +54151,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-[356] yuv 0.8.21
+[359] yuv 0.8.21
 License: BSD-3-Clause OR Apache-2.0
 Source: https://github.com/awxkee/yuvutils-rs
 ==============================================================================
@@ -54310,7 +54387,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-[357] zbus 5.19.0, zbus_macros 5.19.0, zbus_names 4.3.5, zvariant 5.15.1, zvariant_derive 5.15.1
+[360] zbus 5.19.0, zbus_macros 5.19.0, zbus_names 4.3.5, zvariant 5.15.1, zvariant_derive 5.15.1
 License: MIT
 Source: https://github.com/z-galaxy/zbus/
 ==============================================================================
@@ -54341,7 +54418,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[358] zcheapstr 1.4.0
+[361] zcheapstr 1.4.0
 License: MIT
 Source: https://github.com/z-galaxy/zcheapstr/
 ==============================================================================
@@ -54372,7 +54449,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[359] zerocopy 0.8.64, zerocopy-derive 0.8.64
+[362] zerocopy 0.8.64, zerocopy-derive 0.8.64
 License: BSD-2-Clause OR Apache-2.0 OR MIT
 Source: https://github.com/google/zerocopy
 ==============================================================================
@@ -54633,7 +54710,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[360] zimmerframe 1.1.5
+[363] zimmerframe 1.1.5
 License: MIT
 Source: https://github.com/sveltejs/zimmerframe
 ==============================================================================
@@ -54660,7 +54737,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[361] zlib-rs 0.6.8
+[364] zlib-rs 0.6.8
 License: Zlib
 Source: https://github.com/trifectatechfoundation/zlib-rs
 ==============================================================================

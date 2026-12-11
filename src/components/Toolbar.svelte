@@ -27,6 +27,11 @@
     };
   }
 
+  function openShellMenu(e: MouseEvent) {
+    const r = ((e.currentTarget as HTMLElement).parentElement ?? (e.currentTarget as HTMLElement)).getBoundingClientRect();
+    app.openShellMenu(r.left, r.bottom + 4);
+  }
+
   async function openLogs() {
     try {
       await api.openLogDirectory('ssh');
@@ -41,9 +46,15 @@
     <i class="ti ti-plus"></i><span>{t('tb.session')}</span>
   </button>
   <div class="sep"></div>
-  <button class="tool" title={t('tb.localTip')} onclick={() => app.openLocal()}>
-    <i class="ti ti-prompt kc-local"></i><span>{t('tb.local')}</span>
-  </button>
+  <!-- 클릭: 기본 셸 / 오른쪽 클릭·화살표: 셸 고르기 -->
+  <div class="split-tool">
+    <button class="tool" title={t('tb.localTip')} onclick={() => app.openLocal()} oncontextmenu={(e) => { e.preventDefault(); app.openShellMenu(e.clientX, e.clientY); }}>
+      <i class="ti ti-prompt kc-local"></i><span>{t('tb.local')}</span>
+    </button>
+    <button class="tool caret" title={t('tb.shellMenuTip')} aria-label={t('tb.shellMenuTip')} onclick={openShellMenu}>
+      <i class="ti ti-chevron-down"></i>
+    </button>
+  </div>
   {#each SESSION_TYPES as q}
     <button class="tool" title={t('tb.quickTip', { type: q.type })} onclick={() => (app.dialog = { mode: 'quick', type: q.type })}>
       <i class="ti {q.icon} kc-{q.type.toLowerCase()}"></i><span>{q.type}</span>
@@ -111,6 +122,23 @@
   }
   .tool.on i {
     color: var(--accent);
+  }
+  .split-tool {
+    display: flex;
+    align-items: stretch;
+  }
+  .split-tool .tool:first-child {
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+  .tool.caret {
+    min-width: 0;
+    padding: 5px 2px;
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+  }
+  .tool.caret i {
+    font-size: 12px;
   }
   .sep {
     width: 1px;

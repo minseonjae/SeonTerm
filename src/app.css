@@ -29,6 +29,10 @@
   --c-ssh-bg: #1f3a2c;
   --c-sftp: #fcd34d;
   --c-sftp-bg: #3a2f1c;
+  --c-ftp: #fdba74;
+  --c-ftp-bg: #3a281c;
+  --c-s3: #f9a8d4;
+  --c-s3-bg: #3a1c2f;
   --c-rdp: #c4b5fd;
   --c-rdp-bg: #2c2a4a;
   --c-vnc: #7dd3fc;
@@ -74,6 +78,10 @@
   --c-ssh-bg: #dcf2e5;
   --c-sftp: #8a6100;
   --c-sftp-bg: #faefd2;
+  --c-ftp: #b4530a;
+  --c-ftp-bg: #fde6d2;
+  --c-s3: #a3266f;
+  --c-s3-bg: #fbe1ef;
   --c-rdp: #5b3fc4;
   --c-rdp-bg: #ebe5fb;
   --c-vnc: #0b6fa4;
@@ -219,11 +227,15 @@ input[type='checkbox'] {
 }
 .k-ssh { color: var(--c-ssh); background: var(--c-ssh-bg); }
 .k-sftp { color: var(--c-sftp); background: var(--c-sftp-bg); }
+.k-ftp { color: var(--c-ftp); background: var(--c-ftp-bg); }
+.k-s3 { color: var(--c-s3); background: var(--c-s3-bg); }
 .k-rdp { color: var(--c-rdp); background: var(--c-rdp-bg); }
 .k-vnc { color: var(--c-vnc); background: var(--c-vnc-bg); }
 .k-local { color: var(--c-local); background: var(--c-local-bg); }
 .kc-ssh { color: var(--c-ssh); }
 .kc-sftp { color: var(--c-sftp); }
+.kc-ftp { color: var(--c-ftp); }
+.kc-s3 { color: var(--c-s3); }
 .kc-rdp { color: var(--c-rdp); }
 .kc-vnc { color: var(--c-vnc); }
 .kc-local { color: var(--c-local); }

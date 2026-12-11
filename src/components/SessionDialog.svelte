@@ -1,9 +1,11 @@
 <script lang="ts">
   import { app, type DialogState } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { DEFAULT_PORTS, DEFAULT_RDP, SESSION_TYPES, type RdpOptions, type Session, type SessionType } from '../lib/types';
+  import { DEFAULT_PORTS, DEFAULT_RDP, FTPS_IMPLICIT_PORT, SESSION_TYPES, type RdpOptions, type Session, type SessionType } from '../lib/types';
   import Modal from './Modal.svelte';
   import { open as openFile } from '@tauri-apps/plugin-dialog';
+  import { checkForward, cleanHost } from '../lib/forward';
+  import type { PortForward } from '../lib/types';
 
   let { dlg }: { dlg: DialogState } = $props();
 
@@ -25,6 +27,94 @@
   let keyPath = $state(init?.key_path ?? '');
   let jumpHost = $state(init?.jump_host ?? '');
   let jumpPassword = $state(init?.jump_password ?? '');
+  // FTP: 암호화 방식 ('none' / 'explicit' / 'implicit')과 액티브 모드
+  let ftpSecurity = $state(init?.ftp_security || 'none');
+  let ftpActive = $state(init?.ftp_active ?? false);
+  // S3: 리전·엔드포인트·경로 방식·시작 버킷 (Access Key = username, Secret Key = password)
+  let s3Region = $state(init?.s3_region ?? '');
+  let s3Endpoint = $state(init?.s3_endpoint ?? '');
+  let s3PathStyle = $state(init?.s3_path_style ?? false);
+  let s3Bucket = $state(init?.s3_bucket ?? '');
+  // 경로 방식을 직접 고르기 전까지는 엔드포인트를 입력하면 켜고, 비우면 끈다
+  // (엔드포인트가 이미 있는 저장된 S3 세션만 저장된 값을 그대로 둔다. AWS용으로 저장된 세션에 엔드포인트를 처음 넣으면 자동으로 켠다)
+  let pathStyleTouched = init?.session_type === 'S3' && !!init.s3_endpoint;
+  /** 자주 쓰는 리전 (직접 입력도 가능. auto = Cloudflare R2) */
+  const S3_REGIONS = [
+    'us-east-1', 'us-east-2', 'us-west-1', 'us-west-2', 'ca-central-1', 'sa-east-1',
+    'eu-west-1', 'eu-west-2', 'eu-central-1', 'ap-northeast-1', 'ap-northeast-2', 'ap-northeast-3',
+    'ap-southeast-1', 'ap-southeast-2', 'ap-south-1', 'auto',
+  ];
+
+  /** 엔드포인트 주소를 해석한다. 비어 있으면 AWS(null), 잘못된 주소면 'bad' */
+  function parseEndpoint(v: string): URL | null | 'bad' {
+    const raw = v.trim();
+    if (!raw) return null;
+    try {
+      const u = new URL(raw);
+      // Rust는 scheme·호스트·포트만 쓰므로 경로·쿼리·계정 정보가 있으면 조용히 버려지지 않게 거부한다
+      const ok =
+        (u.protocol === 'https:' || u.protocol === 'http:') &&
+        !!u.hostname &&
+        u.pathname === '/' &&
+        !u.search &&
+        !u.hash &&
+        !u.username &&
+        !u.password;
+      return ok ? u : 'bad';
+    } catch {
+      return 'bad';
+    }
+  }
+  /** 사이드바·탭에 보여 줄 S3 호스트 (실제 접속은 Rust가 엔드포인트·리전으로 한다) */
+  const s3Display = $derived.by(() => {
+    const u = parseEndpoint(s3Endpoint);
+    return u && u !== 'bad' ? u.host : 's3.amazonaws.com';
+  });
+  const s3Plain = $derived(/^\s*http:\/\//i.test(s3Endpoint));
+
+  function onEndpointInput() {
+    error = '';
+    if (!pathStyleTouched) s3PathStyle = !!s3Endpoint.trim();
+  }
+  // SSH 포트 포워딩 목록 (포트 칸은 비울 수 있게 null 허용)
+  type FwdRow = { kind: PortForward['kind']; bind: string; port: number | null; dest_host: string; dest_port: number | null };
+  let forwards = $state<FwdRow[]>((init?.forwards ?? []).map((f) => ({ ...f, dest_port: f.kind === 'D' ? null : f.dest_port })));
+  // 검사에 걸린 포워딩 줄 (-1 = 없음)
+  let fwdErrRow = $state(-1);
+
+  function addForward() {
+    forwards.push({ kind: 'L', bind: '', port: null, dest_host: '', dest_port: null });
+  }
+
+  function removeForward(i: number) {
+    forwards.splice(i, 1);
+    fwdErrRow = -1;
+    error = '';
+  }
+
+  /** 포워딩 목록을 다듬고 검사한다. 문제가 있으면 error를 채우고 null */
+  function buildForwards(): PortForward[] | null {
+    const out: PortForward[] = [];
+    for (const [i, r] of forwards.entries()) {
+      const isD = r.kind === 'D';
+      const f: PortForward = {
+        kind: r.kind,
+        bind: cleanHost(r.bind),
+        port: Number(r.port ?? 0),
+        dest_host: isD ? '' : cleanHost(r.dest_host),
+        dest_port: isD ? 0 : Number(r.dest_port ?? 0),
+      };
+      const bad = checkForward(f);
+      if (bad) {
+        fwdErrRow = i;
+        error = t(bad === 'port' ? 'fwd.errPort' : bad === 'dest' ? 'fwd.errDest' : 'fwd.errValue', { n: i + 1 });
+        return null;
+      }
+      out.push(f);
+    }
+    return out;
+  }
+
   // 고급(키·점프 호스트)은 값이 있으면 펼친 상태로 시작
   let showAdvanced = $state(!!(init?.key_path || init?.jump_host));
 
@@ -38,23 +128,52 @@
 
   const title = dlg.mode === 'quick' ? t('dlg.quick') : dlg.mode === 'new' ? t('dlg.new') : t('dlg.edit');
 
+  /** 종류별 기본 포트 (암묵적 FTPS는 990) */
+  const defaultPort = (tp: SessionType, sec = ftpSecurity) => (tp === 'FTP' && sec === 'implicit' ? FTPS_IMPLICIT_PORT : DEFAULT_PORTS[tp]);
+
   function pickType(next: SessionType) {
+    // 저장된 S3 세션을 다른 종류로 바꾸면 표시용으로만 채워 둔 호스트·포트(엔드포인트 호스트)를 비운다
+    if (type === 'S3' && next !== 'S3' && init?.session_type === 'S3') {
+      if (host === init.host) host = '';
+      if (port === init.port) port = defaultPort(next);
+    }
     // 포트를 직접 바꾸지 않았다면 기본 포트도 따라 바꾼다
-    if (port === DEFAULT_PORTS[type]) port = DEFAULT_PORTS[next];
+    if (port === defaultPort(type)) port = defaultPort(next);
     type = next;
   }
 
+  /** FTP 암호화 방식을 바꾸면 기본 포트도 따라 바꾼다 (21 ↔ 990, 직접 고친 포트는 그대로) */
+  function pickSecurity(next: string) {
+    if (port === defaultPort('FTP', ftpSecurity)) port = defaultPort('FTP', next);
+    ftpSecurity = next;
+  }
+
   function build(): Session | null {
-    if (!host.trim()) {
+    const isS3 = type === 'S3';
+    // S3는 호스트 대신 엔드포인트(비우면 AWS)를 쓴다. host·port는 화면 표시용으로만 채운다
+    let s3Url: URL | null = null;
+    if (isS3) {
+      const u = parseEndpoint(s3Endpoint);
+      if (u === 'bad') {
+        error = t('s3.badEndpoint');
+        return null;
+      }
+      s3Url = u;
+    } else if (!host.trim()) {
       error = t('dlg.hostRequired');
       return null;
     }
+    fwdErrRow = -1;
+    const fwds = type === 'SSH' ? buildForwards() : [];
+    if (!fwds) return null;
+    const s3Port = s3Url ? Number(s3Url.port) || (s3Url.protocol === 'http:' ? 80 : 443) : DEFAULT_PORTS.S3;
+    const shownHost = isS3 ? s3Display : host.trim();
     return {
       id: init?.id ?? '',
-      name: name.trim() || host.trim(),
+      name: name.trim() || (isS3 && s3Bucket.trim()) || shownHost,
       session_type: type,
-      host: host.trim(),
-      port: Number(port) || DEFAULT_PORTS[type],
+      host: shownHost,
+      port: isS3 ? s3Port : Number(port) || defaultPort(type),
       username: username.trim(),
       password,
       folder: saveToList ? folder : '',
@@ -65,6 +184,13 @@
       jump_host: type === 'SSH' || type === 'SFTP' ? jumpHost.trim() : '',
       jump_password: type === 'SSH' || type === 'SFTP' ? jumpPassword : '',
       tmux_session: tmuxName.trim(),
+      ftp_security: ftpSecurity,
+      ftp_active: ftpActive,
+      s3_region: isS3 ? s3Region.trim() : '',
+      s3_endpoint: isS3 && s3Url ? s3Endpoint.trim().replace(/\/+$/, '') : '',
+      s3_path_style: isS3 && s3PathStyle,
+      s3_bucket: isS3 ? s3Bucket.trim().replace(/^\/+|\/+$/g, '') : '',
+      forwards: fwds,
       // 편집해도 즐겨찾기는 그대로 둔다
       favorite: init?.favorite ?? false,
     };
@@ -99,7 +225,8 @@
   }
 </script>
 
-<Modal {title} width={480} onclose={() => (app.dialog = null)}>
+<!-- 포트 포워딩 줄이 있으면 한 줄에 들어가도록 조금 넓힌다 -->
+<Modal {title} width={type === 'SSH' && forwards.length ? 580 : 480} onclose={() => (app.dialog = null)}>
   <div class="form" role="presentation" onkeydown={onKeydown}>
     <div class="types" role="radiogroup">
       {#each SESSION_TYPES as tp}
@@ -115,6 +242,7 @@
       {/each}
     </div>
 
+    {#if type !== 'S3'}
     <div class="row">
       <label class="grow">
         <span>{t('dlg.host')}</span>
@@ -132,14 +260,19 @@
         <input type="number" bind:value={port} min="1" max="65535" />
       </label>
     </div>
+    {/if}
 
     <label>
-      <span>{t('dlg.user')}</span>
-      <input bind:value={username} placeholder={type === 'SSH' ? t('dlg.userHintSsh') : 'root'} spellcheck="false" />
+      <span>{type === 'S3' ? t('s3.accessKey') : t('dlg.user')}</span>
+      {#if type === 'S3'}
+        <input bind:value={username} use:focusFirst placeholder="AKIA…" spellcheck="false" autocomplete="off" />
+      {:else}
+        <input bind:value={username} placeholder={type === 'SSH' ? t('dlg.userHintSsh') : type === 'FTP' ? t('ftp.userHint') : 'root'} spellcheck="false" />
+      {/if}
     </label>
 
     <label>
-      <span>{type === 'SSH' ? t('dlg.passwordSsh') : t('dlg.password')}</span>
+      <span>{type === 'SSH' ? t('dlg.passwordSsh') : type === 'S3' ? t('s3.secretKey') : t('dlg.password')}</span>
       <div class="pw">
         <input type={showPw ? 'text' : 'password'} bind:value={password} autocomplete="off" />
         <button class="icon-btn" type="button" aria-label={t('a11y.showPassword')} onclick={() => (showPw = !showPw)}>
@@ -177,6 +310,67 @@
       {/if}
     {/if}
 
+    {#if type === 'FTP'}
+      <fieldset class="opt ftpbox">
+        <legend><i class="ti ti-world-upload"></i>{t('ftp.options')}</legend>
+        <label>
+          <span>{t('ftp.security')}</span>
+          <select value={ftpSecurity} onchange={(e) => pickSecurity(e.currentTarget.value)}>
+            <option value="none">{t('ftp.secNone')}</option>
+            <option value="explicit">{t('ftp.secExplicit')}</option>
+            <option value="implicit">{t('ftp.secImplicit')}</option>
+          </select>
+        </label>
+        {#if ftpSecurity === 'none'}
+          <p class="warn"><i class="ti ti-alert-triangle"></i>{t('ftp.plainWarn')}</p>
+        {/if}
+        <label class="check">
+          <input type="checkbox" bind:checked={ftpActive} />
+          <span>{t('ftp.active')}</span>
+        </label>
+        <small>{t('ftp.activeHint')}</small>
+      </fieldset>
+    {/if}
+
+    {#if type === 'S3'}
+      <fieldset class="opt s3box">
+        <legend><i class="ti ti-bucket"></i>{t('s3.options')}</legend>
+        <div class="row">
+          <label class="grow">
+            <span>{t('s3.region')}</span>
+            <input bind:value={s3Region} list="s3-regions" placeholder="us-east-1" spellcheck="false" />
+            <datalist id="s3-regions">
+              {#each S3_REGIONS as r}<option value={r}></option>{/each}
+            </datalist>
+          </label>
+          <label class="grow">
+            <span>{t('s3.bucket')}</span>
+            <input bind:value={s3Bucket} placeholder="my-bucket" spellcheck="false" title={t('s3.bucketHint')} />
+          </label>
+        </div>
+        <small>{t('s3.bucketHint')}</small>
+        <label>
+          <span>{t('s3.endpoint')}</span>
+          <input
+            bind:value={s3Endpoint}
+            placeholder={t('s3.endpointPh')}
+            spellcheck="false"
+            class:invalid={!!error && parseEndpoint(s3Endpoint) === 'bad'}
+            oninput={onEndpointInput}
+          />
+        </label>
+        <small>{t('s3.endpointHelp')}</small>
+        {#if s3Plain}
+          <p class="warn"><i class="ti ti-alert-triangle"></i>{t('s3.plainWarn')}</p>
+        {/if}
+        <label class="check">
+          <input type="checkbox" bind:checked={s3PathStyle} onchange={() => (pathStyleTouched = true)} />
+          <span>{t('s3.pathStyle')}</span>
+        </label>
+        <small>{t('s3.pathStyleHint')}</small>
+      </fieldset>
+    {/if}
+
     {#if type === 'SSH'}
       <fieldset class="opt tmuxbox">
         <legend><i class="ti ti-layout-board"></i>tmux</legend>
@@ -191,6 +385,43 @@
           </label>
         {/if}
         <small>{t('tmux.hint')}</small>
+      </fieldset>
+    {/if}
+
+    {#if type === 'SSH'}
+      <fieldset class="opt fwdbox">
+        <legend><i class="ti ti-arrows-exchange"></i>{t('fwd.title')}</legend>
+        {#each forwards as f, i}
+          <div
+            class="fwd"
+            class:invalid-row={fwdErrRow === i}
+            role="group"
+            oninput={() => {
+              error = '';
+              fwdErrRow = -1;
+            }}
+          >
+            <select bind:value={f.kind} aria-label={t('fwd.kind')}>
+              <option value="L">{t('fwd.kindL')}</option>
+              <option value="R">{t('fwd.kindR')}</option>
+              <option value="D">{t('fwd.kindD')}</option>
+            </select>
+            <input class="f-bind" bind:value={f.bind} placeholder="127.0.0.1" spellcheck="false" title={t('fwd.bind')} aria-label={t('fwd.bind')} />
+            <input class="f-port" type="number" min="1" max="65535" bind:value={f.port} placeholder={t('fwd.port')} title={t('fwd.port')} aria-label={t('fwd.port')} />
+            {#if f.kind !== 'D'}
+              <span class="arrow">→</span>
+              <input class="f-host" bind:value={f.dest_host} placeholder={t('fwd.destHost')} spellcheck="false" title={t('fwd.destHost')} aria-label={t('fwd.destHost')} />
+              <input class="f-port" type="number" min="1" max="65535" bind:value={f.dest_port} placeholder={t('fwd.port')} title={t('fwd.destPort')} aria-label={t('fwd.destPort')} />
+            {:else}
+              <span class="grow"></span>
+            {/if}
+            <button class="icon-btn" type="button" title={t('fwd.remove')} aria-label={t('fwd.remove')} onclick={() => removeForward(i)}>
+              <i class="ti ti-trash"></i>
+            </button>
+          </div>
+        {/each}
+        <button class="btn add-fwd" type="button" onclick={addForward}><i class="ti ti-plus"></i>{t('fwd.add')}</button>
+        <small>{t('fwd.hint')}</small>
       </fieldset>
     {/if}
 
@@ -255,7 +486,7 @@
       <div class="row">
         <label class="grow">
           <span>{t('dlg.name')}</span>
-          <input bind:value={name} placeholder={host || t('dlg.namePlaceholder')} />
+          <input bind:value={name} placeholder={(type === 'S3' ? s3Bucket.trim() || s3Display : host) || t('dlg.namePlaceholder')} />
         </label>
         <label class="grow">
           <span>{t('dlg.folder')}</span>
@@ -291,7 +522,7 @@
   }
   .types {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(6, 1fr);
     gap: 6px;
     margin-bottom: 4px;
   }
@@ -420,6 +651,60 @@
   }
   .tmuxbox legend {
     color: var(--c-ssh);
+  }
+  .fwdbox legend {
+    color: var(--c-ssh);
+  }
+  .fwd {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .fwd select {
+    width: 118px;
+    flex: none;
+  }
+  .fwd input {
+    min-width: 0;
+  }
+  .f-bind {
+    width: 92px;
+    flex: none;
+  }
+  .f-port {
+    width: 68px;
+    flex: none;
+  }
+  .f-host {
+    flex: 1;
+  }
+  .fwd .arrow {
+    color: var(--text-mute);
+    flex: none;
+  }
+  .invalid-row input,
+  .invalid-row select {
+    border-color: var(--danger) !important;
+  }
+  .add-fwd {
+    align-self: flex-start;
+  }
+  .ftpbox legend {
+    color: var(--c-ftp);
+  }
+  .s3box legend {
+    color: var(--c-s3);
+  }
+  .warn {
+    margin: 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    color: var(--warn);
+    font-size: 12px;
+  }
+  .warn i {
+    margin-top: 1px;
   }
   .opt small {
     color: var(--text-mute);

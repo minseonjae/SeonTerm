@@ -7,12 +7,16 @@ macro_rules! dlog {
     };
 }
 
+mod cert_pin;
+mod ftp;
 mod local_fs;
 mod monitor;
 mod pty;
 mod rdp_client;
+mod s3;
 mod session;
 mod sftp;
+mod shells;
 mod ssh_client;
 mod ssh_logger;
 mod system;
@@ -34,6 +38,10 @@ pub struct AppState {
     pub monitor_manager: Mutex<MonitorManager>,
     pub vnc_manager: Mutex<VncManager>,
     pub pty_manager: pty::PtyManager,
+    /// FTP 연결 (SFTP 명령이 세션 id로 찾아 FTP로 처리)
+    pub ftp_manager: ftp::FtpManager,
+    /// S3 연결 (SFTP 명령이 세션 id로 찾아 S3로 처리)
+    pub s3_manager: s3::S3Manager,
 }
 
 /// macOS 메뉴: 앱(정보·숨기기·종료), 편집(복사·붙여넣기 — 입력칸에 필요), 윈도우(최소화·확대·전체 화면)
@@ -114,6 +122,8 @@ pub fn run() {
             monitor_manager: Mutex::new(MonitorManager::new()),
             vnc_manager: Mutex::new(VncManager::new()),
             pty_manager: pty::PtyManager::new(),
+            ftp_manager: ftp::FtpManager::new(),
+            s3_manager: s3::S3Manager::new(),
         })
         .invoke_handler(tauri::generate_handler![
             // Terminal (SSH는 시스템 ssh를 PTY로 실행)
@@ -132,6 +142,11 @@ pub fn run() {
             sftp::sftp_mkdir,
             sftp::sftp_rename,
             sftp::disconnect_sftp,
+            // FTP (목록·전송 등은 위 SFTP 명령을 같이 씀)
+            ftp::connect_ftp,
+            ftp::trust_ftp_cert,
+            // S3 (목록·전송 등은 위 SFTP 명령을 같이 씀)
+            s3::connect_s3,
             // SFTP 탭의 내 PC 칸
             local_fs::local_home,
             local_fs::local_list_dir,
@@ -164,6 +179,8 @@ pub fn run() {
             rdp_client::trust_rdp_cert,
             // OS helpers
             system::default_shell,
+            shells::list_shells,
+            shells::resolve_shell,
             system::open_log_directory,
             system::open_notices,
             system::clipboard_read,

@@ -1,10 +1,15 @@
 <script lang="ts">
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
+  import { describeForward, validForwards } from '../lib/forward';
+  import { sessionAddr } from '../lib/types';
 
   const tab = $derived(app.activeTab);
   // 연결이 끊긴 탭에는 마지막 수치를 남기지 않는다
   const stats = $derived(tab && tab.status === 'connected' ? app.monitor[tab.id] : undefined);
+
+  // 연결된 SSH 탭의 포트 포워딩 (개수와 목록 풍선 도움말). 접속 때와 같이 잘못된 값은 빼고 센다
+  const forwards = $derived(tab?.kind === 'ssh' && tab.status === 'connected' ? validForwards(tab.session?.forwards).valid : []);
 
   const statusIcon = { connecting: 'ti-loader-2', connected: 'ti-circle-check', disconnected: 'ti-plug-x', error: 'ti-alert-circle' };
 
@@ -26,7 +31,12 @@
       {t(`st.${tab.status}`, { name: tab.title })}
     </span>
     {#if tab.session}
-      <span class="cell mono dim">{tab.session.username ? tab.session.username + '@' : ''}{tab.session.host}:{tab.session.port}</span>
+      <span class="cell mono dim">{sessionAddr(tab.session)}</span>
+    {/if}
+    {#if forwards.length}
+      <span class="cell dim" title={`${t('fwd.statusTip', { n: forwards.length })}\n${forwards.map(describeForward).join('\n')}`}>
+        <i class="ti ti-arrows-exchange"></i>{forwards.length}
+      </span>
     {/if}
   {:else}
     <span class="cell dim">{t('st.idle')}</span>

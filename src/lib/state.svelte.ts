@@ -11,6 +11,7 @@ import {
   type AppSettings,
   type Folder,
   type Layout,
+  type LocalShell,
   type MonitorData,
   type Session,
   type SessionType,
@@ -151,6 +152,8 @@ class AppStore {
 
   // ── 초기 로드 ───────────────────────────────────
   async init() {
+    // 셸 목록은 기다리지 않는다 (Windows의 WSL 조회가 늦어도 앱 시작이 막히지 않게)
+    this.loadShells();
     try {
       this.settings = { ...DEFAULT_SETTINGS, ...(await api.getSettings()) };
     } catch (e) {
@@ -182,6 +185,45 @@ class AppStore {
     this.ready = true;
   }
 
+  // ── 로컬 셸 목록 (앱 실행 중 한 번만 읽는다) ─────
+  shells = $state<LocalShell[]>([]);
+  private shellsLoad: Promise<LocalShell[]> | null = null;
+
+  /** 셸 목록을 읽는다 (처음 한 번만 실제로 조회하고 이후에는 같은 결과).
+   *  WSL 조회가 늦어 덜 찬 목록이었거나 조회에 실패했으면 다음 호출(메뉴·설정 열기) 때 다시 묻는다 */
+  loadShells(): Promise<LocalShell[]> {
+    this.shellsLoad ??= api.listShells().then(
+      ({ shells, incomplete }) => {
+        if (incomplete) this.shellsLoad = null;
+        return (this.shells = shells);
+      },
+      (e) => {
+        console.error('shell list failed', e);
+        this.shellsLoad = null;
+        return this.shells;
+      },
+    );
+    return this.shellsLoad;
+  }
+
+  /** 메뉴·설정에 보일 셸 이름 (로그인 셸은 표시를 붙인다) */
+  shellLabel(shell: LocalShell): string {
+    return shell.id === 'default' ? `${shell.name} (${t('shell.login')})` : shell.name;
+  }
+
+  /** 셸을 골라 로컬 터미널을 여는 메뉴 (도구 모음·탭 줄의 + 버튼) */
+  async openShellMenu(x: number, y: number) {
+    const list = await this.loadShells();
+    const items: MenuItem[] = list.map((s) => ({
+      label: this.shellLabel(s),
+      // 설정의 기본 셸에 체크 표시
+      icon: s.id === this.settings.default_shell ? 'ti-check' : 'ti-prompt',
+      action: () => this.openLocal(s.id),
+    }));
+    if (!items.length) items.push({ label: t('shell.auto'), icon: 'ti-prompt', action: () => this.openLocal('') });
+    this.menu = { x, y, items };
+  }
+
   /** 초기 로드(탭 복원 포함)가 끝났는지 — 끝나기 전에는 탭 목록을 저장하지 않는다 */
   ready = $state(false);
 
@@ -192,6 +234,8 @@ class AppStore {
       const saved = !!t.session && this.sessions.some((s) => s.id === t.session!.id);
       return {
         kind: t.kind,
+        // 로컬 셸 탭은 어떤 셸이었는지 기억한다
+        shell: t.kind === 'local' ? (t.shell ?? '') : undefined,
         sessionId: saved ? t.session!.id : null,
         quick: t.session && !saved ? { ...t.session, password: '', jump_password: '' } : null,
         active: t.id === this.activeId,
@@ -201,7 +245,7 @@ class AppStore {
   }
 
   private restoreTabs() {
-    let list: { kind: TabKind; sessionId: string | null; quick: Session | null; active: boolean }[] = [];
+    let list: { kind: TabKind; shell?: string; sessionId: string | null; quick: Session | null; active: boolean }[] = [];
     try {
       list = JSON.parse(localStore.get('tabs') || '[]');
     } catch {
@@ -211,7 +255,8 @@ class AppStore {
     let activeTab: string | null = null;
     list.forEach((item) => {
       const before = this.tabs.length;
-      if (item.kind === 'local') this.openLocal();
+      // 셸 정보가 없는 예전 저장 목록은 지금의 기본 셸로 연다
+      if (item.kind === 'local') this.openLocal(typeof item.shell === 'string' ? item.shell : undefined);
       else if (item.sessionId) {
         const s = this.sessions.find((x) => x.id === item.sessionId);
         if (s) this.openSession(s, false);
@@ -370,12 +415,13 @@ class AppStore {
     if (tab) tab.title = this.uniqueTitle(base, id);
   }
 
-  private addTab(kind: TabKind, title: string, session: Session | null): Tab {
+  private addTab(kind: TabKind, title: string, session: Session | null, shell?: string): Tab {
     const tab: Tab = {
       id: `tab-${Date.now()}-${++tabSeq}`,
       kind,
       title: this.uniqueTitle(title),
       session,
+      shell,
       status: kind === 'local' ? 'connected' : 'connecting',
       excluded: false,
     };
@@ -401,8 +447,12 @@ class AppStore {
     localStore.set('recent', JSON.stringify(this.recent));
   }
 
-  openLocal(title = 'Local') {
-    this.addTab('local', title, null);
+  /** 로컬 터미널 열기. shellId가 없으면 설정의 기본 셸, 빈 문자열이면 OS 기본 셸.
+   *  제목은 셸 이름 (목록을 아직 못 읽었거나 모르는 셸이면 'Local' — 터미널이 시작될 때 이름으로 바꾼다) */
+  openLocal(shellId?: string) {
+    const shell = shellId ?? this.settings.default_shell ?? '';
+    const name = shell ? this.shells.find((s) => s.id === shell)?.name : undefined;
+    this.addTab('local', name ?? 'Local', null, shell);
   }
 
   /** 탭이 들고 있는 세션 복사본을 저장된 최신 값으로 바꾸고 돌려준다
@@ -425,7 +475,7 @@ class AppStore {
     const tab = this.tabs.find((t) => t.id === tabId);
     const s = this.refreshSession(tabId);
     if (s) this.openSession(s);
-    else if (tab?.kind === 'local') this.openLocal();
+    else if (tab?.kind === 'local') this.openLocal(tab.shell ?? '');
   }
 
   setStatus(tabId: string, status: Tab['status'], error?: string) {

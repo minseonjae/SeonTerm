@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app, type MenuItem } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { KIND_ICONS, type Tab } from '../lib/types';
+  import { KIND_ICONS, sessionAddr, type Tab } from '../lib/types';
   import TabList from './TabList.svelte';
 
   function menu(e: MouseEvent, tab: Tab) {
@@ -111,7 +111,7 @@
         role="tab"
         tabindex={tab.id === app.activeId || (!app.activeId && tab === app.tabs[0]) ? 0 : -1}
         aria-selected={tab.id === app.activeId}
-        title={tab.session ? `${tab.session.username ? tab.session.username + '@' : ''}${tab.session.host}:${tab.session.port}` : tab.title}
+        title={tab.session ? sessionAddr(tab.session) : tab.title}
         onclick={() => app.activate(tab.id)}
         onkeydown={(e) => onTabKey(e, tab)}
         onauxclick={(e) => onAux(e, tab)}
@@ -137,7 +137,15 @@
   {#if canLeft || canRight}
     <button class="nav icon-btn" disabled={!canRight} title={t('tabs.right')} onclick={() => scrollBy(1)}><i class="ti ti-chevron-right"></i></button>
   {/if}
-  <button class="add icon-btn" title={t('tb.localTip')} onclick={() => app.openLocal()}><i class="ti ti-plus"></i></button>
+  <button
+    class="add icon-btn"
+    title={t('tb.localTip')}
+    onclick={() => app.openLocal()}
+    oncontextmenu={(e) => {
+      e.preventDefault();
+      app.openShellMenu(e.clientX, e.clientY);
+    }}><i class="ti ti-plus"></i></button
+  >
   {#if app.tabs.length > 1}
     <button class="list icon-btn" class:on={!!listPos} title={t('tabs.all')} data-tablist-toggle onclick={openList}>
       <i class="ti ti-chevron-down"></i>{#if canLeft || canRight}<span class="n">{app.tabs.length}</span>{/if}

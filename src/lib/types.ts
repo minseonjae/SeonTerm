@@ -1,6 +1,6 @@
 // Rust 백엔드와 주고받는 데이터 형식 (src-tauri/src/session.rs 등과 맞춰야 함)
 
-export type SessionType = 'SSH' | 'SFTP' | 'VNC' | 'RDP';
+export type SessionType = 'SSH' | 'SFTP' | 'FTP' | 'S3' | 'VNC' | 'RDP';
 
 export interface Session {
   id: string;
@@ -26,6 +26,34 @@ export interface Session {
   jump_password?: string;
   /** 사이드바 즐겨찾기 */
   favorite?: boolean;
+  /** FTP 암호화: '' 또는 'none' = 암호화 안 함, 'explicit' = 명시적 FTPS(AUTH TLS), 'implicit' = 암묵적 FTPS */
+  ftp_security?: string;
+  /** FTP 액티브 모드 (기본은 패시브) */
+  ftp_active?: boolean;
+  /** S3 리전 (비우면 us-east-1). S3 세션은 username = Access Key ID, password = Secret Access Key */
+  s3_region?: string;
+  /** S3 호환 저장소 주소 (예: https://minio.example.com:9000). 비우면 AWS (https://s3.<리전>.amazonaws.com) */
+  s3_endpoint?: string;
+  /** 경로 방식 주소(https://호스트/버킷/키) 강제. 직접 입력한 주소는 기본으로 켠다 */
+  s3_path_style?: boolean;
+  /** 접속하면 바로 열 버킷 (선택, 버킷 목록 권한이 없는 키에 필요) */
+  s3_bucket?: string;
+  /** SSH 포트 포워딩 (접속할 때 -L / -R / -D 로 적용, 예전 세션에는 없을 수 있음) */
+  forwards?: PortForward[];
+}
+
+/** SSH 포트 포워딩 하나 (src-tauri/src/session.rs의 PortForward와 맞춤) */
+export interface PortForward {
+  /** 'L' = 로컬, 'R' = 원격, 'D' = 동적 SOCKS */
+  kind: 'L' | 'R' | 'D';
+  /** 묶을 주소 ('' = 기본값, 보통 localhost) */
+  bind: string;
+  /** 듣는 포트 */
+  port: number;
+  /** 목적지 호스트 (D는 '') */
+  dest_host: string;
+  /** 목적지 포트 (D는 0) */
+  dest_port: number;
 }
 
 export interface RdpOptions {
@@ -96,6 +124,8 @@ export interface AppSettings {
   mac_option_meta: boolean;
   /** SFTP 탭에서 왼쪽에 내 PC 파일 함께 보기 */
   sftp_local_pane: boolean;
+  /** 로컬 터미널 기본 셸 id (LocalShell.id). 빈 문자열이면 OS 기본 셸 */
+  default_shell: string;
 }
 
 export interface FileEntry {
@@ -136,8 +166,14 @@ export interface ShellInfo {
   name: string;
 }
 
-/** 탭(작업 창) 종류: SSH 세션 4종 + 로컬 셸 */
-export type TabKind = 'ssh' | 'local' | 'sftp' | 'vnc' | 'rdp';
+/** 이 PC에서 고를 수 있는 로컬 셸 (Rust shells::list_shells) */
+export interface LocalShell extends ShellInfo {
+  /** 설정·탭 복원에 저장하는 값 (예: 'pwsh', 'wsl:Ubuntu', 'default', '/bin/bash') */
+  id: string;
+}
+
+/** 탭(작업 창) 종류: 세션 6종 + 로컬 셸 */
+export type TabKind = 'ssh' | 'local' | 'sftp' | 'ftp' | 's3' | 'vnc' | 'rdp';
 
 export type TabStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
 
@@ -151,6 +187,8 @@ export interface Tab {
   error?: string;
   /** 동시 입력(Multi)에서 제외 */
   excluded: boolean;
+  /** 로컬 셸 탭이 실행하는 셸 id (빈 문자열·없음이면 OS 기본 셸) */
+  shell?: string;
 }
 
 export type Layout = 'single' | 'cols' | 'rows' | 'grid';
@@ -158,9 +196,14 @@ export type Layout = 'single' | 'cols' | 'rows' | 'grid';
 export const DEFAULT_PORTS: Record<SessionType, number> = {
   SSH: 22,
   SFTP: 22,
+  FTP: 21,
+  S3: 443,
   VNC: 5900,
   RDP: 3389,
 };
+
+/** 암묵적 FTPS 기본 포트 (암호화 방식을 바꿀 때 21 ↔ 990으로 따라 바꾼다) */
+export const FTPS_IMPLICIT_PORT = 990;
 
 export const DEFAULT_LOG_FORMAT = '{T}_{A}_{U}_{Y}-{M}-{D}_{H}-{m}-{s}';
 
@@ -185,6 +228,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   scrollback: 10000,
   mac_option_meta: false,
   sftp_local_pane: true,
+  default_shell: '',
 };
 
 export function kindOf(type: SessionType): TabKind {
@@ -196,11 +240,20 @@ export const KIND_ICONS: Record<TabKind, string> = {
   ssh: 'ti-terminal-2',
   local: 'ti-prompt',
   sftp: 'ti-folders',
+  ftp: 'ti-world-upload',
+  s3: 'ti-bucket',
   rdp: 'ti-device-desktop',
   vnc: 'ti-screen-share',
 };
 
 /** 세션 종류 고르기 버튼의 순서와 아이콘 (도구 모음·세션 창·일괄 생성 창에서 같이 쓴다) */
-export const SESSION_TYPES: readonly { type: SessionType; icon: string }[] = (['SSH', 'SFTP', 'RDP', 'VNC'] as const).map(
+export const SESSION_TYPES: readonly { type: SessionType; icon: string }[] = (['SSH', 'SFTP', 'FTP', 'S3', 'RDP', 'VNC'] as const).map(
   (type) => ({ type, icon: KIND_ICONS[kindOf(type)] }),
 );
+
+/** 화면에 보여 줄 접속 주소 (사용자@호스트:포트). S3는 Access Key를 드러내지 않고 저장소 주소만 보여 준다 */
+export function sessionAddr(s: Session, withPort = true): string {
+  if (s.session_type === 'S3') return s.s3_bucket ? `${s.host}/${s.s3_bucket}` : s.host;
+  const user = s.username ? s.username + '@' : '';
+  return withPort ? `${user}${s.host}:${s.port}` : `${user}${s.host}`;
+}

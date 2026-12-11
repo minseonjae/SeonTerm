@@ -42,6 +42,12 @@ sha2 = "0.11"
 arboard = { version = "3", default-features = false }
 x509-cert = "0.3"
 sspi = { version = "0.23", features = ["network_client"] }
+suppaftp = { version = "13.1", default-features = false, features = ["rustls-ring", "deprecated"] }
+# S3 (이미 다른 라이브러리를 따라 들어와 있는 버전을 그대로 씀)
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-manual-roots-no-provider"] }
+rustls-native-certs = "0.8"
+hmac = "0.13"
+quick-xml = "0.42"
 
 # 개발 빌드에서는 RDP 화면 처리·암호화처럼 무거운 라이브러리만 최적화 (전체를 최적화하면 재빌드가 매우 무거움)
 [profile.dev.package.ironrdp-graphics]

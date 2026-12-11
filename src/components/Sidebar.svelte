@@ -3,7 +3,7 @@
   import { IS_MAC } from '../lib/shortcuts';
   import { app, localStore, type MenuItem } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import type { Folder, Session } from '../lib/types';
+  import { sessionAddr, type Folder, type Session } from '../lib/types';
 
   let query = $state('');
   /** 검색어 (앞뒤 공백 제거, 소문자) — 비어 있으면 검색 안 함 */
@@ -643,7 +643,7 @@
     aria-selected={activeSid === s.id}
     tabindex={currentKey === `s:${s.id}` ? 0 : -1}
     data-key="s:{s.id}"
-    title="{s.username ? s.username + '@' : ''}{s.host}:{s.port}"
+    title={sessionAddr(s)}
     onpointerdown={(e) => pressRow(e, 'session', s.id)}
     onclick={(e) => clickSession(e, s)}
     ondblclick={() => app.openSession(s)}

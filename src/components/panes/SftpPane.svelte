@@ -16,6 +16,11 @@
   let { tab, visible }: { tab: Tab; visible: boolean } = $props();
   // svelte-ignore state_referenced_locally
   const id = tab.id; // 탭 id는 바뀌지 않음
+  // 이 화면은 SFTP·FTP·S3 탭이 같이 쓴다. 파일 작업 명령은 같고 접속만 다르다 (Rust가 세션 종류에 따라 나눠 처리)
+  // svelte-ignore state_referenced_locally
+  const isFtp = tab.kind === 'ftp'; // 탭 종류는 바뀌지 않음
+  // svelte-ignore state_referenced_locally
+  const isS3 = tab.kind === 's3';
 
   // ── 상태 ─────────────────────────────────────────────
   let path = $state('/');
@@ -81,13 +86,15 @@
   const running = $derived(transfers.filter((x) => x.status === 'running').length);
 
   // 저장된 사용자/비밀번호가 없으면 접속 전에 입력받는다
-  // svelte-ignore state_referenced_locally
-  // (키 파일로 접속하는 세션은 비밀번호가 없어도 바로 접속)
-  let creds = $state<{ user: string; pw: string } | null>(
-    tab.session?.username && (tab.session?.password || tab.session?.key_path)
-      ? { user: tab.session.username, pw: tab.session.password ?? '' }
-      : null,
-  );
+  // (키 파일로 접속하는 세션은 비밀번호가 없어도 바로 접속, FTP는 사용자를 비우면 anonymous로 바로 접속,
+  //  S3는 Access Key(사용자)와 Secret Key(비밀번호)가 둘 다 있어야 바로 접속)
+  function initialCreds(s = tab.session): { user: string; pw: string } | null {
+    if (!s) return null;
+    if (isS3) return s.username && s.password ? { user: s.username, pw: s.password } : null;
+    if (isFtp) return !s.username || s.password ? { user: s.username, pw: s.password ?? '' } : null;
+    return s.username && (s.password || s.key_path) ? { user: s.username, pw: s.password ?? '' } : null;
+  }
+  let creds = $state<{ user: string; pw: string } | null>(initialCreds());
 
   const join = (dir: string, name: string) => (dir.endsWith('/') ? dir + name : `${dir}/${name}`);
   const parent = (p: string) => {
@@ -104,11 +111,19 @@
 
   // ── 연결 ─────────────────────────────────────────────
   async function connect() {
-    const s = tab.session!;
+    // FTP·S3는 다시 연결할 때 세션 편집 내용(암호화 방식·리전·엔드포인트 등)을 반영한다
+    const s = isFtp || isS3 ? (app.refreshSession(id) ?? tab.session!) : tab.session!;
+    // 세션에 저장된 계정(또는 사용자 비움 = anonymous)이 있으면 고친 사용자·비밀번호도 반영한다
+    // (직접 입력해서 접속한 경우에는 저장된 값이 없으므로 입력한 값을 그대로 쓴다)
+    if (isFtp || isS3) creds = initialCreds(s) ?? creds;
     if (!creds) return;
     app.setStatus(id, 'connecting');
     try {
-      const home = await api.connectSftp(id, api.connectOpts(s, creds.user, creds.pw));
+      const home = isFtp
+        ? await api.connectFtp(id, api.ftpConnectOpts(s, creds.user, creds.pw))
+        : isS3
+          ? await api.connectS3(id, api.s3ConnectOpts(s, creds.user, creds.pw))
+          : await api.connectSftp(id, api.connectOpts(s, creds.user, creds.pw));
       // 접속하는 사이에 탭이 닫혔으면 방금 맺은 연결을 끊는다
       if (disposed) {
         api.disconnectSftp(id).catch(() => {});
@@ -127,8 +142,44 @@
         app.setStatus(id, 'error', t('hostkey.rejected'));
         return;
       }
+      // FTPS: 처음 보는 / 바뀐 서버 인증서 → 지문 확인 후 승인하면 다시 접속 (비밀번호는 승인 후에만 전송)
+      const cert = isFtp ? api.parseFtpCertError(e) : null;
+      if (cert) {
+        app.setStatus(id, 'error', t('hostkey.waiting'));
+        if ((await confirmFtpCert(cert)) && !disposed) return connect();
+        return;
+      }
       app.setStatus(id, 'error', String(e));
-      if (/auth/i.test(String(e)) && !tab.session?.password) creds = null;
+      // FTP 로그인 실패는 530 응답으로 온다 ("AUTH TLS" 미지원 오류를 로그인 실패로 보지 않게 auth는 빼고 본다)
+      // S3는 키가 없거나 틀리면 InvalidAccessKeyId / SignatureDoesNotMatch 오류가 온다
+      const authFail = isFtp
+        ? /\b530\b|login|password/i
+        : isS3
+          ? /InvalidAccessKeyId|SignatureDoesNotMatch|InvalidClientTokenId/i
+          : /auth/i;
+      if (authFail.test(String(e)) && !tab.session?.password) creds = null;
+    }
+  }
+
+  /** FTPS 서버 인증서 승인. true = 저장 완료(다시 접속하면 됨) */
+  /**
+   * FTPS 서버 인증서 승인. true = 저장 완료(다시 접속하면 됨)
+   * setStatus: 접속 중이면 거절·실패를 탭 상태로 보여 준다. 전송 중(제어 연결은 살아 있음)이면 false로 탭 상태를 건드리지 않는다
+   */
+  async function confirmFtpCert(c: { changed: boolean; host: string; port: number; fp: string }, setStatus = true): Promise<boolean> {
+    const msg = t(c.changed ? 'ftpcert.changed' : 'ftpcert.unknown', { host: `${c.host}:${c.port}`, fp: c.fp });
+    if (!(await app.confirm(msg, c.changed, t(c.changed ? 'hostkey.replace' : 'hostkey.trust')))) {
+      if (setStatus && !disposed) app.setStatus(id, 'error', t('hostkey.rejected'));
+      return false;
+    }
+    try {
+      await api.trustFtpCert(c.host, c.port, c.fp);
+      return true;
+    } catch (e) {
+      if (disposed) return false;
+      if (setStatus) app.setStatus(id, 'error', String(e));
+      else app.toast(String(e), 'error');
+      return false;
     }
   }
 
@@ -204,16 +255,30 @@
   async function runTransfer(x: Transfer, job: (overwrite: boolean) => Promise<api.TransferResult>, after?: () => unknown) {
     try {
       let r: api.TransferResult;
-      try {
-        r = await job(false);
-      } catch (e) {
-        const ex = api.parseExists(e);
-        if (!ex) throw e;
-        if (!(await app.confirm(t('sftp.overwrite', { n: ex.count, names: ex.names }), true, t('sftp.overwriteOk')))) {
-          x.status = 'cancelled';
-          return;
+      let overwrite = false;
+      for (;;) {
+        try {
+          r = await job(overwrite);
+          break;
+        } catch (e) {
+          // FTPS: 전송마다 새 연결을 맺으므로, 그 사이 서버 인증서가 바뀌면 여기서 처음 알게 된다
+          // → 접속할 때처럼 지문을 확인받고, 승인하면 같은 전송을 다시 시작한다
+          const cert = isFtp ? api.parseFtpCertError(e) : null;
+          if (cert) {
+            if (disposed) throw e;
+            if (await confirmFtpCert(cert, false)) continue;
+            x.status = 'failed';
+            x.error = t('hostkey.rejected');
+            return;
+          }
+          const ex = overwrite ? null : api.parseExists(e);
+          if (!ex) throw e;
+          if (!(await app.confirm(t('sftp.overwrite', { n: ex.count, names: ex.names }), true, t('sftp.overwriteOk')))) {
+            x.status = 'cancelled';
+            return;
+          }
+          overwrite = true;
         }
-        r = await job(true);
       }
       x.status = 'done';
       x.files_done = r.files;
@@ -283,7 +348,8 @@
 
   // ── 파일 작업 ─────────────────────────────────────────
   async function mkdir() {
-    const name = await app.prompt(t('sftp.folderName'), '');
+    // S3 맨 위("/")는 버킷 목록이므로 새 폴더 = 새 버킷
+    const name = await app.prompt(isS3 && path === '/' ? t('s3.bucketName') : t('sftp.folderName'), '');
     if (!name?.trim()) return;
     try {
       await api.sftpMkdir(id, join(path, name.trim()));
@@ -328,7 +394,11 @@
       await api.sftpChmod(id, f.path, mode);
       await load(path);
     } catch (e) {
-      fail(e);
+      // FTP 서버가 SITE CHMOD를 지원하지 않음 (Windows IIS 등)
+      if (api.isFtpNoChmod(e)) app.toast(t('ftp.noChmod'), 'error');
+      // S3에는 권한 개념이 없다 (목록의 권한이 비어 있어 메뉴도 숨기지만 혹시 오면 알려 준다)
+      else if (api.isS3NoChmod(e)) app.toast(t('s3.noChmod'), 'error');
+      else fail(e);
     }
   }
 
@@ -352,7 +422,9 @@
     if (!many) {
       menu.push({ label: t('menu.rename'), icon: 'ti-edit', action: () => rename(f) });
       // 링크의 권한(lrwxrwxrwx)은 의미가 없고, 바꾸면 링크 대상에 적용되므로 메뉴를 숨긴다
-      if (!f.permissions.startsWith('l')) menu.push({ label: t('sftp.chmod'), icon: 'ti-lock-cog', action: () => (chmodTarget = f) });
+      // 권한 정보가 없는 항목(FTP의 DOS 형식 LIST, UNIX.mode 없는 MLSD)은 현재 권한을 모르므로
+      // 000에서 시작해 기존 권한을 모두 지워 버리지 않게 메뉴를 숨긴다
+      if (!isS3 && f.permissions && !f.permissions.startsWith('l')) menu.push({ label: t('sftp.chmod'), icon: 'ti-lock-cog', action: () => (chmodTarget = f) });
     }
     menu.push({ label: many ? t('sftp.deleteN', { n: items.length }) : t('menu.delete'), icon: 'ti-trash', danger: true, action: () => remove(items) });
     app.openMenu(e, menu);
@@ -527,7 +599,7 @@
         <button class="icon-btn" class:on={split} title={split ? t('sftp.hideLocal') : t('sftp.showLocal')} onclick={toggleLocal}>
           <i class="ti ti-layout-sidebar-left"></i>
         </button>
-        {#if split}<span class="title"><i class="ti ti-server"></i>{t('sftp.remotePane')}</span>{/if}
+        {#if split}<span class="title"><i class="ti {isS3 ? 'ti-bucket' : 'ti-server'}"></i>{t('sftp.remotePane')}</span>{/if}
         <button class="icon-btn" title={t('sftp.up')} onclick={() => load(parent(path))} disabled={path === '/'}><i class="ti ti-arrow-up"></i></button>
         <button class="icon-btn" title={t('sftp.refresh')} onclick={() => load(path)}><i class="ti ti-refresh"></i></button>
         <div class="path">
@@ -556,7 +628,7 @@
         entries={visibleFiles}
         bind:selected
         showUp={path !== '/'}
-        showPerm
+        showPerm={!isS3}
         compact={split}
         showEmpty={!loading && tab.status === 'connected'}
         dropActive={drag?.over === 'remote'}

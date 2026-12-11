@@ -1,7 +1,7 @@
 // Rust(Tauri) 명령 호출을 한곳에 모은 래퍼
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { AppSettings, FileEntry, Folder, LocalEntry, MonitorData, RdpOptions, Session, ShellInfo } from './types';
+import type { AppSettings, FileEntry, Folder, LocalEntry, LocalShell, MonitorData, RdpOptions, Session, ShellInfo } from './types';
 
 // ── 세션 / 폴더 / 설정 ─────────────────────────────
 export const getSessions = () => invoke<Session[]>('get_sessions');
@@ -52,6 +52,11 @@ export const trustHostKey = (host: string, port: number, fingerprint: string) =>
 
 // ── 터미널 (로컬 셸 / 시스템 ssh) ─────────────────
 export const defaultShell = () => invoke<ShellInfo>('default_shell');
+/** 이 PC에 있는 로컬 셸 목록 (PowerShell·cmd·Git Bash·WSL 배포판 / $SHELL·/etc/shells) */
+// incomplete: WSL 조회가 시간 안에 끝나지 않아 WSL 항목이 빠졌을 수 있다
+export const listShells = () => invoke<{ shells: LocalShell[]; incomplete: boolean }>('list_shells');
+/** 저장된 셸 id 하나를 실행 정보로 바꾼다 (전체 목록을 기다리지 않는다). 없으면 null */
+export const resolveShell = (id: string) => invoke<LocalShell | null>('resolve_shell', { id });
 
 /** PTY 실행. 출력은 onOutput으로 원본 바이트 그대로 받는다 (Tauri Channel) */
 export function spawnPty(
@@ -87,6 +92,66 @@ export const onPtyExit = (sessionId: string, cb: () => void): Promise<UnlistenFn
 // ── SFTP ───────────────────────────────────────────
 /** 반환값: 시작 폴더(원격 홈 디렉터리) */
 export const connectSftp = (sessionId: string, opts: ConnectOpts) => invoke<string>('connect_sftp', { sessionId, opts });
+
+// ── FTP (파일 작업은 위의 sftp* 명령을 그대로 쓴다. Rust가 세션 종류에 따라 나눠 처리) ──
+/** Rust ftp_client::FtpConnectOpts */
+export interface FtpConnectOpts {
+  host: string;
+  port: number;
+  /** 비우면 anonymous */
+  username: string;
+  password: string;
+  /** '' / 'none' = 암호화 안 함, 'explicit' = AUTH TLS, 'implicit' = 암묵적 TLS */
+  security: string;
+  /** 액티브 모드 (기본은 패시브) */
+  active: boolean;
+}
+export function ftpConnectOpts(s: Session, username: string, password: string): FtpConnectOpts {
+  return { host: s.host, port: s.port, username, password, security: s.ftp_security ?? '', active: !!s.ftp_active };
+}
+/** 반환값: 시작 폴더 (서버의 현재 폴더) */
+export const connectFtp = (sessionId: string, opts: FtpConnectOpts) => invoke<string>('connect_ftp', { sessionId, opts });
+/** 사용자가 승인한 FTPS 서버 인증서 지문을 저장 (Rust가 받은 지문과 같을 때만) */
+export const trustFtpCert = (host: string, port: number, fingerprint: string) =>
+  invoke<void>('trust_ftp_cert', { host, port, fingerprint });
+/** FTPS 인증서 확인 오류: "FTPCERT_UNKNOWN|host|port|fingerprint" / "FTPCERT_CHANGED|..." */
+export function parseFtpCertError(e: unknown): { changed: boolean; host: string; port: number; fp: string } | null {
+  const m = String(e).match(/FTPCERT_(UNKNOWN|CHANGED)\|([^|]+)\|(\d+)\|([0-9A-Fa-f:]+)/);
+  return m ? { changed: m[1] === 'CHANGED', host: m[2], port: Number(m[3]), fp: m[4] } : null;
+}
+/** 서버가 SITE CHMOD를 지원하지 않음 */
+export const isFtpNoChmod = (e: unknown) => String(e).includes('FTP_NO_CHMOD');
+
+// ── S3 (파일 작업은 위의 sftp* 명령을 그대로 쓴다. Rust가 세션 종류에 따라 나눠 처리) ──
+/** Rust S3ConnectOpts */
+export interface S3ConnectOpts {
+  access_key: string;
+  secret_key: string;
+  /** 비우면 us-east-1 */
+  region: string;
+  /** 비우면 AWS, 아니면 전체 주소 (https://minio.example.com:9000) */
+  endpoint: string;
+  /** 경로 방식 주소 강제 */
+  path_style: boolean;
+  /** 시작 버킷 (비우면 버킷 목록) */
+  bucket: string;
+}
+export function s3ConnectOpts(s: Session, accessKey: string, secretKey: string): S3ConnectOpts {
+  return {
+    access_key: accessKey,
+    // 붙여 넣을 때 딸려 오는 앞뒤 공백·줄바꿈 제거 (S3 Secret Key에는 공백이 없다)
+    secret_key: secretKey.trim(),
+    region: (s.s3_region ?? '').trim(),
+    endpoint: (s.s3_endpoint ?? '').trim(),
+    path_style: !!s.s3_path_style,
+    bucket: (s.s3_bucket ?? '').trim(),
+  };
+}
+/** 반환값: 시작 경로 ("/" = 버킷 목록, "/버킷/") */
+export const connectS3 = (sessionId: string, opts: S3ConnectOpts) => invoke<string>('connect_s3', { sessionId, opts });
+/** S3에는 권한(chmod) 개념이 없음 */
+export const isS3NoChmod = (e: unknown) => String(e).includes('S3_NO_CHMOD');
+
 export interface SftpProgress {
   session_id: string;
   transfer_id: string;

@@ -9,6 +9,8 @@
 
   let draft = $state<AppSettings>({ ...app.settings, shortcuts: { ...(app.settings.shortcuts ?? {}) } });
   let error = $state('');
+  // 셸 목록이 아직 덜 찼으면(WSL 조회 지연) 다시 읽는다
+  app.loadShells();
 
   // ── 단축키 ──
   const table = $derived(effectiveShortcuts(draft.shortcuts));
@@ -162,6 +164,18 @@
         reset: shortcutLabel('zoomReset', draft.shortcuts),
       })}
     </small>
+    <label>
+      <span>{t('set.defaultShell')}</span>
+      <select bind:value={draft.default_shell}>
+        <option value="">{t('shell.auto')}</option>
+        {#each app.shells as sh (sh.id)}<option value={sh.id}>{app.shellLabel(sh)}</option>{/each}
+        <!-- 저장된 셸이 지금은 없으면(지운 WSL 배포판 등) 그대로 보이게 -->
+        {#if draft.default_shell && !app.shells.some((sh) => sh.id === draft.default_shell)}
+          <option value={draft.default_shell}>{draft.default_shell}</option>
+        {/if}
+      </select>
+    </label>
+    <small>{t('set.defaultShellHelp')}</small>
     <label class="scroll">
       <span>{t('set.scrollback')}</span>
       <input type="number" min="0" step="1000" bind:value={draft.scrollback} />

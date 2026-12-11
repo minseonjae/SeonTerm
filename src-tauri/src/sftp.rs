@@ -3,6 +3,8 @@
 //! - 접속은 ssh_client::connect (호환 알고리즘·keyboard-interactive·타임아웃·keepalive)
 //! - 세션은 Arc로 꺼내 쓰고 전역 잠금은 바로 푼다 → 큰 파일 전송 중에도 다른 탭이 멈추지 않음
 //! - 업로드/다운로드는 조각 단위로 스트리밍하고 `sftp-progress` 이벤트로 진행률을 보낸다
+//! - FTP 세션(connect_ftp로 연결)도 같은 명령을 쓴다: 세션 id로 FTP 연결이 있으면 ftp 모듈로 넘긴다
+//! - S3 세션(connect_s3로 연결)도 마찬가지로 세션 id로 S3 연결이 있으면 s3 모듈로 넘긴다
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -43,23 +45,23 @@ pub struct FileEntry {
 }
 
 #[derive(Clone, Serialize)]
-struct Progress {
+pub(crate) struct Progress {
     session_id: String,
     transfer_id: String,
     /// 지금 전송 중인 파일 이름
-    name: String,
+    pub(crate) name: String,
     /// 전체 바이트 기준 진행
-    done: u64,
+    pub(crate) done: u64,
     total: u64,
-    files_done: usize,
+    pub(crate) files_done: usize,
     files_total: usize,
     upload: bool,
 }
 
-const CHUNK: usize = 64 * 1024;
+pub(crate) const CHUNK: usize = 64 * 1024;
 
 /// 연결이 끊겼을 때 프런트가 알아볼 수 있도록 붙이는 접두어
-const LOST: &str = "SFTP_DISCONNECTED: ";
+pub(crate) const LOST: &str = "SFTP_DISCONNECTED: ";
 
 async fn session(state: &tauri::State<'_, AppState>, id: &str) -> Result<Arc<SftpSession>, String> {
     let manager = state.sftp_manager.lock().await;
@@ -81,7 +83,7 @@ fn err(context: &str, e: impl std::fmt::Display) -> String {
     }
 }
 
-fn join(dir: &str, name: &str) -> String {
+pub(crate) fn join(dir: &str, name: &str) -> String {
     if dir.ends_with('/') {
         format!("{}{}", dir, name)
     } else {
@@ -119,30 +121,41 @@ pub async fn connect_sftp(
         SftpConnection { session: Arc::new(sftp), _conn: conn },
     );
 
-    // SFTP 작업 로그 (설정에서 켠 경우)
-    let settings = state.session_store.lock().await.get_settings();
-    if settings.enable_sftp_log {
-        let log_sess = crate::session::Session {
-            id: session_id.clone(),
-            name: host.clone(),
-            session_type: crate::session::SessionType::SFTP,
-            host: host.clone(),
-            port,
-            username: username.clone(),
-            ..Default::default()
-        };
-        let mut lm = state.ssh_log_manager.lock().await;
-        match lm.start_log(&session_id, &log_sess, &settings) {
-            Ok(()) => lm.enable_writing(&session_id),
-            Err(e) => lm.report_error(&e),
-        }
-    }
+    start_file_log(&state, &session_id, &host, port, &username, crate::session::SessionType::SFTP).await;
     log(&state, &session_id, &format!("CONNECT {}@{}:{} (home {})", username, host, port, home)).await;
     Ok(home)
 }
 
+/// SFTP·FTP 작업 로그를 연다 (설정에서 켠 경우)
+pub(crate) async fn start_file_log(
+    state: &tauri::State<'_, AppState>,
+    session_id: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    session_type: crate::session::SessionType,
+) {
+    let settings = state.session_store.lock().await.get_settings();
+    if settings.enable_sftp_log {
+        let log_sess = crate::session::Session {
+            id: session_id.to_string(),
+            name: host.to_string(),
+            session_type,
+            host: host.to_string(),
+            port,
+            username: username.to_string(),
+            ..Default::default()
+        };
+        let mut lm = state.ssh_log_manager.lock().await;
+        match lm.start_log(session_id, &log_sess, &settings) {
+            Ok(()) => lm.enable_writing(session_id),
+            Err(e) => lm.report_error(&e),
+        }
+    }
+}
+
 /// SFTP 작업 한 줄 기록 (로그가 꺼져 있으면 아무것도 안 함)
-async fn log(state: &tauri::State<'_, AppState>, id: &str, msg: &str) {
+pub(crate) async fn log(state: &tauri::State<'_, AppState>, id: &str, msg: &str) {
     let mut lm = state.ssh_log_manager.lock().await;
     if lm.is_logging(id) {
         let line = format!("[{}] {}\n", crate::ssh_logger::SshLogManager::timestamp(), msg);
@@ -151,7 +164,7 @@ async fn log(state: &tauri::State<'_, AppState>, id: &str, msg: &str) {
 }
 
 /// 작업 결과를 기록하고 그대로 돌려준다
-async fn log_result<T>(state: &tauri::State<'_, AppState>, id: &str, what: String, r: Result<T, String>) -> Result<T, String> {
+pub(crate) async fn log_result<T>(state: &tauri::State<'_, AppState>, id: &str, what: String, r: Result<T, String>) -> Result<T, String> {
     match &r {
         Ok(_) => log(state, id, &format!("{} - OK", what)).await,
         Err(e) => log(state, id, &format!("{} - FAILED: {}", what, e)).await,
@@ -161,6 +174,12 @@ async fn log_result<T>(state: &tauri::State<'_, AppState>, id: &str, what: Strin
 
 #[tauri::command]
 pub async fn sftp_list_dir(state: tauri::State<'_, AppState>, session_id: String, path: String) -> Result<Vec<FileEntry>, String> {
+    if let Some(c) = state.ftp_manager.get(&session_id) {
+        return crate::ftp::list_dir(c, path).await;
+    }
+    if let Some(c) = state.s3_manager.get(&session_id) {
+        return crate::s3::list_dir(c, path).await;
+    }
     let sftp = session(&state, &session_id).await?;
     let entries = sftp.read_dir(&path).await.map_err(|e| err("Failed to list directory", e))?;
 
@@ -196,12 +215,12 @@ pub async fn sftp_list_dir(state: tauri::State<'_, AppState>, session_id: String
 // ─── 전송 (여러 파일·폴더, 진행률, 취소) ─────────────────────────────────────
 
 /// 취소 요청된 전송 id 목록
-fn cancel_set() -> &'static std::sync::Mutex<HashSet<String>> {
+pub(crate) fn cancel_set() -> &'static std::sync::Mutex<HashSet<String>> {
     static SET: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
     SET.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
 }
 
-fn is_cancelled(transfer_id: &str) -> bool {
+pub(crate) fn is_cancelled(transfer_id: &str) -> bool {
     cancel_set().lock().map(|s| s.contains(transfer_id)).unwrap_or(false)
 }
 
@@ -213,7 +232,7 @@ pub fn sftp_cancel(transfer_id: String) {
     }
 }
 
-const CANCELLED: &str = "CANCELLED";
+pub(crate) const CANCELLED: &str = "CANCELLED";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RemoteItem {
@@ -232,20 +251,20 @@ pub struct TransferResult {
 /// 덮어쓸 파일이 있어서 전송하지 않았음을 알리는 오류 접두어: "SFTP_EXISTS|개수|이름1, 이름2..."
 const EXISTS: &str = "SFTP_EXISTS";
 
-fn exists_error(names: &[String]) -> String {
+pub(crate) fn exists_error(names: &[String]) -> String {
     let shown: Vec<&str> = names.iter().take(5).map(|s| s.as_str()).collect();
     format!("{}|{}|{}", EXISTS, names.len(), shown.join(", "))
 }
 
 /// 진행률 이벤트 보내기 (150ms 간격)
-struct Tracker<'a> {
+pub(crate) struct Tracker<'a> {
     app: &'a tauri::AppHandle,
-    p: Progress,
+    pub(crate) p: Progress,
     last: Instant,
 }
 
 impl<'a> Tracker<'a> {
-    fn new(app: &'a tauri::AppHandle, session_id: &str, transfer_id: &str, upload: bool, total: u64, files_total: usize) -> Self {
+    pub(crate) fn new(app: &'a tauri::AppHandle, session_id: &str, transfer_id: &str, upload: bool, total: u64, files_total: usize) -> Self {
         Self {
             app,
             p: Progress {
@@ -261,7 +280,7 @@ impl<'a> Tracker<'a> {
             last: Instant::now() - Duration::from_secs(1),
         }
     }
-    fn emit(&mut self, force: bool) {
+    pub(crate) fn emit(&mut self, force: bool) {
         if force || self.last.elapsed() > Duration::from_millis(150) {
             self.last = Instant::now();
             let _ = self.app.emit("sftp-progress", self.p.clone());
@@ -271,7 +290,7 @@ impl<'a> Tracker<'a> {
 
 /// 서버가 알려 준 파일 이름을 로컬 경로 조각으로 써도 되는지 확인한다.
 /// 악성 서버가 "../../.zshrc"나 "a\\..\\b" 같은 이름을 주면 받기 폴더 밖에 파일이 써질 수 있으므로 거부한다.
-fn safe_local_name(name: &str) -> Result<&str, String> {
+pub(crate) fn safe_local_name(name: &str) -> Result<&str, String> {
     let bad = name.is_empty()
         || name == "."
         || name == ".."
@@ -409,6 +428,12 @@ pub async fn sftp_download(
     local_file: Option<String>,
     overwrite: Option<bool>,
 ) -> Result<TransferResult, String> {
+    if let Some(c) = state.ftp_manager.get(&session_id) {
+        return crate::ftp::download(app, c, session_id, transfer_id, items, local_dir, local_file, overwrite).await;
+    }
+    if let Some(c) = state.s3_manager.get(&session_id) {
+        return crate::s3::download(app, &state, c, session_id, transfer_id, items, local_dir, local_file, overwrite).await;
+    }
     let sftp = session(&state, &session_id).await?;
 
     // 1) 받을 파일 목록 만들기
@@ -472,29 +497,20 @@ pub async fn sftp_download(
     result.map(|_| TransferResult { files: t.p.files_done, bytes: t.p.done, skipped })
 }
 
-/// 로컬 파일·폴더들을 원격 폴더(remote_dir)로 올린다 (폴더는 통째로)
-#[tauri::command]
-pub async fn sftp_upload(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-    session_id: String,
-    transfer_id: String,
-    local_paths: Vec<String>,
-    remote_dir: String,
-    overwrite: Option<bool>,
-) -> Result<TransferResult, String> {
-    let sftp = session(&state, &session_id).await?;
-
-    // 1) 올릴 파일 목록 만들기 (폴더는 안쪽까지)
+/// 올릴 로컬 파일 목록: (로컬 경로, 원격 경로, 크기), 만들 원격 폴더, 건너뛴 수 (SFTP·FTP 공용)
+pub(crate) fn collect_upload(
+    local_paths: &[String],
+    remote_dir: &str,
+) -> Result<(Vec<(std::path::PathBuf, String, u64)>, Vec<String>, usize), String> {
     let mut skipped = 0;
     let mut jobs: Vec<(std::path::PathBuf, String, u64)> = Vec::new();
     let mut make_dirs: Vec<String> = Vec::new();
-    for lp in &local_paths {
+    for lp in local_paths {
         let p = std::path::PathBuf::from(lp);
         let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "upload".into());
         let meta = std::fs::metadata(&p).map_err(|e| format!("Cannot read {}: {}", lp, e))?;
         if meta.is_dir() {
-            let base = join(&remote_dir, &name);
+            let base = join(remote_dir, &name);
             make_dirs.push(base.clone());
             // 링크를 따라가므로 같은 폴더를 다시 도는 순환을 막는다
             let mut seen = HashSet::new();
@@ -528,9 +544,33 @@ pub async fn sftp_upload(
                 }
             }
         } else {
-            jobs.push((p, join(&remote_dir, &name), meta.len()));
+            jobs.push((p, join(remote_dir, &name), meta.len()));
         }
     }
+    Ok((jobs, make_dirs, skipped))
+}
+
+/// 로컬 파일·폴더들을 원격 폴더(remote_dir)로 올린다 (폴더는 통째로)
+#[tauri::command]
+pub async fn sftp_upload(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    transfer_id: String,
+    local_paths: Vec<String>,
+    remote_dir: String,
+    overwrite: Option<bool>,
+) -> Result<TransferResult, String> {
+    if let Some(c) = state.ftp_manager.get(&session_id) {
+        return crate::ftp::upload(app, c, session_id, transfer_id, local_paths, remote_dir, overwrite).await;
+    }
+    if let Some(c) = state.s3_manager.get(&session_id) {
+        return crate::s3::upload(app, &state, c, session_id, transfer_id, local_paths, remote_dir, overwrite).await;
+    }
+    let sftp = session(&state, &session_id).await?;
+
+    // 1) 올릴 파일 목록 만들기 (폴더는 안쪽까지)
+    let (jobs, make_dirs, skipped) = collect_upload(&local_paths, &remote_dir)?;
     // 같은 이름의 원격 파일이 있으면 먼저 묻는다 (폴더마다 목록을 한 번씩만 읽음)
     if !overwrite.unwrap_or(false) {
         let mut listed: HashMap<String, HashSet<String>> = HashMap::new();
@@ -582,6 +622,14 @@ pub async fn sftp_upload(
 /// 삭제. 폴더는 안의 내용까지 모두 지운다.
 #[tauri::command]
 pub async fn sftp_delete(state: tauri::State<'_, AppState>, session_id: String, path: String, is_dir: bool) -> Result<(), String> {
+    if let Some(c) = state.ftp_manager.get(&session_id) {
+        let r = crate::ftp::delete(c, path.clone(), is_dir).await;
+        return log_result(&state, &session_id, format!("DELETE {}", path), r).await;
+    }
+    if let Some(c) = state.s3_manager.get(&session_id) {
+        let r = crate::s3::delete(c, path.clone(), is_dir).await;
+        return log_result(&state, &session_id, format!("DELETE {}", path), r).await;
+    }
     let sftp = session(&state, &session_id).await?;
     let r: Result<(), String> = async {
         // 폴더를 가리키는 링크는 목록에 폴더로 보이지만, 링크만 지워야 한다 (대상 내용은 건드리지 않음)
@@ -608,6 +656,14 @@ pub async fn sftp_delete(state: tauri::State<'_, AppState>, session_id: String, 
 
 #[tauri::command]
 pub async fn sftp_mkdir(state: tauri::State<'_, AppState>, session_id: String, path: String) -> Result<(), String> {
+    if let Some(c) = state.ftp_manager.get(&session_id) {
+        let r = crate::ftp::mkdir(c, path.clone()).await;
+        return log_result(&state, &session_id, format!("MKDIR {}", path), r).await;
+    }
+    if let Some(c) = state.s3_manager.get(&session_id) {
+        let r = crate::s3::mkdir(c, path.clone()).await;
+        return log_result(&state, &session_id, format!("MKDIR {}", path), r).await;
+    }
     let sftp = session(&state, &session_id).await?;
     let r = sftp.create_dir(&path).await.map_err(|e| err("Failed to create folder", e));
     log_result(&state, &session_id, format!("MKDIR {}", path), r).await
@@ -615,6 +671,14 @@ pub async fn sftp_mkdir(state: tauri::State<'_, AppState>, session_id: String, p
 
 #[tauri::command]
 pub async fn sftp_rename(state: tauri::State<'_, AppState>, session_id: String, old_path: String, new_path: String) -> Result<(), String> {
+    if let Some(c) = state.ftp_manager.get(&session_id) {
+        let r = crate::ftp::rename(c, old_path.clone(), new_path.clone()).await;
+        return log_result(&state, &session_id, format!("RENAME {} -> {}", old_path, new_path), r).await;
+    }
+    if let Some(c) = state.s3_manager.get(&session_id) {
+        let r = crate::s3::rename(c, old_path.clone(), new_path.clone()).await;
+        return log_result(&state, &session_id, format!("RENAME {} -> {}", old_path, new_path), r).await;
+    }
     let sftp = session(&state, &session_id).await?;
     let r = sftp.rename(&old_path, &new_path).await.map_err(|e| err("Failed to rename", e));
     log_result(&state, &session_id, format!("RENAME {} -> {}", old_path, new_path), r).await
@@ -623,6 +687,14 @@ pub async fn sftp_rename(state: tauri::State<'_, AppState>, session_id: String, 
 /// 권한 변경 (mode 예: 0o755)
 #[tauri::command]
 pub async fn sftp_chmod(state: tauri::State<'_, AppState>, session_id: String, path: String, mode: u32) -> Result<(), String> {
+    if let Some(c) = state.ftp_manager.get(&session_id) {
+        let r = crate::ftp::chmod(c, path.clone(), mode & 0o7777).await;
+        return log_result(&state, &session_id, format!("CHMOD {:o} {}", mode & 0o7777, path), r).await;
+    }
+    if state.s3_manager.get(&session_id).is_some() {
+        let r = crate::s3::chmod();
+        return log_result(&state, &session_id, format!("CHMOD {:o} {}", mode & 0o7777, path), r).await;
+    }
     let sftp = session(&state, &session_id).await?;
     let mut attrs = russh_sftp::protocol::FileAttributes::empty();
     attrs.permissions = Some(mode & 0o7777);
@@ -632,6 +704,14 @@ pub async fn sftp_chmod(state: tauri::State<'_, AppState>, session_id: String, p
 
 #[tauri::command]
 pub async fn disconnect_sftp(state: tauri::State<'_, AppState>, session_id: String) -> Result<(), String> {
+    if let Some(c) = state.ftp_manager.remove(&session_id) {
+        // QUIT은 서버가 응답하지 않으면 시간이 걸리므로 기다리지 않는다
+        tokio::task::spawn_blocking(move || c.close());
+        log(&state, &session_id, "DISCONNECT").await;
+    }
+    if state.s3_manager.remove(&session_id).is_some() {
+        log(&state, &session_id, "DISCONNECT").await;
+    }
     let conn = state.sftp_manager.lock().await.connections.remove(&session_id);
     if let Some(conn) = conn {
         let _ = conn.session.close().await;
@@ -642,12 +722,12 @@ pub async fn disconnect_sftp(state: tauri::State<'_, AppState>, session_id: Stri
 }
 
 /// 유닉스 시간 → 이 PC 시간대의 "YYYY-MM-DD HH:MM"
-fn format_time(secs: i64) -> String {
+pub(crate) fn format_time(secs: i64) -> String {
     let (y, m, d, h, min, _) = crate::ssh_logger::local_parts(secs);
     format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, h, min)
 }
 
-fn format_permissions(mode: u32) -> String {
+pub(crate) fn format_permissions(mode: u32) -> String {
     let kind = match mode & 0o170000 {
         0o040000 => 'd',
         0o120000 => 'l',

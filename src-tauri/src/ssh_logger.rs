@@ -55,7 +55,12 @@ impl SshLogManager {
         session: &crate::session::Session,
         settings: &crate::session::AppSettings,
     ) -> Result<(), String> {
-        let dir = if session.session_type == crate::session::SessionType::SFTP {
+        // 파일 전송(SFTP·FTP·S3) 로그는 SFTP 로그 설정을 쓴다
+        let file_log = matches!(
+            session.session_type,
+            crate::session::SessionType::SFTP | crate::session::SessionType::FTP | crate::session::SessionType::S3
+        );
+        let dir = if file_log {
             if settings.sftp_log_directory.trim().is_empty() {
                 self.log_directory.clone()
             } else {
@@ -75,7 +80,7 @@ impl SshLogManager {
         let (y, m, d, h, min, s) = local_now();
 
         let type_str = format!("{:?}", session.session_type);
-        let mut filename_tmpl = if session.session_type == crate::session::SessionType::SFTP {
+        let mut filename_tmpl = if file_log {
             settings.sftp_log_filename_format.clone()
         } else {
             settings.ssh_log_filename_format.clone()
@@ -324,6 +329,11 @@ pub fn local_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     (y, m as u32, d as u32, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+}
+
+/// 이 PC의 UTC 기준 시차(초)
+pub fn utc_offset_secs() -> i64 {
+    i64::from(UTC_OFFSET_MIN.load(Ordering::Relaxed)) * 60
 }
 
 /// 지금 시각 (이 PC 시간대)

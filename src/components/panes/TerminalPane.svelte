@@ -14,6 +14,7 @@
   import { t } from '../../lib/i18n';
   import * as api from '../../lib/api';
   import type { Tab } from '../../lib/types';
+  import { cleanHost, describeForward, forwardArgs, isSafeHost, isSafeUser, validForwards } from '../../lib/forward';
 
   let { tab, visible }: { tab: Tab; visible: boolean } = $props();
 
@@ -217,7 +218,12 @@
   // ── 시작 ──────────────────────────────────────────
   async function startLocal() {
     try {
-      const shell = await api.defaultShell();
+      // 탭이 고른 셸을 찾고, 없으면(빈 값·지워진 셸) 기존 OS 기본 셸.
+      // 전체 목록(WSL 조회 포함)을 기다리지 않고 id 하나만 확인한다
+      const chosen = tab.shell ? await api.resolveShell(tab.shell).catch(() => null) : null;
+      // 고른 셸을 찾지 못해 기본 셸로 대신 열면 알린다
+      if (tab.shell && !chosen) term.write(`\x1b[33m${t('shell.notFound', { id: tab.shell })}\x1b[0m\r\n`);
+      const shell = chosen ?? (await api.defaultShell());
       await api.spawnPty({ sessionId: id, command: shell.command, args: shell.args, rows: term.rows, cols: term.cols }, onOutput);
       if (disposed) {
         api.closePty(id).catch(() => {});
@@ -274,12 +280,14 @@
     enterCount = 0;
     app.setStatus(id, 'connecting');
     // '-'로 시작하는 값은 ssh가 옵션(-oProxyCommand=… 등)으로 읽어 로컬 명령이 실행될 수 있으므로 거부한다.
-    // 점프 호스트는 OpenSSH가 셸 명령(ProxyCommand) 안에 그대로 넣으므로 "a,b" 각 항목을 허용 문자로만 제한한다.
-    // (불러온 세션 파일에 이런 값이 들어 있어도 안전하도록)
+    // 점프 호스트(-J)나 ~/.ssh/config의 ProxyCommand는 OpenSSH가 호스트(%h)·사용자(%r)를 셸 명령에 그대로 넣어 실행한다.
+    // OpenSSH 9.6 미만(Windows 10 기본 ssh 등)은 이를 막지 않으므로 호스트·사용자·점프 호스트 "a,b" 각 항목을 허용 문자로만 제한한다.
+    // 점프 호스트의 %는 IPv6 범위 표시([fe80::1%eth0])에서만 쓸 수 있다. (불러온 세션 파일에 이런 값이 들어 있어도 안전하도록)
     const dest = s.host.trim();
     const jump = s.jump_host?.trim() ?? '';
-    const badJump = jump !== '' && jump.split(',').some((j) => !/^[A-Za-z0-9._@:\[\]%-]+$/.test(j.trim()) || j.trim().startsWith('-'));
-    if (username.startsWith('-') || dest.startsWith('-') || badJump) {
+    const jumpItem = /^(?:[A-Za-z0-9._-]+@)?(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?\])(?::\d+)?$/;
+    const badJump = jump !== '' && jump.split(',').some((j) => !jumpItem.test(j.trim()) || j.trim().startsWith('-'));
+    if (!isSafeUser(username) || !isSafeHost(cleanHost(dest)) || badJump) {
       mode = 'ended';
       app.setStatus(id, 'error', t('term.badTarget'));
       term.write(`\x1b[31m${t('term.badTarget')}\x1b[0m\r\n`);
@@ -289,6 +297,10 @@
     // 개인 키 파일 / 점프 호스트(Bastion)
     if (s.key_path?.trim()) args.push('-i', s.key_path.trim(), '-o', 'IdentitiesOnly=yes');
     if (jump) args.push('-J', jump);
+    // 포트 포워딩 (-L / -R / -D). 불러온 세션 파일에 잘못된 값이 있으면 그 줄만 건너뛴다.
+    // ExitOnForwardFailure는 쓰지 않는다: 포트가 이미 쓰이고 있어도 접속은 유지되고 ssh가 경고만 찍는다.
+    const { valid: forwards, skipped } = validForwards(s.forwards);
+    for (const f of forwards) args.push(...forwardArgs(f));
     if (s.tmux) {
       // 서버의 tmux 세션에 붙는다 (없으면 만든다). tmux가 설치돼 있지 않으면 일반 셸로.
       const name = (s.tmux_session || 'seonterm').replace(/[^A-Za-z0-9_.-]/g, '_');
@@ -317,6 +329,9 @@
         api.closePty(id).catch(() => {});
         return;
       }
+      // 적용한 포트 포워딩을 흐린 글씨로 한 줄 알려 준다
+      if (skipped) term.write(`\x1b[33m${t('fwd.skipped', { n: skipped })}\x1b[0m\r\n`);
+      if (forwards.length) term.write(`\x1b[90m${t('fwd.active', { list: forwards.map(describeForward).join(', ') })}\x1b[0m\r\n`);
       // "연결됨" 표시와 서버 모니터링은 로그인이 끝난 뒤 enableLog()에서 한다
     } catch (e) {
       if (disposed) return;

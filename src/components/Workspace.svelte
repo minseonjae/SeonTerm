@@ -1,10 +1,11 @@
 <script lang="ts">
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
+  import { sessionAddr } from '../lib/types';
   import TerminalPane from './panes/TerminalPane.svelte';
   import Welcome from './Welcome.svelte';
 
-  // SFTP·VNC·RDP 화면은 실제로 열 때 불러온다 (앱 시작을 가볍게, noVNC 등은 필요할 때만 로드)
+  // SFTP(FTP 포함)·VNC·RDP 화면은 실제로 열 때 불러온다 (앱 시작을 가볍게, noVNC 등은 필요할 때만 로드)
   const SftpPane = () => import('./panes/SftpPane.svelte');
   const VncPane = () => import('./panes/VncPane.svelte');
   const RdpPane = () => import('./panes/RdpPane.svelte');
@@ -44,7 +45,7 @@
         <div class="pane-head">
           <span class="dot {tab.status}"></span>
           <span class="title">{tab.title}</span>
-          {#if tab.session}<span class="host">{tab.session.username ? tab.session.username + '@' : ''}{tab.session.host}</span>{/if}
+          {#if tab.session}<span class="host">{sessionAddr(tab.session, false)}</span>{/if}
           <span class="grow"></span>
           {#if app.broadcast && (tab.kind === 'ssh' || tab.kind === 'local')}
             <button
@@ -62,7 +63,7 @@
       <div class="pane-body">
         {#if tab.kind === 'ssh' || tab.kind === 'local'}
           <TerminalPane {tab} visible={idx !== -1} />
-        {:else if tab.kind === 'sftp'}
+        {:else if tab.kind === 'sftp' || tab.kind === 'ftp' || tab.kind === 's3'}
           {#await SftpPane() then m}<m.default {tab} visible={idx !== -1} />{/await}
         {:else if tab.kind === 'vnc'}
           {#await VncPane() then m}<m.default {tab} visible={idx !== -1} />{/await}

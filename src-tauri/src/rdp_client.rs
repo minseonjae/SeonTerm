@@ -977,63 +977,16 @@ type TlsStream = rustls::StreamOwned<
 >;
 
 // ─── 서버 인증서 고정 (처음 접속 시 사용자 승인, 이후 바뀌면 경고) ───────────────
-
-fn cert_store_path() -> std::path::PathBuf {
-    crate::session::app_config_dir().join("rdp_known_hosts.json")
-}
-
-fn load_certs() -> std::collections::HashMap<String, String> {
-    std::fs::read_to_string(cert_store_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-/// 승인 대기 중인 인증서 지문 ("host:port" → 지문)
-fn pending_certs() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
-    static P: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
-    P.get_or_init(Default::default)
-}
-
-/// SHA-256 지문 "AB:CD:..."
-fn cert_fingerprint(der: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(der).iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(":")
-}
+// 저장·비교·승인 대기와 TLS 서명 검증은 cert_pin 모듈에 있다 (FTPS와 공용, 저장 파일은 따로)
 
 fn check_cert(host: &str, port: u16, der: &[u8]) -> Result<(), String> {
-    let id = format!("{}:{}", host, port);
-    let fp = cert_fingerprint(der);
-    match load_certs().get(&id) {
-        Some(known) if *known == fp => Ok(()),
-        Some(_) => {
-            pending_certs().lock().unwrap().insert(id, fp.clone());
-            Err(format!("RDPCERT_CHANGED|{}|{}|{}", host, port, fp))
-        }
-        None => {
-            pending_certs().lock().unwrap().insert(id, fp.clone());
-            Err(format!("RDPCERT_UNKNOWN|{}|{}|{}", host, port, fp))
-        }
-    }
+    crate::cert_pin::check(crate::cert_pin::PinKind::Rdp, host, port, &crate::cert_pin::fingerprint(der))
 }
 
 /// 사용자가 확인한 RDP 서버 인증서를 저장
 #[tauri::command]
 pub fn trust_rdp_cert(host: String, port: u16, fingerprint: String) -> Result<(), String> {
-    let id = format!("{}:{}", host, port);
-    // 사용자가 본 지문과 지금 대기 중인 지문이 같을 때만 저장 (그사이 다른 접속이 바꿔 놓았으면 거부)
-    let fp = {
-        let mut pending = pending_certs().lock().unwrap();
-        match pending.get(&id) {
-            Some(fp) if *fp == fingerprint => pending.remove(&id).unwrap(),
-            Some(_) => return Err("The certificate changed while waiting for confirmation — connect again".into()),
-            None => return Err("No pending certificate — connect again first".into()),
-        }
-    };
-    let mut certs = load_certs();
-    certs.insert(id, fp);
-    let text = serde_json::to_string_pretty(&certs).map_err(|e| e.to_string())?;
-    crate::session::write_atomic(&cert_store_path(), text.as_bytes()).map_err(|e| format!("Failed to save certificate: {}", e))
+    crate::cert_pin::trust(crate::cert_pin::PinKind::Rdp, &host, port, &fingerprint)
 }
 
 fn tls_upgrade(stream: TcpStream, server_name: String) -> anyhow::Result<(TlsStream, Vec<u8>, Vec<u8>)> {
@@ -1041,7 +994,7 @@ fn tls_upgrade(stream: TcpStream, server_name: String) -> anyhow::Result<(TlsStr
 
     let mut config = rustls::ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier::new()))
+        .with_custom_certificate_verifier(Arc::new(crate::cert_pin::PinnedCertVerifier::new()))
         .with_no_client_auth();
 
     config.resumption = rustls::client::Resumption::disabled();
@@ -1166,56 +1119,5 @@ fn build_config(p: &RdpParams) -> connector::Config {
         enable_audio_capture: false,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: false,
-    }
-}
-
-// ─── TLS 인증서 검증 ─────────────────────────────────────────────────────────
-// 자체 서명 인증서가 대부분이라 인증서 체인은 확인하지 않고, 지문 고정(check_cert)으로 확인한다.
-// 대신 TLS 핸드셰이크 서명은 반드시 검증한다: 서버가 그 인증서의 개인 키를 가졌는지 확인해야
-// 진짜 서버의 인증서를 그대로 내미는 중간자를 막을 수 있다.
-
-#[derive(Debug)]
-struct PinnedCertVerifier {
-    algs: rustls::crypto::WebPkiSupportedAlgorithms,
-}
-
-impl PinnedCertVerifier {
-    fn new() -> Self {
-        Self { algs: rustls::crypto::ring::default_provider().signature_verification_algorithms }
-    }
-}
-
-impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algs.supported_schemes()
     }
 }

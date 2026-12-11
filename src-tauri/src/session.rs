@@ -93,6 +93,43 @@ pub struct Session {
     /// 사이드바 즐겨찾기
     #[serde(default)]
     pub favorite: bool,
+    /// FTP 암호화: "" 또는 "none"(암호화 안 함), "explicit"(AUTH TLS), "implicit"(암묵적 TLS)
+    #[serde(default)]
+    pub ftp_security: String,
+    /// FTP 액티브 모드 (기본은 패시브)
+    #[serde(default)]
+    pub ftp_active: bool,
+    /// SSH 포트 포워딩 목록 (접속할 때 -L / -R / -D 로 적용)
+    #[serde(default)]
+    pub forwards: Vec<PortForward>,
+    /// S3 리전 (비우면 us-east-1). Access Key ID는 username, Secret Access Key는 password에 저장한다
+    #[serde(default)]
+    pub s3_region: String,
+    /// S3 엔드포인트 URL (비우면 AWS, 예: "https://minio.example.com:9000")
+    #[serde(default)]
+    pub s3_endpoint: String,
+    /// S3 경로 방식 주소(https://host/bucket/key)를 강제로 쓸지
+    #[serde(default)]
+    pub s3_path_style: bool,
+    /// S3 접속하면 바로 열 버킷 (비우면 버킷 목록)
+    #[serde(default)]
+    pub s3_bucket: String,
+}
+
+/// SSH 포트 포워딩 하나. 예전 세션 파일에는 없으므로 모든 필드에 기본값이 있다.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortForward {
+    /// "L"(로컬), "R"(원격), "D"(동적 SOCKS)
+    pub kind: String,
+    /// 묶을 주소 ("" = 기본값, 보통 localhost)
+    pub bind: String,
+    /// 듣는 포트
+    pub port: u16,
+    /// 목적지 호스트 (D는 "")
+    pub dest_host: String,
+    /// 목적지 포트 (D는 0)
+    pub dest_port: u16,
 }
 
 /// RDP 접속 옵션. 예전 세션 파일에는 없으므로 모든 필드에 기본값이 있다.
@@ -189,6 +226,9 @@ pub struct AppSettings {
     /// SFTP 탭에서 왼쪽에 내 PC 파일 함께 보기
     #[serde(default = "default_true")]
     pub sftp_local_pane: bool,
+    /// 로컬 터미널 기본 셸 id (shells::list_shells의 id). 비어 있으면 OS 기본 셸
+    #[serde(default)]
+    pub default_shell: String,
 }
 
 fn default_scrollback() -> u32 {
@@ -226,6 +266,7 @@ impl Default for AppSettings {
             scrollback: default_scrollback(),
             mac_option_meta: false,
             sftp_local_pane: true,
+            default_shell: String::new(),
         }
     }
 }
@@ -237,6 +278,8 @@ pub enum SessionType {
     SFTP,
     VNC,
     RDP,
+    FTP,
+    S3,
 }
 
 #[derive(Debug, Serialize)]
