@@ -22,13 +22,8 @@
 
 <Modal title={ask.kind === 'prompt' ? ask.message : t('ok')} width={400} onclose={() => finish(false)}>
   {#if ask.kind === 'prompt'}
-    <input
-      class="full"
-      bind:value
-      use:select
-      spellcheck="false"
-      onkeydown={(e) => e.key === 'Enter' && !e.isComposing && finish(true)}
-    />
+    <!-- Enter는 Modal이 확인 버튼을 누르는 것으로 처리한다 -->
+    <input class="full" bind:value use:select spellcheck="false" />
   {:else}
     <p>{ask.message}</p>
   {/if}

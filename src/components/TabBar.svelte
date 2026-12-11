@@ -1,16 +1,8 @@
 <script lang="ts">
   import { app, type MenuItem } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import type { Tab } from '../lib/types';
+  import { KIND_ICONS, type Tab } from '../lib/types';
   import TabList from './TabList.svelte';
-
-  const icons: Record<Tab['kind'], string> = {
-    ssh: 'ti-terminal-2',
-    local: 'ti-prompt',
-    sftp: 'ti-folders',
-    rdp: 'ti-device-desktop',
-    vnc: 'ti-screen-share',
-  };
 
   function menu(e: MouseEvent, tab: Tab) {
     const idx = app.tabs.findIndex((x) => x.id === tab.id);
@@ -79,6 +71,27 @@
     });
   });
 
+  // 탭 키보드 조작: Enter·Space = 선택, ←/→ = 옆 탭으로 포커스 이동, Home/End = 처음·끝 탭
+  function onTabKey(e: KeyboardEvent, tab: Tab) {
+    if (e.target !== e.currentTarget || e.isComposing) return; // 닫기 버튼 등 안쪽 요소는 스스로 처리
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      app.activate(tab.id);
+      return;
+    }
+    const tabs = [...(strip?.querySelectorAll<HTMLElement>('.tab') ?? [])];
+    const i = tabs.indexOf(e.currentTarget as HTMLElement);
+    let next = -1;
+    if (e.key === 'ArrowRight') next = (i + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') next = (i - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = tabs.length - 1;
+    if (next < 0 || !tabs[next]) return;
+    e.preventDefault();
+    tabs[next].focus();
+    tabs[next].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
   function openList(e: MouseEvent) {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     listPos = listPos ? null : { x: r.right - 370, y: r.bottom + 4 };
@@ -89,23 +102,23 @@
   {#if canLeft || canRight}
     <button class="nav icon-btn" disabled={!canLeft} title={t('tabs.left')} onclick={() => scrollBy(-1)}><i class="ti ti-chevron-left"></i></button>
   {/if}
-  <div class="tabs" bind:this={strip} onscroll={updateScroll} onwheel={onWheel}>
+  <div class="tabs" role="tablist" aria-label={t('tabs.all')} bind:this={strip} onscroll={updateScroll} onwheel={onWheel}>
     {#each app.tabs as tab (tab.id)}
       <div
         class="tab"
         data-tab={tab.id}
         class:active={tab.id === app.activeId}
         role="tab"
-        tabindex="0"
+        tabindex={tab.id === app.activeId || (!app.activeId && tab === app.tabs[0]) ? 0 : -1}
         aria-selected={tab.id === app.activeId}
         title={tab.session ? `${tab.session.username ? tab.session.username + '@' : ''}${tab.session.host}:${tab.session.port}` : tab.title}
         onclick={() => app.activate(tab.id)}
-        onkeydown={(e) => e.key === 'Enter' && app.activate(tab.id)}
+        onkeydown={(e) => onTabKey(e, tab)}
         onauxclick={(e) => onAux(e, tab)}
         oncontextmenu={(e) => menu(e, tab)}
       >
         <span class="dot {tab.status}"></span>
-        <i class="ti {icons[tab.kind]} kc-{tab.kind}"></i>
+        <i class="ti {KIND_ICONS[tab.kind]} kc-{tab.kind}"></i>
         <span class="title">{tab.title}</span>
         {#if app.broadcast && (tab.kind === 'ssh' || tab.kind === 'local') && !tab.excluded}
           <i class="ti ti-broadcast bc" title={t('st.multiOn')}></i>
@@ -172,6 +185,10 @@
     color: var(--text-dim);
     white-space: nowrap;
   }
+  .pa:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
   .pa:hover {
     background: var(--bg-hover);
     color: var(--text-strong);
@@ -225,6 +242,10 @@
     cursor: default;
     outline: none;
     position: relative;
+  }
+  .tab:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
   .tab:hover {
     background: var(--bg-bar);

@@ -45,7 +45,7 @@ pub async fn start_vnc_proxy(
     let local_port = listener.local_addr()
         .map_err(|e| format!("Failed to get local port: {}", e))?.port();
 
-    let target_addr = format!("{}:{}", host, port);
+    let target = (host, port);
     let session_id_clone = session_id.clone();
     let token = crate::ws_auth::new_token();
     let token_clone = token.clone();
@@ -61,12 +61,12 @@ pub async fn start_vnc_proxy(
                 Ok((client_stream, _)) => {
                     dlog!("VNC Proxy: Accepted local connection for session {}", session_id_clone);
 
-                    let target_addr_clone = target_addr.clone();
+                    let target_clone = target.clone();
                     let sid = session_id_clone.clone();
                     let token = token_clone.clone();
 
                     relays.spawn(async move {
-                        if let Err(e) = handle_proxy_client(client_stream, target_addr_clone, token).await {
+                        if let Err(e) = handle_proxy_client(client_stream, target_clone, token).await {
                             dlog!("VNC Proxy error for {}: {}", sid, e);
                         }
                     });
@@ -98,30 +98,44 @@ pub async fn stop_vnc_proxy(
     Ok(())
 }
 
-async fn handle_proxy_client(client_stream: TcpStream, target_addr: String, token: String) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn handle_proxy_client(
+    client_stream: TcpStream,
+    (host, port): (String, u16),
+    token: String,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use futures_util::{StreamExt, SinkExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message;
 
     // 1. WebSocket 핸드셰이크 (토큰이 맞는 요청만, noVNC의 "binary" 하위 프로토콜 지원)
-    let ws_stream = crate::ws_auth::accept(client_stream, &token, true).await?;
+    let mut ws_stream = crate::ws_auth::accept(client_stream, &token, true).await?;
     dlog!("VNC Proxy: WebSocket handshake completed");
+    let target_addr = format!("{}:{}", host, port);
 
-    // 2. VNC 서버에 TCP 연결 (5초 타임아웃)
-    let target_stream = match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        TcpStream::connect(&target_addr)
-    ).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => {
-            dlog!("VNC Proxy: Failed to connect to VNC server at {}: {}", target_addr, e);
-            return Err(format!("Cannot connect to VNC server {}: {}", target_addr, e).into());
-        }
-        Err(_) => {
-            dlog!("VNC Proxy: Connection to {} timed out", target_addr);
-            return Err(format!("Connection to VNC server {} timed out (5s)", target_addr).into());
+    // 2. VNC 서버에 TCP 연결 (5초 타임아웃). (host, port)로 넘겨야 IPv6 주소도 된다
+    let failure = match tokio::time::timeout(std::time::Duration::from_secs(5), TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(format!("Cannot connect to {}: {}", target_addr, e)),
+        Err(_) => Err(format!("Connection to {} timed out (5s)", target_addr)),
+    };
+    let target_stream = match failure {
+        Ok(s) => s,
+        Err(reason) => {
+            dlog!("VNC Proxy: {}", reason);
+            // 끊긴 이유를 화면에 전한다 (WebSocket 닫기 사유는 123바이트까지)
+            let mut short = reason.clone();
+            while short.len() > 120 {
+                short.pop();
+            }
+            let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Error,
+                reason: short.into(),
+            };
+            let _ = ws_stream.close(Some(frame)).await;
+            return Err(reason.into());
         }
     };
+    target_stream.set_nodelay(true).ok();
     dlog!("VNC Proxy: Connected to remote VNC server at {}", target_addr);
 
     // 3. WebSocket ↔ TCP 양방향 포워딩. 한쪽이 끝나면 다른 쪽도 끝낸다.

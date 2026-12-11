@@ -157,9 +157,26 @@ class AppStore {
       console.error('settings load failed', e);
     }
     await this.reloadSessions();
+    api.setUtcOffset().catch(() => {});
     api.onMonitorData((d) => {
-      this.monitor[d.session_id] = d;
+      // 탭을 닫은 직후 도착한 값은 버린다 (닫힌 탭의 항목이 다시 생기지 않게)
+      if (this.tabs.some((t) => t.id === d.session_id)) this.monitor[d.session_id] = d;
     });
+    api.onMonitorStopped((id) => {
+      delete this.monitor[id];
+    });
+    // 로그를 만들거나 쓰지 못하면 알린다 (같은 내용은 30초에 한 번)
+    let lastLogError = { text: '', at: 0 };
+    api.onLogError((msg) => {
+      if (msg === lastLogError.text && Date.now() - lastLogError.at < 30000) return;
+      lastLogError = { text: msg, at: Date.now() };
+      this.toast(t('log.writeFailed', { msg }), 'error');
+    });
+    // sessions.json을 다 읽지 못했으면 백업 위치와 함께 알린다
+    api
+      .takeLoadWarning()
+      .then((w) => w && this.toast(t('sessions.loadWarning', { msg: w }), 'error'))
+      .catch(() => {});
     if (this.settings.restore_tabs) this.restoreTabs();
     this.layout = (localStore.get('layout') as Layout) || 'single';
     this.ready = true;
@@ -270,13 +287,22 @@ class AppStore {
   /** 폴더 고르기 창 (이동). exclude = 고를 수 없는 폴더, current = 지금 위치 */
   movePick = $state<{ title: string; exclude: string[]; current?: string; pick: (folder: string) => void } | null>(null);
 
+  /** 세션·폴더 저장 작업을 실행한다. 실패하면 알리고 목록을 다시 읽어 화면을 실제 상태로 맞춘다 */
+  private async store(job: () => Promise<unknown>) {
+    try {
+      await job();
+    } catch (e) {
+      this.toast(t('sessions.saveFailed', { msg: String(e) }), 'error');
+    }
+    await this.reloadSessions();
+  }
+
   /** 여러 세션 삭제 (한 번만 확인) */
   async removeSessions(list: Session[]) {
     if (!list.length) return;
     if (list.length === 1) return this.removeSession(list[0]);
     if (!(await this.confirm(t('confirm.deleteSessions', { n: list.length }), true))) return;
-    for (const s of list) await api.deleteSession(s.id);
-    await this.reloadSessions();
+    await this.store(() => api.deleteSessions(list.map((s) => s.id)));
   }
 
   /** 여러 세션을 한 폴더로 이동 */
@@ -286,15 +312,26 @@ class AppStore {
     await this.saveOrder([...this.sessions.filter((s) => !moving.has(s.id)).map((s) => ({ ...s })), ...picked]);
   }
 
-  /** 세션 목록 순서대로 순서 번호를 1부터 매기고, 순서나 폴더가 바뀐 세션만 저장 */
+  /** 세션 목록 순서대로 순서 번호를 1부터 매기고, 순서나 폴더가 바뀐 세션만 한 번에 저장 */
   private async saveOrder(list: Session[]) {
+    const byId = new Map(this.sessions.map((o) => [o.id, o]));
     const changed = list.filter((s, i) => {
-      const orig = this.sessions.find((o) => o.id === s.id);
+      const orig = byId.get(s.id);
       s.order = i + 1;
       return !orig || orig.order !== s.order || orig.folder !== s.folder;
     });
-    await Promise.all(changed.map((s) => api.saveSession(s)));
-    await this.reloadSessions();
+    if (!changed.length) return;
+    await this.store(() => api.saveSessions(changed));
+  }
+
+  /** 세션 복제 ("이름 (복사본)") */
+  async duplicateSession(s: Session) {
+    await this.store(() => api.saveSession({ ...s, id: '', name: t('sb.copyName', { name: s.name }), order: 0, favorite: false }));
+  }
+
+  /** 세션 즐겨찾기 켜기·끄기 */
+  async setFavorite(session: Session, favorite: boolean) {
+    await this.store(() => api.saveSession({ ...session, favorite }));
   }
 
   /** 고른 터미널들에 같은 내용을 보낸다 (연결된 터미널만 받음) */
@@ -368,15 +405,26 @@ class AppStore {
     this.addTab('local', title, null);
   }
 
+  /** 탭이 들고 있는 세션 복사본을 저장된 최신 값으로 바꾸고 돌려준다
+   *  (탭을 연 뒤 세션을 편집했으면 다시 연결할 때 고친 값으로 접속하게). 저장되지 않은 빠른 연결은 그대로 */
+  refreshSession(tabId: string): Session | null {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!tab?.session) return null;
+    const latest = this.sessions.find((s) => s.id === tab.session!.id);
+    if (latest) tab.session = { ...latest };
+    return tab.session;
+  }
+
   /** 같은 서버에 다른 계정으로 새 탭 (login as: 부터 다시 입력) */
   reconnectAs(tabId: string) {
-    const tab = this.tabs.find((t) => t.id === tabId);
-    if (tab?.session) this.openSession({ ...tab.session, username: '', password: '' });
+    const s = this.refreshSession(tabId);
+    if (s) this.openSession({ ...s, username: '', password: '' });
   }
 
   reconnect(tabId: string) {
     const tab = this.tabs.find((t) => t.id === tabId);
-    if (tab?.session) this.openSession(tab.session);
+    const s = this.refreshSession(tabId);
+    if (s) this.openSession(s);
     else if (tab?.kind === 'local') this.openLocal();
   }
 
@@ -425,10 +473,6 @@ class AppStore {
     this.activeId = this.tabs[(idx + dir + this.tabs.length) % this.tabs.length].id;
   }
 
-  isConnected(sessionId: string): boolean {
-    return this.tabs.some((t) => t.session?.id === sessionId && t.status === 'connected');
-  }
-
   // ── 터미널 입력 (동시 입력 지원) ───────────────
   registerInput(tabId: string, handler: InputHandler) {
     this.inputHandlers.set(tabId, handler);
@@ -458,8 +502,7 @@ class AppStore {
 
   async removeSession(session: Session) {
     if (!(await this.confirm(t('confirm.deleteSession', { name: session.name }), true))) return;
-    await api.deleteSession(session.id);
-    await this.reloadSessions();
+    await this.store(() => api.deleteSession(session.id));
   }
 
   /**
@@ -495,8 +538,7 @@ class AppStore {
       f.order = i + 1;
       return !orig || orig.order !== f.order || (orig.parent ?? '') !== f.parent;
     });
-    await Promise.all(changed.map((f) => api.saveFolder(f)));
-    await this.reloadSessions();
+    await this.store(() => Promise.all(changed.map((f) => api.saveFolder(f))));
   }
 
   /** 폴더 id → "상위 / 하위" 경로 이름 */
@@ -540,15 +582,13 @@ class AppStore {
     const name = await this.prompt(t('prompt.folderName'), '');
     if (!name?.trim()) return;
     const last = Math.max(0, ...this.folders.filter((f) => (f.parent ?? '') === parent).map((f) => f.order ?? 0));
-    await api.saveFolder({ id: '', name: name.trim(), parent, order: last + 1 });
-    await this.reloadSessions();
+    await this.store(() => api.saveFolder({ id: '', name: name.trim(), parent, order: last + 1 }));
   }
 
   async renameFolder(folder: Folder) {
     const name = await this.prompt(t('prompt.folderName'), folder.name);
     if (!name?.trim() || name.trim() === folder.name) return;
-    await api.saveFolder({ ...folder, name: name.trim() });
-    await this.reloadSessions();
+    await this.store(() => api.saveFolder({ ...folder, name: name.trim() }));
   }
 
   /** 폴더와 하위 폴더, 그 안의 세션을 모두 지운다 */
@@ -557,8 +597,7 @@ class AppStore {
     const sessions = this.sessions.filter((s) => s.folder && ids.has(s.folder)).length;
     const msg = t('confirm.deleteFolder', { name: folder.name, f: ids.size - 1, s: sessions });
     if (!(await this.confirm(msg, true))) return;
-    await api.deleteFolder(folder.id);
-    await this.reloadSessions();
+    await this.store(() => api.deleteFolder(folder.id));
   }
 
   // ── 세션 내보내기 / 불러오기 ──────────────────
@@ -611,12 +650,15 @@ class AppStore {
     this.menu = { x: e.clientX, y: e.clientY, items };
   }
 
+  /** 알림. 오류는 직접 닫을 때까지(또는 15초) 남아 있어서 내용을 읽고 복사할 수 있다 */
   toast(text: string, kind: Toast['kind'] = 'info') {
     const id = ++toastSeq;
     this.toasts.push({ id, text, kind });
-    setTimeout(() => {
-      this.toasts = this.toasts.filter((t) => t.id !== id);
-    }, kind === 'error' ? 6000 : 3000);
+    setTimeout(() => this.dismissToast(id), kind === 'error' ? 15000 : 3000);
+  }
+
+  dismissToast(id: number) {
+    this.toasts = this.toasts.filter((t) => t.id !== id);
   }
 
   /**
@@ -629,7 +671,7 @@ class AppStore {
     const msg = t(k.changed ? 'hostkey.changed' : 'hostkey.unknown', { host: `${k.host}:${k.port}`, fp: k.fp });
     if (!(await this.confirm(msg, k.changed, t(k.changed ? 'hostkey.replace' : 'hostkey.trust')))) return false;
     try {
-      await api.trustHostKey(k.host, k.port);
+      await api.trustHostKey(k.host, k.port, k.fp);
       return true;
     } catch (e) {
       this.toast(String(e), 'error');
@@ -660,6 +702,21 @@ class AppStore {
     return new Promise((resolve) => {
       this.showAsk({ kind: 'prompt', message, value, danger: false, resolve });
     });
+  }
+
+  /**
+   * 여러 세션을 folder로 옮겨 targetId 세션의 앞(before)/뒤(after)에 원래 순서대로 놓는다 (없으면 맨 뒤).
+   * 사이드바에서 여러 개를 골라 끌어다 놓을 때 쓴다.
+   */
+  async moveSessionsAt(ids: string[], folder: string, targetId?: string, position: 'before' | 'after' = 'before') {
+    const moving = new Set(ids);
+    if (targetId && moving.has(targetId)) return;
+    const list = this.sessions.filter((s) => !moving.has(s.id)).map((s) => ({ ...s }));
+    const moved = this.sessions.filter((s) => moving.has(s.id)).map((s) => ({ ...s, folder }));
+    let to = targetId ? list.findIndex((s) => s.id === targetId) : -1;
+    if (to !== -1 && position === 'after') to++;
+    list.splice(to === -1 ? list.length : to, 0, ...moved);
+    await this.saveOrder(list);
   }
 }
 

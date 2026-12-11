@@ -1,5 +1,7 @@
 <script lang="ts">
   import { app } from '../lib/state.svelte';
+  import { t } from '../lib/i18n';
+  import * as api from '../lib/api';
 
   const icons = { info: 'ti-info-circle', success: 'ti-circle-check', error: 'ti-alert-circle' };
 </script>
@@ -9,6 +11,11 @@
     <div class="toast {toast.kind}">
       <i class="ti {icons[toast.kind]}"></i>
       <span>{toast.text}</span>
+      {#if toast.kind === 'error'}
+        <!-- 오류는 내용을 복사하거나 직접 닫을 수 있다 -->
+        <button class="icon-btn" title={t('menu.copy')} onclick={() => api.clipboardWrite(toast.text).catch(() => {})}><i class="ti ti-copy"></i></button>
+        <button class="icon-btn" title={t('menu.close')} onclick={() => app.dismissToast(toast.id)}><i class="ti ti-x"></i></button>
+      {/if}
     </div>
   {/each}
 </div>
@@ -41,6 +48,18 @@
   }
   .toast i {
     font-size: 17px;
+  }
+  .toast span {
+    word-break: break-word;
+  }
+  .toast .icon-btn {
+    flex: none;
+    width: 24px;
+    height: 24px;
+  }
+  .toast .icon-btn i {
+    font-size: 14px;
+    color: var(--text-dim);
   }
   .success i {
     color: var(--ok);

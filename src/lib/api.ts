@@ -1,12 +1,17 @@
 // Rust(Tauri) 명령 호출을 한곳에 모은 래퍼
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { AppSettings, FileEntry, Folder, MonitorData, RdpOptions, Session, ShellInfo } from './types';
+import type { AppSettings, FileEntry, Folder, LocalEntry, MonitorData, RdpOptions, Session, ShellInfo } from './types';
 
 // ── 세션 / 폴더 / 설정 ─────────────────────────────
 export const getSessions = () => invoke<Session[]>('get_sessions');
 export const saveSession = (session: Session) => invoke<Session>('save_session', { session });
+/** 여러 세션을 한 번에 저장 (파일은 한 번만 씀) */
+export const saveSessions = (sessions: Session[]) => invoke<void>('save_sessions', { sessions });
 export const deleteSession = (id: string) => invoke<boolean>('delete_session', { id });
+export const deleteSessions = (ids: string[]) => invoke<void>('delete_sessions', { ids });
+/** sessions.json을 다 읽지 못했을 때의 안내 (한 번만) */
+export const takeLoadWarning = () => invoke<string | null>('take_load_warning');
 export const getFolders = () => invoke<Folder[]>('get_folders');
 export const saveFolder = (folder: Folder) => invoke<Folder>('save_folder', { folder });
 export const deleteFolder = (id: string) => invoke<boolean>('delete_folder', { id });
@@ -42,7 +47,8 @@ export function parseHostKeyError(e: unknown): { changed: boolean; host: string;
   return m ? { changed: m[1] === 'CHANGED', host: m[2], port: Number(m[3]), fp: m[4] } : null;
 }
 /** 사용자가 승인한 서버 키를 ~/.ssh/known_hosts에 등록 */
-export const trustHostKey = (host: string, port: number) => invoke<void>('trust_host_key', { host, port });
+export const trustHostKey = (host: string, port: number, fingerprint: string) =>
+  invoke<void>('trust_host_key', { host, port, fingerprint });
 
 // ── 터미널 (로컬 셸 / 시스템 ssh) ─────────────────
 export const defaultShell = () => invoke<ShellInfo>('default_shell');
@@ -55,7 +61,6 @@ export function spawnPty(
     args: string[];
     rows: number;
     cols: number;
-    sessionName?: string;
     host?: string;
     username?: string;
     port?: number;
@@ -97,6 +102,13 @@ export interface SftpProgress {
 export interface TransferResult {
   files: number;
   bytes: number;
+  /** 읽을 수 없어서 건너뛴 항목 수 */
+  skipped: number;
+}
+/** 같은 이름이 있어서 전송하지 않음: "SFTP_EXISTS|개수|이름들" */
+export function parseExists(e: unknown): { count: number; names: string } | null {
+  const m = String(e).match(/SFTP_EXISTS\|(\d+)\|(.*)$/s);
+  return m ? { count: Number(m[1]), names: m[2] } : null;
 }
 export const onSftpProgress = (cb: (p: SftpProgress) => void) =>
   listen<SftpProgress>('sftp-progress', (e) => cb(e.payload));
@@ -111,10 +123,12 @@ export const sftpDownload = (opts: {
   items: { path: string; is_dir: boolean }[];
   localDir?: string;
   localFile?: string;
+  /** false면 같은 이름이 있을 때 보내지 않고 SFTP_EXISTS 오류 */
+  overwrite: boolean;
 }) => invoke<TransferResult>('sftp_download', opts);
 /** 로컬 파일·폴더를 원격 폴더로 올리기 (폴더는 통째로) */
-export const sftpUpload = (sessionId: string, transferId: string, localPaths: string[], remoteDir: string) =>
-  invoke<TransferResult>('sftp_upload', { sessionId, transferId, localPaths, remoteDir });
+export const sftpUpload = (sessionId: string, transferId: string, localPaths: string[], remoteDir: string, overwrite: boolean) =>
+  invoke<TransferResult>('sftp_upload', { sessionId, transferId, localPaths, remoteDir, overwrite });
 export const sftpCancel = (transferId: string) => invoke<void>('sftp_cancel', { transferId });
 export const sftpChmod = (sessionId: string, path: string, mode: number) =>
   invoke<void>('sftp_chmod', { sessionId, path, mode });
@@ -125,6 +139,19 @@ export const sftpMkdir = (sessionId: string, path: string) => invoke<void>('sftp
 export const sftpRename = (sessionId: string, oldPath: string, newPath: string) =>
   invoke<void>('sftp_rename', { sessionId, oldPath, newPath });
 export const disconnectSftp = (sessionId: string) => invoke<void>('disconnect_sftp', { sessionId });
+
+// ── 내 PC 파일 (SFTP 탭 왼쪽 칸, Rust local_fs.rs) ──
+// 로컬 경로는 화면에서 직접 붙이지 않고 Rust가 돌려준 전체 경로를 그대로 쓴다
+export const localHome = () => invoke<string>('local_home');
+export const localListDir = (path: string) => invoke<LocalEntry[]>('local_list_dir', { path });
+/** 상위 폴더 (루트면 null) */
+export const localParent = (path: string) => invoke<string | null>('local_parent', { path });
+/** Windows: 있는 드라이브 목록 ("C:\\" 등), 그 외: ["/"] */
+export const localRoots = () => invoke<string[]>('local_roots');
+/** dir 아래에 새 폴더. 반환값: 만든 폴더의 전체 경로 */
+export const localMkdir = (dir: string, name: string) => invoke<string>('local_mkdir', { dir, name });
+/** 같은 폴더 안에서 이름 바꾸기. 반환값: 새 전체 경로 */
+export const localRename = (path: string, newName: string) => invoke<string>('local_rename', { path, newName });
 
 // ── VNC / RDP ─────────────────────────────────────
 /** RDP·VNC 중계용 로컬 WebSocket 접속 정보. 주소는 wsUrl()로 만든다 (토큰이 맞아야 Rust가 받아 줌) */
@@ -153,6 +180,11 @@ export const startMonitor = (sessionId: string, opts: ConnectOpts) => invoke<voi
 export const stopMonitor = (sessionId: string) => invoke<void>('stop_monitor', { sessionId });
 export const onMonitorData = (cb: (d: MonitorData) => void) =>
   listen<MonitorData>('monitor-data', (e) => cb(e.payload));
+/** 모니터링이 멈춤 (끊김, Linux가 아닌 서버 등) → 상태바 값을 지운다 */
+export const onMonitorStopped = (cb: (sessionId: string) => void) =>
+  listen<string>('monitor-stopped', (e) => cb(e.payload));
+/** 로그 파일을 만들거나 쓰지 못함 */
+export const onLogError = (cb: (message: string) => void) => listen<string>('log-error', (e) => cb(e.payload));
 
 // ── 세션 내보내기 / 불러오기 ──────────────────────
 export interface ImportResult {
@@ -169,7 +201,12 @@ export const importSessions = (path: string) => invoke<ImportResult>('import_ses
 // ── 기타 ──────────────────────────────────────────
 export const openLogDirectory = (kind: 'ssh' | 'sftp') => invoke<string>('open_log_directory', { kind });
 export const openNotices = () => invoke<void>('open_notices');
-export const trustRdpCert = (host: string, port: number) => invoke<void>('trust_rdp_cert', { host, port });
+/** 링크를 기본 브라우저로 열기 (http·https만) */
+export const openUrl = (url: string) => invoke<void>('open_url', { url });
+/** 이 PC의 시간대를 Rust에 알린다 (로그 파일 이름·SFTP 수정 시각용, 분 단위) */
+export const setUtcOffset = () => invoke<void>('set_utc_offset', { minutes: -new Date().getTimezoneOffset() });
+export const trustRdpCert = (host: string, port: number, fingerprint: string) =>
+  invoke<void>('trust_rdp_cert', { host, port, fingerprint });
 /** RDP 인증서 확인 오류: "RDPCERT_UNKNOWN|host|port|fingerprint" / "RDPCERT_CHANGED|..." */
 export function parseRdpCertError(e: unknown): { changed: boolean; host: string; port: number; fp: string } | null {
   const m = String(e).match(/RDPCERT_(UNKNOWN|CHANGED)\|([^|]+)\|(\d+)\|([0-9A-F:]+)/);

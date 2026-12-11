@@ -7,6 +7,7 @@ macro_rules! dlog {
     };
 }
 
+mod local_fs;
 mod monitor;
 mod pty;
 mod rdp_client;
@@ -35,6 +36,49 @@ pub struct AppState {
     pub pty_manager: pty::PtyManager,
 }
 
+/// macOS 메뉴: 앱(정보·숨기기·종료), 편집(복사·붙여넣기 — 입력칸에 필요), 윈도우(최소화·확대·전체 화면)
+#[cfg(target_os = "macos")]
+fn mac_menu(h: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, PredefinedMenuItem as P, Submenu};
+    let app_menu = Submenu::with_items(
+        h,
+        "SeonTerm",
+        true,
+        &[
+            &P::about(h, None, None)?,
+            &P::separator(h)?,
+            &P::services(h, None)?,
+            &P::separator(h)?,
+            &P::hide(h, None)?,
+            &P::hide_others(h, None)?,
+            &P::show_all(h, None)?,
+            &P::separator(h)?,
+            &P::quit(h, None)?,
+        ],
+    )?;
+    let edit = Submenu::with_items(
+        h,
+        "Edit",
+        true,
+        &[
+            &P::undo(h, None)?,
+            &P::redo(h, None)?,
+            &P::separator(h)?,
+            &P::cut(h, None)?,
+            &P::copy(h, None)?,
+            &P::paste(h, None)?,
+            &P::select_all(h, None)?,
+        ],
+    )?;
+    let window = Submenu::with_items(
+        h,
+        "Window",
+        true,
+        &[&P::minimize(h, None)?, &P::maximize(h, None)?, &P::separator(h)?, &P::fullscreen(h, None)?],
+    )?;
+    Menu::with_items(h, &[&app_menu, &edit, &window])
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -44,6 +88,14 @@ pub fn run() {
             // 창은 숨긴 채로 시작하고 화면 코드(App.svelte)가 크기를 맞춘 뒤 보여 준다.
             // 화면 코드가 실패해도 창이 계속 숨어 있지 않도록 3초 뒤에 안 보이면 여기서 띄운다.
             let handle = app.handle().clone();
+            // macOS: 기본 메뉴에서 "창 닫기(⌘W)"를 뺀 메뉴를 쓴다.
+            // 기본 메뉴에 있으면 ⌘W 한 번에 창 전체가 닫혀 열린 세션이 모두 끝난다.
+            #[cfg(target_os = "macos")]
+            app.set_menu(mac_menu(app.handle())?)?;
+            // 로그 실패를 화면에 알릴 수 있게 앱 핸들을 넘긴다
+            tauri::async_runtime::block_on(async {
+                tauri::Manager::state::<AppState>(app.handle()).ssh_log_manager.lock().await.set_app(handle.clone());
+            });
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(3));
                 if let Some(win) = tauri::Manager::get_webview_window(&handle, "main") {
@@ -80,10 +132,20 @@ pub fn run() {
             sftp::sftp_mkdir,
             sftp::sftp_rename,
             sftp::disconnect_sftp,
+            // SFTP 탭의 내 PC 칸
+            local_fs::local_home,
+            local_fs::local_list_dir,
+            local_fs::local_parent,
+            local_fs::local_roots,
+            local_fs::local_mkdir,
+            local_fs::local_rename,
             // Sessions / folders / settings
             session::get_sessions,
             session::save_session,
             session::delete_session,
+            session::save_sessions,
+            session::delete_sessions,
+            session::take_load_warning,
             session::get_folders,
             session::save_folder,
             session::delete_folder,
@@ -91,6 +153,7 @@ pub fn run() {
             session::save_settings,
             // Logging
             ssh_logger::enable_ssh_log_writing,
+            ssh_logger::set_utc_offset,
             // Server monitor
             monitor::start_monitor,
             monitor::stop_monitor,
@@ -106,6 +169,7 @@ pub fn run() {
             system::clipboard_read,
             system::clipboard_write,
             system::check_tcp,
+            system::open_url,
             ssh_client::trust_host_key,
             // Session export / import
             transfer::export_sessions,

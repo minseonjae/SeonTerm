@@ -7,7 +7,6 @@ declare module '@novnc/novnc' {
     focus(): void;
     disconnect(): void;
     sendCredentials(creds: { username?: string; password?: string; target?: string }): void;
-    sendCtrlAltDel(): void;
     clipboardPasteFrom(text: string): void;
   }
 }

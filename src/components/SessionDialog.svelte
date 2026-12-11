@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app, type DialogState } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { DEFAULT_PORTS, DEFAULT_RDP, type RdpOptions, type Session, type SessionType } from '../lib/types';
+  import { DEFAULT_PORTS, DEFAULT_RDP, SESSION_TYPES, type RdpOptions, type Session, type SessionType } from '../lib/types';
   import Modal from './Modal.svelte';
   import { open as openFile } from '@tauri-apps/plugin-dialog';
 
@@ -38,13 +38,6 @@
 
   const title = dlg.mode === 'quick' ? t('dlg.quick') : dlg.mode === 'new' ? t('dlg.new') : t('dlg.edit');
 
-  const types: { type: SessionType; icon: string }[] = [
-    { type: 'SSH', icon: 'ti-terminal-2' },
-    { type: 'SFTP', icon: 'ti-folders' },
-    { type: 'RDP', icon: 'ti-device-desktop' },
-    { type: 'VNC', icon: 'ti-screen-share' },
-  ];
-
   function pickType(next: SessionType) {
     // 포트를 직접 바꾸지 않았다면 기본 포트도 따라 바꾼다
     if (port === DEFAULT_PORTS[type]) port = DEFAULT_PORTS[next];
@@ -72,6 +65,8 @@
       jump_host: type === 'SSH' || type === 'SFTP' ? jumpHost.trim() : '',
       jump_password: type === 'SSH' || type === 'SFTP' ? jumpPassword : '',
       tmux_session: tmuxName.trim(),
+      // 편집해도 즐겨찾기는 그대로 둔다
+      favorite: init?.favorite ?? false,
     };
   }
 
@@ -89,11 +84,14 @@
     }
   }
 
+  // Enter: 빠른 연결은 연결, 새로 만들기·편집은 저장만 한다 (Modal의 기본 Enter(주 버튼 = 저장 후 연결)보다 먼저 처리)
+  // 버튼·링크에 포커스가 있으면 그 버튼이 눌리게 두고, 줄바꿈 칸이 생겨도 막지 않는다
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.isComposing) {
-      e.preventDefault();
-      submit(dlg.mode === 'quick');
-    }
+    if (e.key !== 'Enter' || e.isComposing || e.defaultPrevented) return;
+    const el = e.target as HTMLElement;
+    if (el.closest('button, a, textarea')) return;
+    e.preventDefault();
+    submit(dlg.mode === 'quick');
   }
 
   function focusFirst(el: HTMLInputElement) {
@@ -104,7 +102,7 @@
 <Modal {title} width={480} onclose={() => (app.dialog = null)}>
   <div class="form" role="presentation" onkeydown={onKeydown}>
     <div class="types" role="radiogroup">
-      {#each types as tp}
+      {#each SESSION_TYPES as tp}
         <button
           class="type"
           class:on={type === tp.type}
@@ -310,6 +308,10 @@
   }
   .type i {
     font-size: 22px;
+  }
+  .type:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
   .type:hover {
     background: var(--bg-hover);

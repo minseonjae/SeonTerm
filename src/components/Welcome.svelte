@@ -111,6 +111,10 @@
     background: var(--bg-app);
     border: 1px solid var(--border);
   }
+  .card:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
   .card:hover {
     border-color: var(--border-strong);
     background: var(--bg-bar);

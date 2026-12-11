@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use ironrdp_connector::{self as connector, ClientConnector, ConnectionResult, Credentials};
-use ironrdp_input::{Database as InputDatabase, MouseButton, MousePosition, Operation, Scancode};
+use ironrdp_connector::connection_activation::{ConnectionActivationSequence, ConnectionActivationState};
+use ironrdp_connector::{self as connector, ClientConnector, ConnectionResult, Credentials, Sequence as _};
+use ironrdp_input::{Database as InputDatabase, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
@@ -220,14 +221,29 @@ fn rdp_blocking_thread(
     let config = build_config(&params);
 
     // 1. TCP connect  ─────────────────────────────────────────────────────────
-    let addr = (host.as_str(), port)
-        .to_socket_addrs()?
-        .next()
-        .context("DNS resolution failed")?;
-
-    rdp_log!("[RDP] TCP connecting to {addr}");
-    let tcp = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-        .with_context(|| format!("Cannot connect to {addr} (is RDP enabled and port open?)"))?;
+    // DNS 결과를 차례로 시도한다 (IPv6 주소가 먼저 와도 닿지 않으면 IPv4로 넘어감)
+    let addrs: Vec<_> = (host.as_str(), port).to_socket_addrs()?.collect();
+    anyhow::ensure!(!addrs.is_empty(), "DNS resolution failed");
+    let mut last_err = None;
+    let mut tcp = None;
+    for addr in &addrs {
+        rdp_log!("[RDP] TCP connecting to {addr}");
+        match std::net::TcpStream::connect_timeout(addr, Duration::from_secs(10)) {
+            Ok(t) => {
+                tcp = Some(t);
+                break;
+            }
+            Err(e) => last_err = Some((*addr, e)),
+        }
+    }
+    let tcp = match (tcp, last_err) {
+        (Some(t), _) => t,
+        (None, Some((addr, e))) => {
+            return Err(anyhow::Error::new(e).context(format!("Cannot connect to {addr} (is RDP enabled and port open?)")))
+        }
+        (None, None) => anyhow::bail!("DNS resolution failed"),
+    };
+    let addr = tcp.peer_addr()?;
     tcp.set_nodelay(true).ok();
     rdp_log!("[RDP] TCP connected to {addr}");
     tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -310,6 +326,7 @@ fn rdp_blocking_thread(
         connection_result.desktop_size.width,
         connection_result.desktop_size.height,
     );
+    let (io_channel_id, user_channel_id) = (connection_result.io_channel_id, connection_result.user_channel_id);
     let mut active_stage = ActiveStageBuilder {
         static_channels: connection_result.static_channels,
         user_channel_id: connection_result.user_channel_id,
@@ -322,7 +339,7 @@ fn rdp_blocking_thread(
     }
     .build();
     let mut input_db = InputDatabase::new();
-    let mut last_mouse_ms = 0u64;
+    let mut mouse = MouseThrottle::default();
     let mut dirty = Dirty::default();
     let mut last_flush = std::time::Instant::now();
     // 세션 설정의 초당 최대 화면 수 (30~60)
@@ -351,34 +368,30 @@ fn rdp_blocking_thread(
                         }
                         continue;
                     }
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    let ops = parse_input_event(&val, &mut last_mouse_ms, now_ms);
-                    if ops.is_empty() {
-                        continue;
-                    }
-                    let fp_events = input_db.apply(ops);
-                    if fp_events.is_empty() {
-                        continue;
-                    }
-                    if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &fp_events) {
-                        for out in outputs {
-                            match out {
-                                ActiveStageOutput::ResponseFrame(frame) => {
-                                    if tls_framed.write_all(&frame).is_err() {
-                                        break 'main;
-                                    }
-                                }
-                                ActiveStageOutput::GraphicsUpdate(r) => dirty.add(r.left, r.top, r.right.saturating_add(1), r.bottom.saturating_add(1)),
-                                _ => {}
-                            }
+                    // 화면에서 포커스가 빠짐 → 눌려 있던 키·버튼을 모두 뗀다 (원격에 Alt 등이 눌린 채 남지 않게)
+                    let fp_events = if val["type"] == "release_all" {
+                        input_db.release_all().into_vec()
+                    } else {
+                        let ops = parse_input_event(&val, &mut mouse);
+                        if ops.is_empty() {
+                            continue;
                         }
+                        input_db.apply(ops).into_vec()
+                    };
+                    if !send_input(&mut active_stage, &mut image, &mut tls_framed, &mut dirty, &fp_events) {
+                        break 'main;
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'main,
+            }
+        }
+
+        // 5a-2. 너무 빨라서 건너뛴 마지막 마우스 위치를 늦게라도 보낸다 (멈춘 위치가 원격과 어긋나지 않게)
+        if let Some(p) = mouse.take_pending() {
+            let fp_events = input_db.apply([Operation::MouseMove(p)]).into_vec();
+            if !send_input(&mut active_stage, &mut image, &mut tls_framed, &mut dirty, &fp_events) {
+                break 'main;
             }
         }
 
@@ -388,6 +401,7 @@ fn rdp_blocking_thread(
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => None,
             Err(e) => {
                 rdp_log!("[RDP] read_pdu error: {:#?}", e);
+                send_closed(&frame_tx, &format!("Connection lost: {e}"));
                 break 'main;
             }
         };
@@ -419,7 +433,24 @@ fn rdp_blocking_thread(
                             }
                             ActiveStageOutput::Terminate(reason) => {
                                 rdp_log!("[RDP] Server terminated session: {:?}", reason);
+                                send_closed(&frame_tx, &reason.to_string());
                                 break 'main;
+                            }
+                            // 서버가 재활성화를 요구함 (로그인 전환, 서버 쪽 해상도 변경 등) → 기능 교환을 다시 한다
+                            ActiveStageOutput::DeactivateAll => {
+                                rdp_log!("[RDP] Deactivate-All received; reactivating");
+                                let size = match reactivate(&params, io_channel_id, user_channel_id, &mut tls_framed, &mut active_stage) {
+                                    Ok(size) => size,
+                                    Err(e) => {
+                                        rdp_log!("[RDP] reactivation failed: {:#}", e);
+                                        send_closed(&frame_tx, &format!("Reactivation failed: {e:#}"));
+                                        break 'main;
+                                    }
+                                };
+                                image = DecodedImage::new(PixelFormat::RgbA32, size.width, size.height);
+                                dirty = Dirty::default();
+                                let info = format!(r#"{{"type":"init","width":{},"height":{}}}"#, size.width, size.height);
+                                let _ = frame_tx.blocking_send(info.into_bytes());
                             }
                             _ => {}
                         }
@@ -427,6 +458,7 @@ fn rdp_blocking_thread(
                 }
                 Err(e) => {
                     rdp_log!("[RDP] active_stage.process error: {:?}", e);
+                    send_closed(&frame_tx, &format!("{e}"));
                     break 'main;
                 }
             }
@@ -480,6 +512,139 @@ fn rdp_blocking_thread(
 
     rdp_log!("[RDP] Session ended");
     Ok(())
+}
+
+/// 끊긴 이유를 화면 코드로 보낸다 (화면은 "연결 종료" 대신 이 문구를 보여 줌)
+fn send_closed(frame_tx: &mpsc::Sender<Vec<u8>>, reason: &str) {
+    let msg = serde_json::json!({ "type": "closed", "message": reason }).to_string();
+    let _ = frame_tx.blocking_send(msg.into_bytes());
+}
+
+type TlsFramed = ironrdp_blocking::Framed<TlsStream>;
+
+/// 입력 이벤트를 서버로 보낸다. 연결이 끊겼으면 false
+fn send_input(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    image: &mut DecodedImage,
+    framed: &mut TlsFramed,
+    dirty: &mut Dirty,
+    events: &[ironrdp_pdu::input::fast_path::FastPathInputEvent],
+) -> bool {
+    if events.is_empty() {
+        return true;
+    }
+    if let Ok(outputs) = active_stage.process_fastpath_input(image, events) {
+        for out in outputs {
+            match out {
+                ActiveStageOutput::ResponseFrame(frame) => {
+                    if framed.write_all(&frame).is_err() {
+                        return false;
+                    }
+                }
+                ActiveStageOutput::GraphicsUpdate(r) => dirty.add(r.left, r.top, r.right.saturating_add(1), r.bottom.saturating_add(1)),
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Deactivation-Reactivation 절차: 기능 교환과 마무리 단계를 다시 하고 새 화면 크기를 돌려준다
+fn reactivate(
+    params: &RdpParams,
+    io_channel_id: u16,
+    user_channel_id: u16,
+    framed: &mut TlsFramed,
+    active_stage: &mut ironrdp_session::ActiveStage,
+) -> anyhow::Result<connector::DesktopSize> {
+    // 절차 동안은 응답을 기다려야 하므로 읽기 제한을 잠시 늘린다
+    let set_timeout = |f: &TlsFramed, ms: u64| {
+        f.get_inner().0.get_ref().set_read_timeout(Some(Duration::from_millis(ms))).ok();
+    };
+    set_timeout(framed, 30_000);
+    let mut seq = ConnectionActivationSequence::new(build_config(params), io_channel_id, user_channel_id);
+    let mut buf = ironrdp_core::WriteBuf::new();
+    let result = loop {
+        buf.clear();
+        let written = if let Some(hint) = seq.next_pdu_hint() {
+            let pdu = framed.read_by_hint(hint)?;
+            seq.step(&pdu, framed.last_read_at(), &mut buf)?
+        } else {
+            seq.step_no_input(&mut buf)?
+        };
+        if let Some(n) = written.size() {
+            framed.write_all(&buf[..n])?;
+        }
+        match seq.connection_activation_state() {
+            ConnectionActivationState::Finalized {
+                desktop_size,
+                share_id,
+                static_channel_chunk_size,
+                enable_server_pointer,
+                pointer_software_rendering,
+                ..
+            } => {
+                anyhow::ensure!(
+                    active_stage.reactivate(
+                        io_channel_id,
+                        user_channel_id,
+                        share_id,
+                        enable_server_pointer,
+                        pointer_software_rendering,
+                        static_channel_chunk_size,
+                    ),
+                    "invalid virtual channel chunk size"
+                );
+                break Ok(desktop_size);
+            }
+            ConnectionActivationState::Redirected { .. } => {
+                break Err(anyhow::anyhow!("The server redirected the connection to another host, which is not supported yet"))
+            }
+            _ => {}
+        }
+    };
+    set_timeout(framed, 10);
+    result
+}
+
+/// 마우스 이동은 16ms(약 60fps)마다 한 번만 보낸다. 건너뛴 마지막 위치는 보관했다가 나중에 보낸다
+#[derive(Default)]
+struct MouseThrottle {
+    last: Option<std::time::Instant>,
+    pending: Option<MousePosition>,
+}
+
+impl MouseThrottle {
+    const INTERVAL: Duration = Duration::from_millis(16);
+
+    fn ready(&self) -> bool {
+        self.last.map_or(true, |t| t.elapsed() >= Self::INTERVAL)
+    }
+
+    /// 지금 보낼 수 있으면 true. 아니면 위치를 보관한다
+    fn moved(&mut self, p: MousePosition) -> bool {
+        if self.ready() {
+            self.last = Some(std::time::Instant::now());
+            self.pending = None;
+            true
+        } else {
+            self.pending = Some(p);
+            false
+        }
+    }
+
+    /// 클릭·휠은 좌표를 직접 보내므로 보관한 이동은 버린다
+    fn clear(&mut self) {
+        self.pending = None;
+    }
+
+    fn take_pending(&mut self) -> Option<MousePosition> {
+        if self.pending.is_some() && self.ready() {
+            self.last = Some(std::time::Instant::now());
+            return self.pending.take();
+        }
+        None
+    }
 }
 
 // ─── 클립보드 (CLIPRDR, 텍스트만) ────────────────────────────────────────────
@@ -636,39 +801,36 @@ fn send_cursor(p: &ironrdp_graphics::pointer::DecodedPointer, frame_tx: &mpsc::S
 
 // ─── JSON input event → IronRDP Operations ─────────────────────────────────
 
-fn parse_input_event(
-    val: &serde_json::Value,
-    last_mouse_ms: &mut u64,
-    now_ms: u64,
-) -> Vec<Operation> {
+fn parse_input_event(val: &serde_json::Value, mouse: &mut MouseThrottle) -> Vec<Operation> {
     let ty = val["type"].as_str().unwrap_or("");
     let mut ops = Vec::new();
+    let xy = || MousePosition {
+        x: val["x"].as_u64().unwrap_or(0) as u16,
+        y: val["y"].as_u64().unwrap_or(0) as u16,
+    };
 
     match ty {
         "mouse" => {
-            // Throttle mouse moves to ~60 fps (16 ms)
-            if now_ms.saturating_sub(*last_mouse_ms) < 16 { return ops; }
-            *last_mouse_ms = now_ms;
-            let x = val["x"].as_u64().unwrap_or(0) as u16;
-            let y = val["y"].as_u64().unwrap_or(0) as u16;
-            ops.push(Operation::MouseMove(MousePosition { x, y }));
-        }
-        "mouse_down" => {
-            let btn = val["button"].as_u64().unwrap_or(0) as u8;
-            if let Some(b) = MouseButton::from_web_button(btn) {
-                let x = val["x"].as_u64().unwrap_or(0) as u16;
-                let y = val["y"].as_u64().unwrap_or(0) as u16;
-                ops.push(Operation::MouseMove(MousePosition { x, y }));
-                ops.push(Operation::MouseButtonPressed(b));
+            let p = xy();
+            if mouse.moved(p) {
+                ops.push(Operation::MouseMove(p));
             }
         }
-        "mouse_up" => {
+        "mouse_down" | "mouse_up" => {
             let btn = val["button"].as_u64().unwrap_or(0) as u8;
             if let Some(b) = MouseButton::from_web_button(btn) {
-                let x = val["x"].as_u64().unwrap_or(0) as u16;
-                let y = val["y"].as_u64().unwrap_or(0) as u16;
-                ops.push(Operation::MouseMove(MousePosition { x, y }));
-                ops.push(Operation::MouseButtonReleased(b));
+                mouse.clear();
+                ops.push(Operation::MouseMove(xy()));
+                ops.push(if ty == "mouse_down" { Operation::MouseButtonPressed(b) } else { Operation::MouseButtonReleased(b) });
+            }
+        }
+        // 휠: 화면 코드가 Windows 단위(한 칸 = 120, 위로 굴리면 +)로 바꿔서 보낸다
+        "wheel" => {
+            let units = val["delta"].as_i64().unwrap_or(0).clamp(-1200, 1200) as i16;
+            if units != 0 {
+                mouse.clear();
+                ops.push(Operation::MouseMove(xy()));
+                ops.push(Operation::WheelRotations(WheelRotations { is_vertical: true, rotation_units: units }));
             }
         }
         "key" => {
@@ -792,7 +954,16 @@ fn web_code_to_scancode(code: &str) -> Option<Scancode> {
         "PageDown"      => (true,  0x51),
         "Insert"        => (true,  0x52),
         "Delete"        => (true,  0x53),
-        "MetaLeft"|"MetaRight" => (true, 0x5B),
+        "MetaLeft"      => (true,  0x5B),
+        "MetaRight"     => (true,  0x5C),
+        "ContextMenu"   => (true,  0x5D),
+        "PrintScreen"   => (true,  0x37),
+        "IntlBackslash" => (false, 0x56),
+        "IntlRo"        => (false, 0x73),
+        "IntlYen"       => (false, 0x7D),
+        // 한/영(Lang1), 한자(Lang2): 한국어 키보드의 전용 키
+        "Lang1"         => (false, 0x72),
+        "Lang2"         => (false, 0x71),
         _ => return None,
     };
     Some(Scancode::from_u8(extended, sc))
@@ -848,9 +1019,17 @@ fn check_cert(host: &str, port: u16, der: &[u8]) -> Result<(), String> {
 
 /// 사용자가 확인한 RDP 서버 인증서를 저장
 #[tauri::command]
-pub fn trust_rdp_cert(host: String, port: u16) -> Result<(), String> {
+pub fn trust_rdp_cert(host: String, port: u16, fingerprint: String) -> Result<(), String> {
     let id = format!("{}:{}", host, port);
-    let fp = pending_certs().lock().unwrap().remove(&id).ok_or("No pending certificate — connect again first")?;
+    // 사용자가 본 지문과 지금 대기 중인 지문이 같을 때만 저장 (그사이 다른 접속이 바꿔 놓았으면 거부)
+    let fp = {
+        let mut pending = pending_certs().lock().unwrap();
+        match pending.get(&id) {
+            Some(fp) if *fp == fingerprint => pending.remove(&id).unwrap(),
+            Some(_) => return Err("The certificate changed while waiting for confirmation — connect again".into()),
+            None => return Err("No pending certificate — connect again first".into()),
+        }
+    };
     let mut certs = load_certs();
     certs.insert(id, fp);
     let text = serde_json::to_string_pretty(&certs).map_err(|e| e.to_string())?;
@@ -862,7 +1041,7 @@ fn tls_upgrade(stream: TcpStream, server_name: String) -> anyhow::Result<(TlsStr
 
     let mut config = rustls::ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoCertVerification))
+        .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier::new()))
         .with_no_client_auth();
 
     config.resumption = rustls::client::Resumption::disabled();
@@ -925,7 +1104,8 @@ fn build_config(p: &RdpParams) -> connector::Config {
     connector::Config {
         credentials: Credentials::UsernamePassword { username: p.username.clone(), password: p.password.clone() },
         domain: if domain.is_empty() { None } else { Some(domain.to_string()) },
-        enable_tls: false,
+        // NLA(CredSSP)를 먼저 쓰고, NLA를 끈 서버(xrdp 등)는 TLS 보안으로 접속한다
+        enable_tls: true,
         enable_credssp: true,
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
@@ -989,12 +1169,23 @@ fn build_config(p: &RdpParams) -> connector::Config {
     }
 }
 
-// ─── TLS Certificate Skip ────────────────────────────────────────────────────
+// ─── TLS 인증서 검증 ─────────────────────────────────────────────────────────
+// 자체 서명 인증서가 대부분이라 인증서 체인은 확인하지 않고, 지문 고정(check_cert)으로 확인한다.
+// 대신 TLS 핸드셰이크 서명은 반드시 검증한다: 서버가 그 인증서의 개인 키를 가졌는지 확인해야
+// 진짜 서버의 인증서를 그대로 내미는 중간자를 막을 수 있다.
 
 #[derive(Debug)]
-struct NoCertVerification;
+struct PinnedCertVerifier {
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
 
-impl rustls::client::danger::ServerCertVerifier for NoCertVerification {
+impl PinnedCertVerifier {
+    fn new() -> Self {
+        Self { algs: rustls::crypto::ring::default_provider().signature_verification_algorithms }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
     fn verify_server_cert(
         &self,
         _: &rustls::pki_types::CertificateDer<'_>,
@@ -1002,53 +1193,29 @@ impl rustls::client::danger::ServerCertVerifier for NoCertVerification {
         _: &rustls::pki_types::ServerName<'_>,
         _: &[u8],
         _: rustls::pki_types::UnixTime,
-    ) -> Result<
-        rustls::client::danger::ServerCertVerified,
-        rustls::Error,
-    > {
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
         &self,
-        _: &[u8],
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<
-        rustls::client::danger::HandshakeSignatureValid,
-        rustls::Error,
-    > {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
     }
 
     fn verify_tls13_signature(
         &self,
-        _: &[u8],
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<
-        rustls::client::danger::HandshakeSignatureValid,
-        rustls::Error,
-    > {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        use rustls::SignatureScheme;
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA1,
-            SignatureScheme::ECDSA_SHA1_Legacy,
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-            SignatureScheme::ED448,
-        ]
+        self.algs.supported_schemes()
     }
 }

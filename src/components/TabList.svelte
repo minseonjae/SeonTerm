@@ -2,17 +2,9 @@
   // 전체 탭 목록 (탭이 많을 때 검색해서 바로 이동)
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import type { Tab } from '../lib/types';
+  import { KIND_ICONS, type Tab } from '../lib/types';
 
   let { x, y, onclose }: { x: number; y: number; onclose: () => void } = $props();
-
-  const icons: Record<Tab['kind'], string> = {
-    ssh: 'ti-terminal-2',
-    local: 'ti-prompt',
-    sftp: 'ti-folders',
-    rdp: 'ti-device-desktop',
-    vnc: 'ti-screen-share',
-  };
 
   let query = $state('');
   let cursor = $state(0);
@@ -46,6 +38,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
+    if (e.isComposing) return; // 한글 조합 중의 Enter는 글자 확정용
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       cursor = Math.min(filtered.length - 1, cursor + 1);
@@ -94,11 +87,15 @@
         tabindex="-1"
         aria-selected={tab.id === app.activeId}
         onclick={() => go(tab)}
-        onkeydown={(e) => e.key === 'Enter' && go(tab)}
+        onkeydown={(e) => {
+          if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+          e.preventDefault();
+          go(tab);
+        }}
         onmousemove={() => (cursor = i)}
       >
         <span class="dot {tab.status}"></span>
-        <i class="ti {icons[tab.kind]} kc-{tab.kind}"></i>
+        <i class="ti {KIND_ICONS[tab.kind]} kc-{tab.kind}"></i>
         <span class="title">{tab.title}</span>
         {#if tab.session}<span class="host">{tab.session.username ? tab.session.username + '@' : ''}{tab.session.host}</span>{/if}
         <button
@@ -162,6 +159,10 @@
   }
   .item.cur {
     background: var(--accent-soft);
+  }
+  .item:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
   .item.active .title {
     font-weight: 600;

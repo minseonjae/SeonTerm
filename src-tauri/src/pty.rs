@@ -36,7 +36,6 @@ pub async fn spawn_pty(
     rows: u16,
     cols: u16,
     // 로그 파일 이름용 메타데이터 (host가 없으면 로컬 셸 → 로그 안 남김)
-    session_name: Option<String>,
     host: Option<String>,
     username: Option<String>,
     port: Option<u16>,
@@ -98,10 +97,9 @@ pub async fn spawn_pty(
     if settings.enable_ssh_log {
         if let Some(log_host) = host {
             let log_user = username.unwrap_or_else(|| "unknown".to_string());
-            let log_name = session_name.unwrap_or_else(|| log_host.clone());
             let log_sess = crate::session::Session {
                 id: session_id.clone(),
-                name: log_name,
+                name: log_host.clone(),
                 session_type: crate::session::SessionType::SSH,
                 host: log_host,
                 port: port.unwrap_or(22),
@@ -111,7 +109,7 @@ pub async fn spawn_pty(
             let mut manager = state.ssh_log_manager.lock().await;
             match manager.start_log(&session_id, &log_sess, &settings) {
                 Ok(_) => logging = true,
-                Err(e) => dlog!("Failed to start log for {}: {}", session_id, e),
+                Err(e) => manager.report_error(&e),
             }
         }
     }

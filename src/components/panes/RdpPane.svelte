@@ -2,7 +2,8 @@
   // RDP 화면. Rust(IronRDP)가 화면 조각을 WebSocket으로 보내고, 여기서 canvas에 그린다.
   //  - 첫 메시지: JSON {"type":"init","width","height"}
   //  - 이후: 바이너리 "FRME" + x,y,w,h,totalW,totalH(u16 LE) + RGBA 픽셀
-  //  - 입력: JSON {type:'mouse'|'mouse_down'|'mouse_up'|'key', ...}
+  //  - 입력: JSON {type:'mouse'|'mouse_down'|'mouse_up'|'wheel'|'key'|'release_all', ...}
+  //  - 끊김 사유: JSON {"type":"closed","message"}
   import { onMount } from 'svelte';
   import { app } from '../../lib/state.svelte';
   import { t } from '../../lib/i18n';
@@ -21,6 +22,7 @@
   let desktopW = 0;
   let desktopH = 0;
   let closedReason = $state<string | null>(null);
+  let serverReason = '';
   let failed = false;
   let disposed = false;
 
@@ -30,11 +32,13 @@
     tab.session?.username && tab.session?.password ? { user: tab.session.username, pw: tab.session.password } : null,
   );
 
-  /** 접속 해상도: '창 크기에 맞춤'이면 지금 보이는 영역 크기 */
+  /** 접속 해상도: '창 크기에 맞춤'이면 지금 보이는 영역 크기.
+   *  숨은 탭(앱 시작 때 복원된 탭 등)은 크기가 0이므로 탭 화면 전체(.workspace) 크기를 쓴다 */
   function resolution(o: RdpOptions): { width: number; height: number } {
     if (o.resolution === 'fit') {
-      const w = box?.clientWidth || 1600;
-      const h = box?.clientHeight || 900;
+      const area = box?.clientWidth ? box : document.querySelector<HTMLElement>('.workspace');
+      const w = area?.clientWidth || 1600;
+      const h = area?.clientHeight || 900;
       return { width: Math.max(800, w), height: Math.max(600, h) };
     }
     if (o.resolution === 'custom') return { width: o.width, height: o.height };
@@ -51,6 +55,7 @@
     const s = tab.session!;
     if (!creds) return;
     closedReason = null;
+    serverReason = '';
     failed = false;
     app.setStatus(id, 'connecting');
     // 이전 연결을 먼저 떼어 놓고 닫는다 (닫힘 이벤트가 새 접속의 상태를 "끊김"으로 덮어쓰지 않게)
@@ -84,11 +89,12 @@
         };
         sock.onclose = (ev) => {
           if (ws !== sock || failed) return;
+          const reason = serverReason || ev.reason || t('rdp.closed');
           if (tab.status === 'connected') {
             app.setStatus(id, 'disconnected');
-            closedReason = ev.reason || t('rdp.closed');
+            closedReason = reason;
           } else if (opened) {
-            app.setStatus(id, 'error', ev.reason || t('rdp.closed'));
+            app.setStatus(id, 'error', reason);
           }
         };
       });
@@ -107,6 +113,9 @@
           desktopH = canvas.height = msg.height;
           app.setStatus(id, 'connected');
           canvas.focus();
+        } else if (msg.type === 'closed') {
+          // 서버가 끊은 이유 (다른 사용자 로그인, 로그오프 등) → 닫힐 때 표시
+          serverReason = msg.message ?? '';
         } else if (msg.type === 'cursor') {
           // 서버가 기본 커서 / 숨김을 알림 (커서를 내 PC에서 그릴 때)
           cursorCss = msg.kind === 'none' ? 'none' : 'default';
@@ -174,7 +183,7 @@
       return;
     }
     try {
-      await api.trustRdpCert(c.host, c.port);
+      await api.trustRdpCert(c.host, c.port, c.fp);
       // 확인창을 기다리는 사이 탭이 닫혔으면 다시 접속하지 않는다 (비밀번호 전송 방지)
       if (disposed) return;
       connect();
@@ -237,7 +246,24 @@
   function onKey(e: KeyboardEvent, down: boolean) {
     e.preventDefault();
     e.stopPropagation();
-    send({ type: 'key', code: e.code, key: e.key, down });
+    send({ type: 'key', code: e.code, down });
+  }
+
+  // 휠: Windows 단위(한 칸 = 120, 위로 굴리면 +)로 바꿔 보낸다. 터치패드의 작은 값은 모았다가 보낸다
+  let wheelAcc = 0;
+  function onWheel(e: WheelEvent) {
+    e.preventDefault();
+    const px = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaMode === 2 ? e.deltaY * 800 : e.deltaY;
+    wheelAcc += -px * 1.2;
+    if (Math.abs(wheelAcc) < 12) return;
+    const delta = Math.max(-1200, Math.min(1200, Math.round(wheelAcc)));
+    wheelAcc = 0;
+    send({ type: 'wheel', ...pos(e), delta });
+  }
+
+  /** 화면을 벗어나면(Alt+Tab, 다른 탭 클릭 등) 눌려 있던 키·버튼을 모두 뗀다 → 원격에 Alt 등이 눌린 채 남지 않게 */
+  function releaseAll() {
+    send({ type: 'release_all' });
   }
 
   onMount(() => {
@@ -296,12 +322,17 @@
     style:cursor={cursorCss}
     onfocus={syncLocalClipboard}
     onmouseenter={syncLocalClipboard}
-    onmousemove={(e) => send({ type: 'mouse', ...pos(e), buttons: e.buttons })}
-    onmousedown={(e) => {
+    data-remote-input
+    onpointermove={(e) => send({ type: 'mouse', ...pos(e) })}
+    onpointerdown={(e) => {
       canvas.focus();
+      // 화면 밖에서 버튼을 떼도 떼는 신호가 가도록 포인터를 붙잡는다
+      canvas.setPointerCapture(e.pointerId);
       send({ type: 'mouse_down', ...pos(e), button: e.button });
     }}
-    onmouseup={(e) => send({ type: 'mouse_up', ...pos(e), button: e.button })}
+    onpointerup={(e) => send({ type: 'mouse_up', ...pos(e), button: e.button })}
+    onwheel={onWheel}
+    onblur={releaseAll}
     oncontextmenu={(e) => e.preventDefault()}
     onkeydown={(e) => onKey(e, true)}
     onkeyup={(e) => onKey(e, false)}

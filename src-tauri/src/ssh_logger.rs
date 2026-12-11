@@ -3,6 +3,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use tauri::Emitter;
+
 use crate::AppState;
 
 pub struct SshLogEntry {
@@ -10,11 +14,17 @@ pub struct SshLogEntry {
     pub active: bool, // Set to true once the shell is ready
     pub line_buffer: Vec<char>,
     pub cursor: usize,
+    /// 조각 끝에서 잘린 이스케이프 시퀀스 (다음 조각 앞에 붙여서 마저 해석)
+    esc: Vec<char>,
+    /// 쓰기 실패를 이미 알렸는지 (한 번만 알림)
+    failed: bool,
 }
 
 pub struct SshLogManager {
     pub logs: HashMap<String, SshLogEntry>,
     pub log_directory: PathBuf,
+    /// 로그 실패를 화면에 알리는 데 쓴다 (앱 시작 때 넣음)
+    app: Option<tauri::AppHandle>,
 }
 
 impl SshLogManager {
@@ -23,6 +33,19 @@ impl SshLogManager {
         SshLogManager {
             logs: HashMap::new(),
             log_directory: dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("seonterm-logs"),
+            app: None,
+        }
+    }
+
+    pub fn set_app(&mut self, app: tauri::AppHandle) {
+        self.app = Some(app);
+    }
+
+    /// 로그를 만들거나 쓰지 못했음을 화면에 알린다 (토스트)
+    pub fn report_error(&self, message: &str) {
+        dlog!("[log] {}", message);
+        if let Some(app) = &self.app {
+            let _ = app.emit("log-error", message.to_string());
         }
     }
 
@@ -49,7 +72,7 @@ impl SshLogManager {
         fs::create_dir_all(&dir)
             .map_err(|e| format!("Failed to create log directory: {}", e))?;
 
-        let (y, m, d, h, min, s) = kst_now();
+        let (y, m, d, h, min, s) = local_now();
 
         let type_str = format!("{:?}", session.session_type);
         let mut filename_tmpl = if session.session_type == crate::session::SessionType::SFTP {
@@ -103,6 +126,8 @@ impl SshLogManager {
                 active: false,
                 line_buffer: Vec::new(),
                 cursor: 0,
+                esc: Vec::new(),
+                failed: false,
             },
         );
 
@@ -110,10 +135,21 @@ impl SshLogManager {
     }
 
     pub fn write_log(&mut self, session_id: &str, data: &str) {
-        if let Some(entry) = self.logs.get_mut(session_id) {
-            if entry.active {
-                Self::process_data(entry, data);
-            }
+        let Some(entry) = self.logs.get_mut(session_id) else { return };
+        if !entry.active {
+            return;
+        }
+        Self::process_data(entry, data);
+        self.check_failed(session_id);
+    }
+
+    /// 쓰기에 실패한 로그가 있으면 한 번만 알린다
+    fn check_failed(&mut self, session_id: &str) {
+        let Some(entry) = self.logs.get_mut(session_id) else { return };
+        if entry.failed {
+            entry.failed = false;
+            entry.active = false; // 같은 오류를 계속 내지 않게 이 로그는 멈춘다
+            self.report_error("Failed to write the log file (disk full or no permission)");
         }
     }
 
@@ -135,8 +171,9 @@ impl SshLogManager {
     /// 지금 줄을 파일에 쓰고 비운다
     fn flush_line(entry: &mut SshLogEntry) {
         let line: String = entry.line_buffer.iter().collect();
-        entry.file.write_all(format!("{}\n", line.trim_end()).as_bytes()).ok();
-        entry.file.flush().ok();
+        if entry.file.write_all(format!("{}\n", line.trim_end()).as_bytes()).and_then(|_| entry.file.flush()).is_err() {
+            entry.failed = true;
+        }
         entry.line_buffer.clear();
         entry.cursor = 0;
     }
@@ -145,9 +182,9 @@ impl SshLogManager {
         self.logs.contains_key(session_id)
     }
 
-    /// "YYYY-MM-DD HH:MM:SS" (한국 시간)
+    /// "YYYY-MM-DD HH:MM:SS" (이 PC의 시간대)
     pub fn timestamp() -> String {
-        let (y, m, d, h, min, s) = kst_now();
+        let (y, m, d, h, min, s) = local_now();
         format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, h, min, s)
     }
 
@@ -156,67 +193,27 @@ impl SshLogManager {
     }
 
     fn process_data(entry: &mut SshLogEntry, input: &str) {
-        let mut chars = input.chars().peekable();
-        while let Some(c) = chars.next() {
+        // 앞 조각 끝에서 잘린 이스케이프 시퀀스를 이어 붙인다
+        let mut chars: Vec<char> = std::mem::take(&mut entry.esc);
+        chars.extend(input.chars());
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
             if c == '\x1b' {
-                if let Some(&next) = chars.peek() {
-                    match next {
-                        '[' => {
-                            chars.next(); // consume '['
-                            let mut params = String::new();
-                            while let Some(&ch) = chars.peek() {
-                                chars.next();
-                                if ch.is_ascii_digit() || ch == ';' {
-                                    params.push(ch);
-                                } else if ch.is_ascii_alphabetic() || ch == '~' {
-                                    // Handle clear line/screen ANSI codes visually
-                                    if ch == 'K' {
-                                        if params.is_empty() || params == "0" {
-                                            // clear to end of line
-                                            entry.line_buffer.truncate(entry.cursor);
-                                        } else if params == "1" {
-                                            // clear to beginning of line
-                                            for i in 0..entry.cursor {
-                                                if i < entry.line_buffer.len() {
-                                                    entry.line_buffer[i] = ' ';
-                                                }
-                                            }
-                                        } else if params == "2" {
-                                            // clear entire line
-                                            entry.line_buffer.clear();
-                                            entry.cursor = 0;
-                                        }
-                                    } else if ch == 'C' {
-                                        // Cursor right
-                                        let n: usize = params.parse().unwrap_or(1);
-                                        entry.cursor = std::cmp::min(entry.cursor + n, entry.line_buffer.len());
-                                    } else if ch == 'D' {
-                                        // Cursor left
-                                        let n: usize = params.parse().unwrap_or(1);
-                                        entry.cursor = entry.cursor.saturating_sub(n);
-                                    }
-                                    break;
-                                }
-                            }
+                match Self::escape(entry, &chars[i..]) {
+                    Some(len) => i += len,
+                    None => {
+                        // 시퀀스가 이 조각에서 끝나지 않음 → 다음 조각을 기다린다 (끝나지 않는 시퀀스는 버림)
+                        if chars.len() - i < 4096 {
+                            entry.esc = chars[i..].to_vec();
                         }
-                        ']' => {
-                            chars.next(); // consume ']'
-                            while let Some(&ch) = chars.peek() {
-                                chars.next();
-                                if ch == '\x07' || ch == '\x1b' {
-                                    if ch == '\x1b' { chars.next(); } // maybe consume '\\'
-                                    break;
-                                }
-                            }
-                        }
-                        '(' | ')' => {
-                            chars.next(); // select character set
-                            chars.next(); // the set
-                        }
-                        _ => { chars.next(); } // unknown ESC
+                        return;
                     }
                 }
-            } else if c == '\x08' || c == '\x7f' {
+                continue;
+            }
+            i += 1;
+            if c == '\x08' || c == '\x7f' {
                 // Backspace
                 if entry.cursor > 0 {
                     entry.cursor -= 1;
@@ -236,11 +233,85 @@ impl SshLogManager {
             }
         }
     }
+
+    /// ESC로 시작하는 시퀀스 하나를 처리하고 길이를 돌려준다. 끝까지 오지 않았으면 None
+    fn escape(entry: &mut SshLogEntry, s: &[char]) -> Option<usize> {
+        let next = *s.get(1)?;
+        match next {
+            '[' => {
+                // CSI: 숫자·';'·'?' 등 매개변수 뒤에 끝 글자(@~ 범위) 하나
+                let mut params = String::new();
+                for (k, &ch) in s.iter().enumerate().skip(2) {
+                    if ('@'..='~').contains(&ch) {
+                        Self::csi(entry, &params, ch);
+                        return Some(k + 1);
+                    }
+                    params.push(ch);
+                }
+                None
+            }
+            ']' => {
+                // OSC(창 제목 등): BEL 또는 ESC \ 로 끝남
+                for k in 2..s.len() {
+                    if s[k] == '\x07' {
+                        return Some(k + 1);
+                    }
+                    if s[k] == '\x1b' {
+                        s.get(k + 1)?;
+                        return Some(k + 2);
+                    }
+                }
+                None
+            }
+            // 문자 집합 선택: ESC ( B 처럼 글자 하나가 더 붙음
+            '(' | ')' => {
+                s.get(2)?;
+                Some(3)
+            }
+            _ => Some(2),
+        }
+    }
+
+    /// 줄 지우기·커서 좌우 이동만 반영한다 (색 등 나머지는 버림)
+    fn csi(entry: &mut SshLogEntry, params: &str, ch: char) {
+        match ch {
+            'K' => match params {
+                "" | "0" => entry.line_buffer.truncate(entry.cursor),
+                "1" => {
+                    let end = entry.cursor.min(entry.line_buffer.len());
+                    entry.line_buffer[..end].iter_mut().for_each(|c| *c = ' ');
+                }
+                "2" => {
+                    entry.line_buffer.clear();
+                    entry.cursor = 0;
+                }
+                _ => {}
+            },
+            'C' => {
+                let n: usize = params.parse().unwrap_or(1);
+                entry.cursor = std::cmp::min(entry.cursor + n, entry.line_buffer.len());
+            }
+            'D' => {
+                let n: usize = params.parse().unwrap_or(1);
+                entry.cursor = entry.cursor.saturating_sub(n);
+            }
+            _ => {}
+        }
+    }
 }
 
-/// 유닉스 시간(초) → 한국 시간 (년, 월, 일, 시, 분, 초). 날짜 계산은 Howard Hinnant의 civil-from-days
-pub fn kst_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let local = secs + 9 * 3600;
+/// 이 PC의 UTC 기준 시차(분). 화면 코드가 시작할 때 알려 준다 (그 전에는 한국 시간)
+static UTC_OFFSET_MIN: AtomicI32 = AtomicI32::new(9 * 60);
+
+/// 화면 코드가 알려 주는 PC 시간대 (분 단위, 한국은 540)
+#[tauri::command]
+pub fn set_utc_offset(minutes: i32) {
+    UTC_OFFSET_MIN.store(minutes.clamp(-14 * 60, 14 * 60), Ordering::Relaxed);
+}
+
+/// 유닉스 시간(초) → 이 PC 시간대의 (년, 월, 일, 시, 분, 초). 날짜 계산은 Howard Hinnant의 civil-from-days
+pub fn local_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let local = secs + i64::from(UTC_OFFSET_MIN.load(Ordering::Relaxed)) * 60;
     let days = local.div_euclid(86400);
     let rem = local.rem_euclid(86400);
     let z = days + 719468;
@@ -255,13 +326,13 @@ pub fn kst_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (y, m as u32, d as u32, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
 }
 
-/// 지금 시각 (한국 시간)
-fn kst_now() -> (i64, u32, u32, u32, u32, u32) {
+/// 지금 시각 (이 PC 시간대)
+fn local_now() -> (i64, u32, u32, u32, u32, u32) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    kst_parts(secs)
+    local_parts(secs)
 }
 
 // =============================================

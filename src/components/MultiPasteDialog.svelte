@@ -5,6 +5,7 @@
   import { t } from '../lib/i18n';
   import Modal from './Modal.svelte';
   import * as api from '../lib/api';
+  import { IS_MAC } from '../lib/shortcuts';
 
   const terms = app.terminalTabs.filter((x) => x.status === 'connected');
   let text = $state('');
@@ -44,6 +45,15 @@
     app.toast(t('mp.sent', { n: ids.length }), 'success');
     app.multiPasteOpen = false;
   }
+
+  // 내용 칸에서 Enter는 줄바꿈, Ctrl(macOS는 Cmd)+Enter는 보내기
+  function onTextKey(e: KeyboardEvent) {
+    if (e.key !== 'Enter' || e.isComposing || e.shiftKey || e.altKey) return;
+    if (IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      send();
+    }
+  }
 </script>
 
 <Modal title={t('mp.title')} width={560} onclose={() => (app.multiPasteOpen = false)}>
@@ -52,7 +62,7 @@
   {:else}
     <label class="field">
       <span>{t('mp.content')} <small>({lines} {t('mp.lines')})</small></span>
-      <textarea bind:value={text} rows="7" spellcheck="false" oninput={() => (error = '')}></textarea>
+      <textarea bind:value={text} rows="7" spellcheck="false" oninput={() => (error = '')} onkeydown={onTextKey}></textarea>
     </label>
     <label class="check">
       <input type="checkbox" bind:checked={pressEnter} />

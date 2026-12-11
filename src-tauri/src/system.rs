@@ -106,6 +106,16 @@ pub async fn open_log_directory(app: tauri::AppHandle, kind: String) -> Result<S
     Ok(dir)
 }
 
+/// 터미널에서 누른 링크를 기본 브라우저로 연다 (http·https만)
+#[tauri::command]
+pub fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(format!("Not a web link: {}", url));
+    }
+    app.opener().open_url(url, None::<&str>).map_err(|e| format!("Failed to open link: {}", e))
+}
+
 /// SSH 서버 포트에 TCP 연결이 되는지만 확인한다 (ID 입력 화면을 띄우기 전에 사용, 5초 제한)
 #[tauri::command]
 pub async fn check_tcp(host: String, port: u16) -> Result<(), String> {

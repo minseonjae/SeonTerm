@@ -132,8 +132,9 @@ pub async fn connect_sftp(
             ..Default::default()
         };
         let mut lm = state.ssh_log_manager.lock().await;
-        if lm.start_log(&session_id, &log_sess, &settings).is_ok() {
-            lm.enable_writing(&session_id);
+        match lm.start_log(&session_id, &log_sess, &settings) {
+            Ok(()) => lm.enable_writing(&session_id),
+            Err(e) => lm.report_error(&e),
         }
     }
     log(&state, &session_id, &format!("CONNECT {}@{}:{} (home {})", username, host, port, home)).await;
@@ -224,6 +225,16 @@ pub struct RemoteItem {
 pub struct TransferResult {
     pub files: usize,
     pub bytes: u64,
+    /// 읽을 수 없어서 건너뛴 항목 수 (권한 없음, 폴더를 가리키는 링크 등)
+    pub skipped: usize,
+}
+
+/// 덮어쓸 파일이 있어서 전송하지 않았음을 알리는 오류 접두어: "SFTP_EXISTS|개수|이름1, 이름2..."
+const EXISTS: &str = "SFTP_EXISTS";
+
+fn exists_error(names: &[String]) -> String {
+    let shown: Vec<&str> = names.iter().take(5).map(|s| s.as_str()).collect();
+    format!("{}|{}|{}", EXISTS, names.len(), shown.join(", "))
 }
 
 /// 진행률 이벤트 보내기 (150ms 간격)
@@ -276,8 +287,13 @@ fn safe_local_name(name: &str) -> Result<&str, String> {
 
 /// 원격 경로 아래 모든 파일을 (원격 경로, 상대 경로, 크기)로, 폴더를 상대 경로로 모은다
 /// `check_names`: 받기처럼 로컬에 파일을 만들 때만 서버가 준 이름을 검사한다 (삭제에는 필요 없음)
-/// 하위의 심볼릭 링크는 따라가지 않는다: 삭제는 링크만 지우고, 받기는 폴더를 가리키는 링크를 건너뛴다.
-async fn walk_remote(sftp: &SftpSession, root: &str, check_names: bool) -> Result<(Vec<(String, String, u64)>, Vec<String>), String> {
+/// 하위의 심볼릭 링크는 따라가지 않는다: 삭제는 링크만 지우고, 받기는 폴더를 가리키는 링크를 건너뛴다(건너뛴 수는 `skipped`에 더함).
+async fn walk_remote(
+    sftp: &SftpSession,
+    root: &str,
+    check_names: bool,
+    skipped: &mut usize,
+) -> Result<(Vec<(String, String, u64)>, Vec<String>), String> {
     let mut files = Vec::new();
     let mut dirs = vec![String::new()];
     let mut stack = vec![(root.to_string(), String::new())];
@@ -296,6 +312,7 @@ async fn walk_remote(sftp: &SftpSession, root: &str, check_names: bool) -> Resul
             // 받기: 폴더를 가리키는 링크는 파일처럼 열면 실패하므로 건너뛴다
             if check_names && e.file_type().is_symlink() {
                 if matches!(sftp.metadata(&full).await, Ok(m) if m.is_dir()) {
+                    *skipped += 1;
                     continue;
                 }
             }
@@ -310,16 +327,33 @@ async fn walk_remote(sftp: &SftpSession, root: &str, check_names: bool) -> Resul
     Ok((files, dirs))
 }
 
-/// 원격 파일 하나를 로컬로 (취소되면 받다 만 파일 삭제)
+/// 원격 파일 하나를 로컬로.
+/// "<이름>.part"에 받은 뒤 다 받으면 원래 이름으로 바꾼다 → 받다가 끊기거나 취소돼도 같은 이름의 기존 파일은 그대로 남는다.
 async fn copy_down(sftp: &SftpSession, remote: &str, local: &std::path::Path, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, String> {
+    let mut part = local.as_os_str().to_owned();
+    part.push(".part");
+    let part = std::path::PathBuf::from(part);
+    let r = copy_down_to(sftp, remote, &part, t, transfer_id).await;
+    let r = match r {
+        Ok(n) => tokio::fs::rename(&part, local)
+            .await
+            .map(|_| n)
+            .map_err(|e| format!("Failed to save {}: {}", local.display(), e)),
+        Err(e) => Err(e),
+    };
+    if r.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+    }
+    r
+}
+
+async fn copy_down_to(sftp: &SftpSession, remote: &str, local: &std::path::Path, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, String> {
     let mut src = sftp.open(remote).await.map_err(|e| err(&format!("Failed to open {}", remote), e))?;
     let mut dst = tokio::fs::File::create(local).await.map_err(|e| format!("Failed to create {}: {}", local.display(), e))?;
     let mut buf = vec![0u8; CHUNK];
     let mut n_total = 0u64;
     loop {
         if is_cancelled(transfer_id) {
-            drop(dst);
-            let _ = tokio::fs::remove_file(local).await;
             return Err(CANCELLED.into());
         }
         let n = src.read(&mut buf).await.map_err(|e| err("Download failed", e))?;
@@ -331,7 +365,8 @@ async fn copy_down(sftp: &SftpSession, remote: &str, local: &std::path::Path, t:
         t.p.done += n as u64;
         t.emit(false);
     }
-    dst.flush().await.ok();
+    // 파일 쓰기는 뒤에서 처리되므로 마지막 조각의 오류(디스크 가득 참 등)는 여기서 나온다
+    dst.flush().await.map_err(|e| format!("Failed to write {}: {}", local.display(), e))?;
     Ok(n_total)
 }
 
@@ -372,10 +407,12 @@ pub async fn sftp_download(
     items: Vec<RemoteItem>,
     local_dir: Option<String>,
     local_file: Option<String>,
+    overwrite: Option<bool>,
 ) -> Result<TransferResult, String> {
     let sftp = session(&state, &session_id).await?;
 
     // 1) 받을 파일 목록 만들기
+    let mut skipped = 0;
     let mut jobs: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
     let mut make_dirs: Vec<std::path::PathBuf> = Vec::new();
     for item in &items {
@@ -386,7 +423,7 @@ pub async fn sftp_download(
         }
         if item.is_dir {
             let base = std::path::Path::new(local_dir.as_deref().ok_or("No target folder")?).join(&name);
-            let (files, dirs) = walk_remote(&sftp, &item.path, true).await?;
+            let (files, dirs) = walk_remote(&sftp, &item.path, true, &mut skipped).await?;
             make_dirs.extend(dirs.iter().map(|d| base.join(d)));
             jobs.extend(files.into_iter().map(|(r, rel, size)| (r, base.join(rel), size)));
         } else {
@@ -396,6 +433,18 @@ pub async fn sftp_download(
             };
             let size = sftp.metadata(&item.path).await.ok().and_then(|m| m.size).unwrap_or(0);
             jobs.push((item.path.clone(), target, size));
+        }
+    }
+    // 같은 이름의 로컬 파일이 있으면 먼저 묻는다 (다른 이름으로 저장은 저장 창이 이미 물어봄)
+    let save_as = local_file.is_some() && items.len() == 1 && !items[0].is_dir;
+    if !overwrite.unwrap_or(false) && !save_as {
+        let existing: Vec<String> = jobs
+            .iter()
+            .filter(|j| j.1.exists())
+            .map(|j| j.1.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+            .collect();
+        if !existing.is_empty() {
+            return Err(exists_error(&existing));
         }
     }
     for d in &make_dirs {
@@ -420,7 +469,7 @@ pub async fn sftp_download(
     }
     t.emit(true);
     cancel_set().lock().map(|mut s| s.remove(&transfer_id)).ok();
-    result.map(|_| TransferResult { files: t.p.files_done, bytes: t.p.done })
+    result.map(|_| TransferResult { files: t.p.files_done, bytes: t.p.done, skipped })
 }
 
 /// 로컬 파일·폴더들을 원격 폴더(remote_dir)로 올린다 (폴더는 통째로)
@@ -432,10 +481,12 @@ pub async fn sftp_upload(
     transfer_id: String,
     local_paths: Vec<String>,
     remote_dir: String,
+    overwrite: Option<bool>,
 ) -> Result<TransferResult, String> {
     let sftp = session(&state, &session_id).await?;
 
     // 1) 올릴 파일 목록 만들기 (폴더는 안쪽까지)
+    let mut skipped = 0;
     let mut jobs: Vec<(std::path::PathBuf, String, u64)> = Vec::new();
     let mut make_dirs: Vec<String> = Vec::new();
     for lp in &local_paths {
@@ -445,24 +496,61 @@ pub async fn sftp_upload(
         if meta.is_dir() {
             let base = join(&remote_dir, &name);
             make_dirs.push(base.clone());
+            // 링크를 따라가므로 같은 폴더를 다시 도는 순환을 막는다
+            let mut seen = HashSet::new();
+            if let Ok(c) = std::fs::canonicalize(&p) {
+                seen.insert(c);
+            }
             let mut stack = vec![(p.clone(), base)];
             while let Some((dir, rdir)) = stack.pop() {
                 let rd = std::fs::read_dir(&dir).map_err(|e| format!("Cannot read {}: {}", dir.display(), e))?;
-                for e in rd.flatten() {
+                for e in rd {
+                    let Ok(e) = e else {
+                        skipped += 1;
+                        continue;
+                    };
                     let ename = e.file_name().to_string_lossy().to_string();
                     let rpath = join(&rdir, &ename);
-                    match e.metadata() {
+                    // fs::metadata는 링크를 따라가서 대상이 폴더인지 파일인지 알려 준다
+                    match std::fs::metadata(e.path()) {
                         Ok(m) if m.is_dir() => {
+                            let first = std::fs::canonicalize(e.path()).map(|c| seen.insert(c)).unwrap_or(true);
+                            if !first {
+                                skipped += 1;
+                                continue;
+                            }
                             make_dirs.push(rpath.clone());
                             stack.push((e.path(), rpath));
                         }
                         Ok(m) => jobs.push((e.path(), rpath, m.len())),
-                        Err(_) => {}
+                        Err(_) => skipped += 1,
                     }
                 }
             }
         } else {
             jobs.push((p, join(&remote_dir, &name), meta.len()));
+        }
+    }
+    // 같은 이름의 원격 파일이 있으면 먼저 묻는다 (폴더마다 목록을 한 번씩만 읽음)
+    if !overwrite.unwrap_or(false) {
+        let mut listed: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut existing = Vec::new();
+        for (_, remote, _) in &jobs {
+            let (dir, name) = remote.rsplit_once('/').unwrap_or(("", remote));
+            let dir = if dir.is_empty() { "/" } else { dir };
+            if !listed.contains_key(dir) {
+                let names = match sftp.read_dir(dir).await {
+                    Ok(entries) => entries.map(|e| e.file_name()).collect(),
+                    Err(_) => HashSet::new(),
+                };
+                listed.insert(dir.to_string(), names);
+            }
+            if listed[dir].contains(name) {
+                existing.push(name.to_string());
+            }
+        }
+        if !existing.is_empty() {
+            return Err(exists_error(&existing));
         }
     }
     for d in &make_dirs {
@@ -488,7 +576,7 @@ pub async fn sftp_upload(
     }
     t.emit(true);
     cancel_set().lock().map(|mut s| s.remove(&transfer_id)).ok();
-    result.map(|_| TransferResult { files: t.p.files_done, bytes: t.p.done })
+    result.map(|_| TransferResult { files: t.p.files_done, bytes: t.p.done, skipped })
 }
 
 /// 삭제. 폴더는 안의 내용까지 모두 지운다.
@@ -499,7 +587,7 @@ pub async fn sftp_delete(state: tauri::State<'_, AppState>, session_id: String, 
         // 폴더를 가리키는 링크는 목록에 폴더로 보이지만, 링크만 지워야 한다 (대상 내용은 건드리지 않음)
         let is_link = sftp.symlink_metadata(&path).await.map(|m| m.is_symlink()).unwrap_or(false);
         if is_dir && !is_link {
-            let (files, mut dirs) = walk_remote(&sftp, &path, false).await?;
+            let (files, mut dirs) = walk_remote(&sftp, &path, false, &mut 0).await?;
             for (f, _, _) in files {
                 sftp.remove_file(&f).await.map_err(|e| err(&format!("Failed to delete {}", f), e))?;
             }
@@ -553,9 +641,9 @@ pub async fn disconnect_sftp(state: tauri::State<'_, AppState>, session_id: Stri
     Ok(())
 }
 
-/// 유닉스 시간 → 한국 시간 "YYYY-MM-DD HH:MM"
+/// 유닉스 시간 → 이 PC 시간대의 "YYYY-MM-DD HH:MM"
 fn format_time(secs: i64) -> String {
-    let (y, m, d, h, min, _) = crate::ssh_logger::kst_parts(secs);
+    let (y, m, d, h, min, _) = crate::ssh_logger::local_parts(secs);
     format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, h, min)
 }
 

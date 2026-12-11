@@ -134,6 +134,10 @@
     color: var(--text);
     border-radius: 0;
   }
+  .opt:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
   .opt.cur {
     background: var(--accent-soft);
     color: var(--text-strong);

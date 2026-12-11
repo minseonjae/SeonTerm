@@ -7,6 +7,7 @@
   import { t } from '../../lib/i18n';
   import type { Tab } from '../../lib/types';
   import ConnOverlay from './ConnOverlay.svelte';
+  import CredentialsForm from './CredentialsForm.svelte';
 
   let { tab, visible }: { tab: Tab; visible: boolean } = $props();
   // svelte-ignore state_referenced_locally
@@ -14,11 +15,37 @@
   let screen: HTMLDivElement;
   let rfb: RFB | null = null;
   let disposed = false;
+  // 비밀번호를 저장하지 않은 세션: 서버가 물으면 입력창을 띄우고, 입력한 값으로 답한다
+  let askPw = $state<RFB | null>(null);
+  let typedPw = '';
+
+  function submitPw(_user: string, pw: string) {
+    typedPw = pw;
+    const r = askPw;
+    askPw = null;
+    r?.sendCredentials({ username: tab.session?.username ?? '', password: pw, target: '' });
+  }
+
+  /** 접속 전에 끊겼을 때 이유를 알아낸다 (noVNC는 중계가 닫힌 이유를 알려 주지 않음) */
+  async function failReason(fallback: string): Promise<string> {
+    const s = tab.session!;
+    try {
+      await api.checkTcp(s.host, s.port);
+      return fallback;
+    } catch (e) {
+      return `${s.host}:${s.port} — ${e}`;
+    }
+  }
 
   async function connect() {
     const s = tab.session!;
     app.setStatus(id, 'connecting');
-    rfb?.disconnect();
+    askPw = null;
+    try {
+      rfb?.disconnect();
+    } catch {
+      /* ignore */
+    }
     rfb = null;
     try {
       const endpoint = await api.startVncProxy(id, s.host, s.port);
@@ -31,12 +58,15 @@
         let connected = false;
         const r = new RFB(screen, api.wsUrl(endpoint), { wsProtocols: ['binary'] });
         // 10초 안에 접속되지 않으면 실패로 처리하고 연결도 끊는다 (나중에 뒤늦게 붙는 것 방지)
-        const timer = setTimeout(() => {
+        const stop = () => {
           try {
             r.disconnect();
           } catch {
             /* ignore */
           }
+        };
+        const timer = setTimeout(() => {
+          stop();
           reject(new Error(t('vnc.timeout')));
         }, 10000);
         rfb = r;
@@ -50,19 +80,24 @@
           resolve();
         });
         r.addEventListener('credentialsrequired', () => {
-          if (s.password) r.sendCredentials({ username: s.username, password: s.password, target: '' });
+          const pw = s.password || typedPw;
+          if (pw) r.sendCredentials({ username: s.username, password: pw, target: '' });
           else {
+            // 사용자가 입력하는 동안은 시간 제한을 두지 않는다
             clearTimeout(timer);
-            reject(new Error(t('vnc.needPassword')));
+            askPw = r;
           }
         });
         r.addEventListener('securityfailure', (e: any) => {
           clearTimeout(timer);
+          typedPw = ''; // 틀린 비밀번호는 다시 묻는다
+          stop();
           reject(new Error(t('vnc.authFailed', { reason: e.detail?.reason || '?' })));
         });
-        r.addEventListener('disconnect', (e: any) => {
+        r.addEventListener('disconnect', async () => {
           clearTimeout(timer);
-          if (!connected) reject(new Error(e.detail?.reason || t('vnc.closed')));
+          askPw = null;
+          if (!connected) reject(new Error(await failReason(t('vnc.closed'))));
           else app.setStatus(id, 'disconnected');
         });
         // 서버 클립보드 → 로컬
@@ -118,9 +153,13 @@
   });
 </script>
 
-<div class="vnc" role="presentation" onkeydowncapture={onKeydown} onfocusin={syncClipboard} onmouseenter={syncClipboard}>
+<div class="vnc" role="presentation" data-remote-input onkeydowncapture={onKeydown} onfocusin={syncClipboard} onmouseenter={syncClipboard}>
   <div class="screen" bind:this={screen}></div>
-  <ConnOverlay {tab} onretry={connect} />
+  {#if askPw && tab.session}
+    <CredentialsForm session={tab.session} passwordOnly onsubmit={submitPw} />
+  {:else}
+    <ConnOverlay {tab} onretry={connect} />
+  {/if}
 </div>
 
 <style>

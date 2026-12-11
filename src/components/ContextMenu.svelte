@@ -13,6 +13,15 @@
     y = Math.min(menu.y, window.innerHeight - r.height - 6);
   });
 
+  // 메뉴를 열기 전 포커스(터미널 등)를 기억했다가 닫을 때 돌려준다
+  const before = document.activeElement as HTMLElement | null;
+  $effect(() => {
+    el.querySelector<HTMLElement>('.item')?.focus();
+    return () => {
+      if (before?.isConnected && !el.contains(before)) before.focus();
+    };
+  });
+
   function close() {
     app.menu = null;
   }
@@ -20,9 +29,28 @@
   function onWindowDown(e: MouseEvent) {
     if (el && !el.contains(e.target as Node)) close();
   }
+
+  // 메뉴가 떠 있는 동안 키는 메뉴가 받는다 (뒤의 터미널로 Esc 등이 가지 않게)
+  function onKeydown(e: KeyboardEvent) {
+    const items = [...el.querySelectorAll<HTMLElement>('.item')];
+    const i = items.indexOf(document.activeElement as HTMLElement);
+    let handled = true;
+    if (e.key === 'Escape') close();
+    else if (e.key === 'ArrowDown') items[(i + 1) % items.length]?.focus();
+    else if (e.key === 'ArrowUp') items[(i - 1 + items.length) % items.length]?.focus();
+    else if (e.key === 'Home') items[0]?.focus();
+    else if (e.key === 'End') items[items.length - 1]?.focus();
+    else if (e.key === 'Enter' || e.key === ' ') (document.activeElement as HTMLElement)?.click();
+    else if (e.key === 'Tab') close();
+    else handled = false;
+    if (handled) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
 </script>
 
-<svelte:window onmousedowncapture={onWindowDown} onkeydown={(e) => e.key === 'Escape' && close()} onblur={close} onresize={close} />
+<svelte:window onmousedowncapture={onWindowDown} onkeydowncapture={onKeydown} onblur={close} onresize={close} />
 
 <div class="menu" bind:this={el} style:left="{x}px" style:top="{y}px" role="menu">
   {#each menu.items as item}
@@ -71,7 +99,8 @@
     font-size: 15px;
     color: var(--text-dim);
   }
-  .item:hover {
+  .item:hover,
+  .item:focus-visible {
     background: var(--accent-soft);
     color: var(--text-strong);
   }

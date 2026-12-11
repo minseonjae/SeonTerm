@@ -194,9 +194,26 @@ pub async fn start_monitor(
     let app_handle = app.clone();
 
     let task = tokio::spawn(async move {
+        run_monitor(&app_handle, &sid, &opts).await;
+        // 어떤 이유로든 끝나면 화면에 알려서 굳은 값을 지우게 한다
+        let _ = app_handle.emit("monitor-stopped", &sid);
+    });
+
+    // 같은 탭의 이전 작업이 남아 있으면 멈추고 바꾼다 (고아 작업 방지)
+    if let Some(old) = manager.tasks.insert(session_id, task) {
+        old.abort();
+    }
+
+    Ok(())
+}
+
+/// 모니터링 본체: 접속한 뒤 2초마다 값을 보낸다. 끊기거나 Linux가 아닌 서버면 돌아온다
+async fn run_monitor(app_handle: &tauri::AppHandle, sid: &str, opts: &crate::ssh_client::ConnectOpts) {
+    {
+        let sid = sid.to_string();
         // 모니터링 전용 SSH 연결 (SFTP와 같은 호환 접속 모듈).
         // known_hosts에 이미 있는 서버만 접속한다 (터미널 로그인 때 사용자가 확인한 서버).
-        let conn = match crate::ssh_client::connect(&opts, crate::ssh_client::HostKeyPolicy::KnownOnly).await {
+        let conn = match crate::ssh_client::connect(opts, crate::ssh_client::HostKeyPolicy::KnownOnly).await {
             Ok(c) => c,
             Err(e) => {
                 dlog!("Monitor {}: {}", sid, e);
@@ -213,7 +230,12 @@ pub async fn start_monitor(
 
         loop {
             // 명령 하나로 모두 모은다 (예전에는 2초마다 채널 6개를 열었음)
-            let out = match exec_command(handle, STATS_CMD).await {
+            // 명령이 응답 없이 멈추면 값이 굳으므로 15초 제한을 둔다
+            let result = match tokio::time::timeout(std::time::Duration::from_secs(15), exec_command(handle, STATS_CMD)).await {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("timed out")),
+            };
+            let out = match result {
                 Ok(s) => {
                     failures = 0;
                     s
@@ -232,8 +254,12 @@ pub async fn start_monitor(
             let mut next = || parts.next().unwrap_or("");
             let (stat, meminfo, df, net_dev, uptime_raw, loadavg) = (next(), next(), next(), next(), next(), next());
 
-            // Parse CPU
+            // Parse CPU — /proc/stat이 없으면 Linux가 아닌 서버(macOS, BSD, 네트워크 장비)이므로 멈춘다
             let curr_cpu = parse_cpu_stats(stat);
+            if curr_cpu.is_none() {
+                dlog!("Monitor {}: /proc/stat not available, stopping", sid);
+                break;
+            }
             let cpu_percent = if let (Some(prev), Some(curr)) = (&prev_cpu, &curr_cpu) {
                 calc_cpu_percent(prev, curr)
             } else {
@@ -293,14 +319,7 @@ pub async fn start_monitor(
 
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
         }
-    });
-
-    // 같은 탭의 이전 작업이 남아 있으면 멈추고 바꾼다 (고아 작업 방지)
-    if let Some(old) = manager.tasks.insert(session_id, task) {
-        old.abort();
     }
-
-    Ok(())
 }
 
 #[tauri::command]

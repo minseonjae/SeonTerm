@@ -6,8 +6,9 @@
   import { WebLinksAddon } from '@xterm/addon-web-links';
   import { SearchAddon } from '@xterm/addon-search';
   import { WebglAddon } from '@xterm/addon-webgl';
-  import { highlight } from '../../lib/highlight';
+  import { createHighlighter } from '../../lib/highlight';
   import { resolveTheme, TERMINAL_THEMES } from '../../lib/theme';
+  import { IS_MAC } from '../../lib/shortcuts';
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import { app } from '../../lib/state.svelte';
   import { t } from '../../lib/i18n';
@@ -32,6 +33,7 @@
   let unlisten: UnlistenFn[] = [];
   let disposed = false;
   const decoder = new TextDecoder();
+  const highlight = createHighlighter();
 
   // ── 찾기 (Ctrl+Shift+F) ──────────────────────────────
   let search: SearchAddon;
@@ -65,15 +67,22 @@
     term.focus();
   }
 
-  function find(prev = false) {
+  /** incremental: 글자를 칠 때는 지금 결과에 머물고(다음으로 넘어가지 않음) Enter·버튼일 때만 다음으로 */
+  function find(prev = false, incremental = false) {
     if (!findText) {
       search.clearDecorations();
       findInfo = '';
       return;
     }
-    const opts = { caseSensitive: findCase, regex: findRegex, decorations };
-    const found = prev ? search.findPrevious(findText, opts) : search.findNext(findText, opts);
-    if (!found) findInfo = t('find.none');
+    const opts = { caseSensitive: findCase, regex: findRegex, decorations, incremental };
+    try {
+      const found = prev ? search.findPrevious(findText, opts) : search.findNext(findText, opts);
+      if (!found) findInfo = t('find.none');
+    } catch {
+      // 정규식을 아직 다 치지 않음 (예: "(")
+      search.clearDecorations();
+      findInfo = t('find.badRegex');
+    }
   }
 
   function refit() {
@@ -85,10 +94,12 @@
     }
   }
 
-  /** 로그인이 끝난 것으로 보이면 호출: 로그 기록 시작, 비밀번호 자동 입력 종료, 서버 모니터링 시작 */
+  /** 로그인이 끝난 것으로 보이면 호출: "연결됨" 표시, 로그 기록 시작, 비밀번호 자동 입력 종료, 서버 모니터링 시작 */
   function enableLog() {
     if (logEnabled || tab.kind !== 'ssh' || disposed) return;
     logEnabled = true;
+    // 로그인 전(비밀번호 입력 등)에는 "연결 중"으로 두어 동시 붙여넣기 대상에 들지 않게 한다
+    app.setStatus(id, 'connected');
     api.enableLogWriting(id).catch(() => {});
     // 상태바 서버 모니터링 (Linux 서버만 의미 있음). 로그인 뒤에 시작해야
     // 사용자가 ssh에서 서버 신원을 확인(yes/no)하기 전에 모니터가 먼저 접속하는 일이 없다.
@@ -151,6 +162,9 @@
     // 연결 끊김 상태(Enter 재연결 / Esc 닫기)는 이 탭에서 직접 친 키에만 반응 — 동시입력으로 전부 재연결·닫힘 방지
     // ID 입력(login as:)은 동시입력으로 함께 받는다
     if (mode === 'ended' && !fromSelf) return;
+    // 다른 탭에서 온 붙여넣기는 붙여넣기 표시(ESC[200~ … ESC[201~)를 뗀다.
+    // 원래 탭의 셸이 켠 모드라서, 그 모드가 아닌 셸(네트워크 장비 등)에는 "200~"가 글자로 찍힌다
+    if (!fromSelf) data = data.replace(/\x1b\[20[01]~/g, '');
     if (mode === 'checking') return;
     if (mode === 'ended') {
       if (data === '\r') {
@@ -220,7 +234,7 @@
   /** 접속할 서버 포트로 먼저 연결해 보고, 되면 ID 입력(login as:)을 띄운다.
    *  점프 호스트를 쓰면 대상 서버 대신 점프 호스트로 확인한다. */
   async function askLogin() {
-    const s = tab.session!;
+    const s = app.refreshSession(id)!;
     let host = s.host;
     let port = s.port;
     const jump = s.jump_host?.trim().split(',')[0];
@@ -241,7 +255,6 @@
       await api.checkTcp(host, port);
       if (disposed) return;
       mode = 'login';
-      app.setStatus(id, 'connected');
       term.write(t('term.loginAs'));
     } catch (e) {
       if (disposed) return;
@@ -252,7 +265,8 @@
   }
 
   async function startSsh(username: string) {
-    const s = tab.session!;
+    // 다시 연결할 때는 그사이 고친 세션 설정(비밀번호·포트 등)을 쓴다
+    const s = app.refreshSession(id)!;
     user = username;
     mode = 'live';
     passwordSent = false;
@@ -294,7 +308,6 @@
         args,
         rows: term.rows,
         cols: term.cols,
-        sessionName: s.name || s.host,
         host: s.host,
         username,
         port: s.port,
@@ -304,8 +317,7 @@
         api.closePty(id).catch(() => {});
         return;
       }
-      app.setStatus(id, 'connected');
-      // 서버 모니터링은 로그인이 끝난 뒤 enableLog()에서 시작한다
+      // "연결됨" 표시와 서버 모니터링은 로그인이 끝난 뒤 enableLog()에서 한다
     } catch (e) {
       if (disposed) return;
       mode = 'ended';
@@ -358,13 +370,20 @@
       allowProposedApi: true,
       // macOS 기본값(true)이면 우클릭할 때 단어가 먼저 선택돼 자동 복사되고 붙여넣기가 안 된다
       rightClickSelectsWord: false,
+      // macOS: 설정에서 켜면 Option을 Meta로 (Option+B/F 단어 이동 등)
+      macOptionIsMeta: IS_MAC && app.settings.mac_option_meta,
       theme: TERMINAL_THEMES[resolveTheme(app.settings.theme)],
     });
     fit = new FitAddon();
     search = new SearchAddon();
     term.loadAddon(fit);
     term.loadAddon(search);
-    term.loadAddon(new WebLinksAddon());
+    // 링크는 Ctrl(⌘)+클릭으로 기본 브라우저에서 연다 (그냥 클릭은 선택·복사와 겹침)
+    term.loadAddon(
+      new WebLinksAddon((e, uri) => {
+        if (e.ctrlKey || e.metaKey) api.openUrl(uri).catch((err) => app.toast(String(err), 'error'));
+      }),
+    );
     term.open(host);
     // GPU(WebGL)로 그리기 — 출력이 많을 때 훨씬 부드럽다. 안 되는 PC면 기본 방식으로 자동 전환
     try {
@@ -378,12 +397,16 @@
       findInfo = resultCount ? `${resultIndex + 1} / ${resultCount}` : findText ? t('find.none') : '';
     });
 
-    // Ctrl + 마우스 휠 → 글자 크기
+    // Ctrl + 마우스 휠 → 글자 크기. 터치패드는 작은 값이 많이 오므로 모았다가 일정량마다 한 단계
+    let zoomAcc = 0;
     const onWheel = (e: WheelEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
       e.stopPropagation();
-      app.zoomFont(e.deltaY < 0 ? 1 : -1);
+      zoomAcc += e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+      if (Math.abs(zoomAcc) < 50) return;
+      app.zoomFont(zoomAcc < 0 ? 1 : -1);
+      zoomAcc = 0;
     };
     host.addEventListener('wheel', onWheel, { passive: false, capture: true });
 
@@ -454,6 +477,12 @@
     refit();
   });
 
+  // macOS Option 키 설정 반영
+  $effect(() => {
+    const meta = IS_MAC && app.settings.mac_option_meta;
+    if (term) term.options.macOptionIsMeta = meta;
+  });
+
   // 출력 최대 줄 수 변경 반영
   $effect(() => {
     const n = app.settings.scrollback;
@@ -500,7 +529,7 @@
         bind:value={findText}
         placeholder={t('find.placeholder')}
         spellcheck="false"
-        oninput={() => find()}
+        oninput={() => find(false, true)}
         onkeydown={(e) => {
           if (e.key === 'Enter') find(e.shiftKey);
           else if (e.key === 'Escape') closeFind();

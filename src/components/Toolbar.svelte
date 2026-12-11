@@ -3,14 +3,7 @@
   import { t } from '../lib/i18n';
   import * as api from '../lib/api';
   import { shortcutLabel } from '../lib/shortcuts';
-  import type { Layout, SessionType } from '../lib/types';
-
-  const quick: { type: SessionType; icon: string }[] = [
-    { type: 'SSH', icon: 'ti-terminal-2' },
-    { type: 'SFTP', icon: 'ti-folders' },
-    { type: 'RDP', icon: 'ti-device-desktop' },
-    { type: 'VNC', icon: 'ti-screen-share' },
-  ];
+  import { SESSION_TYPES, type Layout } from '../lib/types';
 
   const layouts: { id: Layout; icon: string }[] = [
     { id: 'single', icon: 'ti-square' },
@@ -51,7 +44,7 @@
   <button class="tool" title={t('tb.localTip')} onclick={() => app.openLocal()}>
     <i class="ti ti-prompt kc-local"></i><span>{t('tb.local')}</span>
   </button>
-  {#each quick as q}
+  {#each SESSION_TYPES as q}
     <button class="tool" title={t('tb.quickTip', { type: q.type })} onclick={() => (app.dialog = { mode: 'quick', type: q.type })}>
       <i class="ti {q.icon} kc-{q.type.toLowerCase()}"></i><span>{q.type}</span>
     </button>
@@ -103,6 +96,10 @@
   .tool span {
     font-size: 11px;
     white-space: nowrap;
+  }
+  .tool:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
   .tool:hover {
     background: var(--bg-hover);

@@ -82,6 +82,10 @@
       maxlength="4"
       oninput={(e) => setOctal((e.target as HTMLInputElement).value)}
       onchange={(e) => commitOctal(e.target as HTMLInputElement)}
+      onkeydown={(e) => {
+        // Enter는 Modal이 확인 버튼을 누른다. 그 전에 입력한 3자리 값을 먼저 반영한다 (change 이벤트는 keydown보다 늦다)
+        if (e.key === 'Enter' && !e.isComposing) commitOctal(e.currentTarget);
+      }}
     />
   </label>
 

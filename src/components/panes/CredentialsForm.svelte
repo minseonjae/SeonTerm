@@ -1,12 +1,14 @@
 <script lang="ts">
-  // 비밀번호(또는 사용자)가 저장되지 않은 SFTP·RDP 세션에서 접속 전에 입력받는 폼
+  // 비밀번호(또는 사용자)가 저장되지 않은 SFTP·RDP·VNC 세션에서 접속 전에 입력받는 폼
+  // passwordOnly: VNC처럼 비밀번호만 묻는 경우
   import { t } from '../../lib/i18n';
   import type { Session } from '../../lib/types';
 
   let {
     session,
     onsubmit,
-  }: { session: Session; onsubmit: (username: string, password: string) => void } = $props();
+    passwordOnly = false,
+  }: { session: Session; onsubmit: (username: string, password: string) => void; passwordOnly?: boolean } = $props();
 
   // svelte-ignore state_referenced_locally
   let username = $state(session.username);
@@ -14,7 +16,7 @@
 
   function submit(e: Event) {
     e.preventDefault();
-    if (!username.trim()) return;
+    if (!passwordOnly && !username.trim()) return;
     onsubmit(username.trim(), password);
   }
 
@@ -32,23 +34,25 @@
         <span>{session.host}:{session.port}</span>
       </div>
     </div>
-    <label>
-      <span>{t('dlg.user')}</span>
-      {#if session.username}
-        <input bind:value={username} spellcheck="false" />
-      {:else}
-        <input bind:value={username} spellcheck="false" use:focus />
-      {/if}
-    </label>
+    {#if !passwordOnly}
+      <label>
+        <span>{t('dlg.user')}</span>
+        {#if session.username}
+          <input bind:value={username} spellcheck="false" />
+        {:else}
+          <input bind:value={username} spellcheck="false" use:focus />
+        {/if}
+      </label>
+    {/if}
     <label>
       <span>{t('dlg.password')}</span>
-      {#if session.username}
+      {#if session.username || passwordOnly}
         <input type="password" bind:value={password} use:focus />
       {:else}
         <input type="password" bind:value={password} />
       {/if}
     </label>
-    <button class="btn primary" type="submit" disabled={!username.trim()}><i class="ti ti-plug-connected"></i>{t('dlg.connect')}</button>
+    <button class="btn primary" type="submit" disabled={!passwordOnly && !username.trim()}><i class="ti ti-plug-connected"></i>{t('dlg.connect')}</button>
   </form>
 </div>
 

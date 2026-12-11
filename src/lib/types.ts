@@ -92,6 +92,10 @@ export interface AppSettings {
   shortcuts: Record<string, string>;
   /** 터미널 출력 최대 줄 수 */
   scrollback: number;
+  /** macOS: Option 키를 Meta(ESC 접두)로 보내기 */
+  mac_option_meta: boolean;
+  /** SFTP 탭에서 왼쪽에 내 PC 파일 함께 보기 */
+  sftp_local_pane: boolean;
 }
 
 export interface FileEntry {
@@ -101,6 +105,18 @@ export interface FileEntry {
   size: number;
   modified: string;
   permissions: string;
+}
+
+/** 내 PC 파일 (Rust local_fs.rs의 LocalEntry) */
+export interface LocalEntry {
+  name: string;
+  /** 전체 경로 (Rust가 만들어 준 그대로 사용) */
+  path: string;
+  is_dir: boolean;
+  size: number;
+  modified: string;
+  /** 점으로 시작하거나 Windows 숨김 속성 */
+  hidden: boolean;
 }
 
 export interface MonitorData {
@@ -167,8 +183,24 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   shortcuts: {},
   scrollback: 10000,
+  mac_option_meta: false,
+  sftp_local_pane: true,
 };
 
 export function kindOf(type: SessionType): TabKind {
   return type.toLowerCase() as TabKind;
 }
+
+/** 탭·세션 종류별 아이콘 (Tabler 아이콘 이름) */
+export const KIND_ICONS: Record<TabKind, string> = {
+  ssh: 'ti-terminal-2',
+  local: 'ti-prompt',
+  sftp: 'ti-folders',
+  rdp: 'ti-device-desktop',
+  vnc: 'ti-screen-share',
+};
+
+/** 세션 종류 고르기 버튼의 순서와 아이콘 (도구 모음·세션 창·일괄 생성 창에서 같이 쓴다) */
+export const SESSION_TYPES: readonly { type: SessionType; icon: string }[] = (['SSH', 'SFTP', 'RDP', 'VNC'] as const).map(
+  (type) => ({ type, icon: KIND_ICONS[kindOf(type)] }),
+);

@@ -63,6 +63,11 @@
   }
 
   async function save() {
+    // 같은 단축키가 두 동작에 걸려 있으면 저장하지 않는다 (한쪽이 영영 동작하지 않음)
+    if (bad.size) {
+      error = t('set.keyConflict');
+      return;
+    }
     try {
       await app.saveSettings({
         ...draft,
@@ -173,6 +178,18 @@
       <input type="checkbox" bind:checked={draft.restore_tabs} />
       <span>{t('set.restoreTabs')}</span>
     </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={draft.sftp_local_pane} />
+      <span>{t('set.sftpLocalPane')}</span>
+    </label>
+    <small class="indent">{t('set.sftpLocalPaneHelp')}</small>
+    {#if IS_MAC}
+      <label class="check">
+        <input type="checkbox" bind:checked={draft.mac_option_meta} />
+        <span>{t('set.macOptionMeta')}</span>
+      </label>
+      <small class="indent">{t('set.macOptionMetaHelp')}</small>
+    {/if}
   </section>
 
   <section>

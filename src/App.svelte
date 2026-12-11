@@ -46,6 +46,11 @@
     localStore.set('sidebarWidth', String(sidebarWidth));
   });
 
+  // 문서 언어를 앱 언어 설정에 맞춘다 (화면 읽기 프로그램 발음·맞춤법 검사 등이 따라감)
+  $effect(() => {
+    document.documentElement.lang = app.settings.language === 'en' ? 'en' : 'ko';
+  });
+
   // 테마 적용 ('system'이면 OS 설정이 바뀔 때도 따라감)
   let systemTick = $state(0);
   $effect(() => {
@@ -147,6 +152,8 @@
     if ((e.target as HTMLElement)?.dataset?.shortcutInput) return;
     // 한글 조합 중에는 단축키로 보지 않는다
     if (e.isComposing) return;
+    // RDP·VNC 화면에서는 키를 모두 원격으로 보낸다 (원격의 Ctrl+Shift+W 등이 SeonTerm 탭을 닫지 않게)
+    if ((e.target as HTMLElement)?.closest?.('[data-remote-input]')) return;
     const action = matchAction(e, app.settings.shortcuts);
     if (!action) return;
     // 대화상자가 열려 있으면 화면 확대·축소만 허용 (편집 중인 내용이 사라지거나 뒤의 탭이 닫히지 않게)

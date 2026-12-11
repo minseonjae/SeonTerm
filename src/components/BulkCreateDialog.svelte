@@ -2,7 +2,7 @@
   // IP 범위로 여러 세션을 한 번에 만든다 (예: 10.0.0.11 ~ 10.0.0.18 → CVM-01 ~ CVM-08)
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { DEFAULT_PORTS, DEFAULT_RDP, type Session, type SessionType } from '../lib/types';
+  import { DEFAULT_PORTS, DEFAULT_RDP, SESSION_TYPES, type Session, type SessionType } from '../lib/types';
   import Modal from './Modal.svelte';
   import * as api from '../lib/api';
 
@@ -70,8 +70,8 @@
     }
     busy = true;
     try {
-      for (const x of preview.list) {
-        const s: Session = {
+      // 파일은 한 번만 저장한다 (예전에는 세션마다 sessions.json 전체를 다시 씀)
+      const list: Session[] = preview.list.map((x) => ({
           id: '',
           name: x.name,
           session_type: type,
@@ -83,9 +83,8 @@
           order: 0,
           rdp: { ...DEFAULT_RDP },
           tmux: type === 'SSH' && tmux,
-        };
-        await api.saveSession(s);
-      }
+        }));
+      await api.saveSessions(list);
       await app.reloadSessions();
       app.toast(t('bulk.done', { n: preview.list.length }), 'success');
       app.bulkOpen = null;
@@ -100,9 +99,9 @@
 
 <Modal title={t('bulk.title')} width={560} onclose={() => (app.bulkOpen = null)}>
   <div class="form">
-    <div class="types">
-      {#each ['SSH', 'SFTP', 'RDP', 'VNC'] as tp}
-        <button class="type" class:on={type === tp} onclick={() => pickType(tp as SessionType)}>{tp}</button>
+    <div class="types" role="radiogroup">
+      {#each SESSION_TYPES as tp}
+        <button class="type" class:on={type === tp.type} role="radio" aria-checked={type === tp.type} onclick={() => pickType(tp.type)}>{tp.type}</button>
       {/each}
     </div>
     <div class="row">
@@ -175,6 +174,10 @@
     border: 1px solid var(--border);
     border-radius: var(--radius);
     color: var(--text-dim);
+  }
+  .type:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
   .type.on {
     border-color: var(--accent);

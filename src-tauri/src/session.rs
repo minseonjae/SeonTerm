@@ -12,8 +12,10 @@ pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        // mode()는 새로 만들 때만 적용되므로, 이미 있던 파일(예: 0644)도 0600으로 바꾼다
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
         f.write_all(data)?;
         f.sync_all()
     }
@@ -181,6 +183,12 @@ pub struct AppSettings {
     /// 터미널 출력 최대 줄 수 (화면에 남겨 두는 양)
     #[serde(default = "default_scrollback")]
     pub scrollback: u32,
+    /// macOS: Option 키를 Meta로 (Option+B/F 단어 이동 등)
+    #[serde(default)]
+    pub mac_option_meta: bool,
+    /// SFTP 탭에서 왼쪽에 내 PC 파일 함께 보기
+    #[serde(default = "default_true")]
+    pub sftp_local_pane: bool,
 }
 
 fn default_scrollback() -> u32 {
@@ -216,6 +224,8 @@ impl Default for AppSettings {
             theme: default_theme(),
             shortcuts: Default::default(),
             scrollback: default_scrollback(),
+            mac_option_meta: false,
+            sftp_local_pane: true,
         }
     }
 }
@@ -238,6 +248,9 @@ pub struct SessionStore {
     pub settings: AppSettings,
     #[serde(skip)]
     file_path: PathBuf,
+    /// 시작할 때 sessions.json을 다 읽지 못했으면 그 안내 (화면이 한 번 가져가서 알림)
+    #[serde(skip)]
+    load_warning: Option<String>,
 }
 
 impl SessionStore {
@@ -248,6 +261,7 @@ impl SessionStore {
             folders: HashMap::new(),
             settings: AppSettings::default(),
             file_path: file_path.clone(),
+            load_warning: None,
         };
         store.load();
         store
@@ -262,13 +276,13 @@ impl SessionStore {
             return;
         }
         let Ok(data) = fs::read_to_string(&self.file_path) else {
-            self.backup_broken_file();
+            self.backup_broken_file(true);
             return;
         };
         let Ok(store) = serde_json::from_str::<serde_json::Value>(&data) else {
             // JSON 자체가 깨졌으면(저장 도중 꺼짐 등) 원본을 백업해 두고 빈 상태로 시작한다.
             // 백업이 있으므로 다음 저장이 원본을 덮어써도 데이터가 사라지지 않는다.
-            self.backup_broken_file();
+            self.backup_broken_file(true);
             return;
         };
         let mut broken = false;
@@ -304,18 +318,37 @@ impl SessionStore {
             }
         }
         if broken {
-            self.backup_broken_file();
+            self.backup_broken_file(false);
         }
     }
 
-    /// 읽지 못한 내용이 있는 sessions.json을 "sessions.json.broken-<시각>"으로 복사해 둔다
-    fn backup_broken_file(&self) {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let backup = self.file_path.with_file_name(format!("sessions.json.broken-{secs}"));
-        let _ = fs::copy(&self.file_path, backup);
+    /// 읽지 못한 내용이 있는 sessions.json을 "sessions.json.broken-<시각>"으로 복사해 두고 안내를 남긴다.
+    /// 내용이 같은 백업이 이미 있으면 새로 만들지 않는다 (실행할 때마다 백업이 늘어나지 않게)
+    fn backup_broken_file(&mut self, whole: bool) {
+        let original = fs::read(&self.file_path).unwrap_or_default();
+        let dir = self.file_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let existing = fs::read_dir(&dir).ok().and_then(|entries| {
+            entries.flatten().map(|e| e.path()).find(|p| {
+                p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("sessions.json.broken-"))
+                    && fs::read(p).is_ok_and(|d| d == original)
+            })
+        });
+        let backup = existing.unwrap_or_else(|| {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let backup = self.file_path.with_file_name(format!("sessions.json.broken-{secs}"));
+            let _ = fs::copy(&self.file_path, &backup);
+            backup
+        });
+        let what = if whole { "could not be read" } else { "had entries that could not be read" };
+        self.load_warning = Some(format!("sessions.json {what}. The original was kept as {}", backup.display()));
+    }
+
+    /// 시작할 때 남긴 안내를 꺼낸다 (한 번만)
+    pub fn take_load_warning(&mut self) -> Option<String> {
+        self.load_warning.take()
     }
 
     fn save(&self) -> Result<(), String> {
@@ -448,6 +481,32 @@ pub async fn save_session(
 ) -> Result<Session, String> {
     let mut store = state.session_store.lock().await;
     store.add(session)
+}
+
+/// 여러 세션을 넣고 파일은 한 번만 저장한다 (순서 바꾸기·일괄 생성·여러 개 이동)
+#[tauri::command]
+pub async fn save_sessions(state: tauri::State<'_, AppState>, sessions: Vec<Session>) -> Result<(), String> {
+    let mut store = state.session_store.lock().await;
+    for s in sessions {
+        store.insert_session(s);
+    }
+    store.flush()
+}
+
+/// 여러 세션을 지우고 파일은 한 번만 저장한다
+#[tauri::command]
+pub async fn delete_sessions(state: tauri::State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
+    let mut store = state.session_store.lock().await;
+    for id in &ids {
+        store.sessions.remove(id);
+    }
+    store.flush()
+}
+
+/// sessions.json을 다 읽지 못했을 때의 안내 (없으면 null)
+#[tauri::command]
+pub async fn take_load_warning(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
+    Ok(state.session_store.lock().await.take_load_warning())
 }
 
 #[tauri::command]

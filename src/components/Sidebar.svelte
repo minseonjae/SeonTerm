@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { tick } from 'svelte';
+  import { IS_MAC } from '../lib/shortcuts';
   import { app, localStore, type MenuItem } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
   import type { Folder, Session } from '../lib/types';
@@ -17,8 +19,12 @@
   });
   // 드래그 중인 항목과 놓을 위치
   //  dropTarget: 'sb:<세션>'(앞) 'sa:<세션>'(뒤) 'fb:<폴더>'(앞) 'fa:<폴더>'(뒤) 'fi:<폴더>'(안) 'root'
-  let drag = $state<{ kind: 'session' | 'folder'; id: string } | null>(null);
+  //  ids: 함께 옮기는 세션 (여러 개를 골라 둔 상태에서 그 중 하나를 끌면 전부)
+  let drag = $state<{ kind: 'session' | 'folder'; id: string; ids: string[] } | null>(null);
   let dropTarget = $state<string | null>(null);
+  /** 끄는 동안 포인터를 따라다니는 이름표 */
+  let ghost = $state<{ x: number; y: number; label: string } | null>(null);
+  let treeEl = $state<HTMLElement | null>(null);
 
   // 보기: 전체(폴더 트리) / 즐겨찾기 / 최근 접속
   type View = 'all' | 'fav' | 'recent';
@@ -108,19 +114,55 @@
   let picked = $state<Set<string>>(new Set());
   let pickAnchor: string | null = null;
 
-  /** 지금 화면에 보이는 순서대로 세션 id (펼친 폴더 기준) */
-  function visibleOrder(): string[] {
-    if (view !== 'all') return flatList.map((s) => s.id);
-    const out: string[] = [];
+  // ── 화면에 보이는 줄 (키보드 이동용) ──────────────────
+  //  key: 'f:<폴더>' / 's:<세션>', parent: 들어 있는 폴더 id (최상위는 '')
+  type Row = { key: string; kind: 'folder' | 'session'; id: string; parent: string; open: boolean };
+  type RowRef = Pick<Row, 'key' | 'kind' | 'id'>;
+  const rows = $derived.by(() => {
+    if (view !== 'all') return flatList.map((s): Row => ({ key: `s:${s.id}`, kind: 'session', id: s.id, parent: '', open: false }));
+    const out: Row[] = [];
+    // 화면 그리기(folderNode)와 같은 규칙으로 훑는다
     const walk = (fid: string) => {
-      for (const f of tree.childFolders.get(fid) ?? []) if (!collapsed[f.id] || q) walk(f.id);
-      for (const s of tree.sessionsIn.get(fid) ?? []) out.push(s.id);
+      for (const f of tree.childFolders.get(fid) ?? []) {
+        if (q && (tree.deep.get(f.id) ?? 0) === 0) continue;
+        const open = !collapsed[f.id] || !!q;
+        out.push({ key: `f:${f.id}`, kind: 'folder', id: f.id, parent: fid, open });
+        if (open) walk(f.id);
+      }
+      for (const s of tree.sessionsIn.get(fid) ?? []) out.push({ key: `s:${s.id}`, kind: 'session', id: s.id, parent: fid, open: false });
     };
     walk('');
     return out;
+  });
+  const sessionById = $derived(new Map(app.sessions.map((s) => [s.id, s])));
+  const folderById = $derived(new Map(app.folders.map((f) => [f.id, f])));
+
+  // 로빙 tabindex: Tab으로는 목록에서 한 줄(마지막으로 머문 줄)만 거친다
+  let focusKey = $state<string | null>(null);
+  const currentKey = $derived(rows.some((r) => r.key === focusKey) ? focusKey : (rows[0]?.key ?? null));
+
+  /** 지금 화면에 보이는 순서대로 세션 id (펼친 폴더 기준) */
+  function visibleOrder(): string[] {
+    return rows.filter((r) => r.kind === 'session').map((r) => r.id);
+  }
+
+  /** 줄로 포커스를 옮기고 보이도록 스크롤 */
+  async function focusRow(key: string | null | undefined) {
+    if (!key) return;
+    focusKey = key;
+    await tick();
+    const el = treeEl?.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`);
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: 'nearest' });
   }
 
   function clickSession(e: MouseEvent, s: Session) {
+    if (swallowClick) {
+      swallowClick = false;
+      return;
+    }
+    focusKey = `s:${s.id}`;
     if (e.shiftKey && pickAnchor) {
       const order = visibleOrder();
       const a = order.indexOf(pickAnchor);
@@ -175,12 +217,12 @@
       {
         label: t('menu.duplicate'),
         icon: 'ti-copy',
-        action: () => app.saveSession({ ...s, id: '', name: t('sb.copyName', { name: s.name }), order: 0, favorite: false }),
+        action: () => app.duplicateSession(s),
       },
       {
         label: t(s.favorite ? 'menu.favRemove' : 'menu.favAdd'),
         icon: s.favorite ? 'ti-star-off' : 'ti-star',
-        action: () => app.saveSession({ ...s, favorite: !s.favorite }),
+        action: () => app.setFavorite(s, !s.favorite),
       },
       { divider: true },
     ];
@@ -219,60 +261,169 @@
     };
   }
 
-  function startDrag(e: DragEvent, kind: 'session' | 'folder', id: string) {
-    e.stopPropagation();
-    if (view !== 'all') return e.preventDefault();
-    drag = { kind, id };
-    e.dataTransfer?.setData('text/plain', id);
-    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+  // ── 끌어서 옮기기 (포인터 이벤트) ─────────────────────
+  // Windows에서는 Tauri의 파일 끌어놓기 처리(dragDropEnabled, SFTP가 사용)가 웹뷰 안의 HTML5 드래그를 막아서
+  // 포인터 이벤트로 직접 구현한다. 5px 넘게 움직여야 드래그가 시작되므로 그냥 누르면 평소처럼 클릭·더블클릭이 된다.
+  const DRAG_START_PX = 5;
+  const SCROLL_EDGE_PX = 32;
+  let press: { kind: 'session' | 'folder'; id: string; x: number; y: number; pointerId: number; el: HTMLElement } | null = null;
+  /** 폴더를 끌 때 놓을 수 없는 폴더(자기 자신·하위 폴더) */
+  let blocked = new Set<string>();
+  let lastPt = { x: 0, y: 0 };
+  let scrollRaf = 0;
+  /** 드래그가 끝난 직후 따라오는 click을 무시한다 (다음 누름에서 풀림) */
+  let swallowClick = false;
+
+  function pressRow(e: PointerEvent, kind: 'session' | 'folder', id: string) {
+    swallowClick = false;
+    focusKey = `${kind === 'folder' ? 'f' : 's'}:${id}`;
+    if (e.button !== 0 || press || drag) return;
+    // 기존 규칙: 전체 보기에서만, 폴더는 검색 중이 아닐 때만 옮길 수 있다
+    if (view !== 'all' || (kind === 'folder' && q)) return;
+    press = { kind, id, x: e.clientX, y: e.clientY, pointerId: e.pointerId, el: e.currentTarget as HTMLElement };
+    window.addEventListener('pointermove', onDragMove);
+    window.addEventListener('pointerup', onDragUp);
+    window.addEventListener('pointercancel', cancelDrag);
+    window.addEventListener('keydown', onDragKey, true);
+    window.addEventListener('blur', cancelDrag);
   }
 
-  /** 행 안에서 마우스 높이 비율 (0 = 맨 위, 1 = 맨 아래) */
-  const ratio = (e: DragEvent) => {
-    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    return (e.clientY - r.top) / r.height;
-  };
-
-  function accept(e: DragEvent, target: string) {
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-    dropTarget = target;
+  function beginDrag() {
+    if (!press) return;
+    const { kind, id } = press;
+    const ids = kind === 'session' && picked.size > 1 && picked.has(id) ? pickedSessions().map((s) => s.id) : [id];
+    blocked = kind === 'folder' ? descendants(id) : new Set();
+    const s = sessionById.get(id);
+    let label = ids.length > 1 ? t('move.nSessions', { n: ids.length }) : s ? s.name || s.host : '';
+    if (kind === 'folder') label = folderById.get(id)?.name ?? '';
+    try {
+      press.el.setPointerCapture(press.pointerId);
+    } catch {
+      /* 이미 떼었으면 무시 */
+    }
+    drag = { kind, id, ids };
+    ghost = { ...lastPt, label };
+    scrollRaf = requestAnimationFrame(autoScroll);
   }
 
-  function overSession(e: DragEvent, s: Session) {
-    if (drag?.kind !== 'session' || drag.id === s.id) return;
-    accept(e, `${ratio(e) < 0.5 ? 'sb' : 'sa'}:${s.id}`);
+  function onDragMove(e: PointerEvent) {
+    if (!press || e.pointerId !== press.pointerId) return;
+    lastPt = { x: e.clientX, y: e.clientY };
+    if (!drag) {
+      if (Math.hypot(e.clientX - press.x, e.clientY - press.y) <= DRAG_START_PX) return;
+      beginDrag();
+    }
+    e.preventDefault(); // 끄는 동안 글자 선택 방지
+    if (ghost) ghost = { ...ghost, x: e.clientX, y: e.clientY };
+    hitTest();
   }
 
-  function overFolder(e: DragEvent, f: Folder) {
+  /** 포인터 아래 줄을 찾아 놓을 위치를 정한다 */
+  function hitTest() {
+    if (!drag || !treeEl) return;
+    const under = document.elementFromPoint(lastPt.x, lastPt.y);
+    const el = under && treeEl.contains(under) ? under.closest<HTMLElement>('[data-key], [data-drop]') : null;
+    dropTarget = el ? targetFor(el) : null;
+  }
+
+  function targetFor(el: HTMLElement): string | null {
+    const d = drag;
+    if (!d) return null;
+    if (el.dataset.drop === 'root') return 'root';
+    const key = el.dataset.key ?? '';
+    const id = key.slice(2);
+    const r = el.getBoundingClientRect();
+    // 줄 안에서 포인터 높이 비율 (0 = 맨 위, 1 = 맨 아래)
+    const ratio = (lastPt.y - r.top) / r.height;
+    if (key.startsWith('s:')) {
+      if (d.kind !== 'session' || d.ids.includes(id)) return null;
+      return `${ratio < 0.5 ? 'sb' : 'sa'}:${id}`;
+    }
+    if (key.startsWith('f:')) {
+      if (d.kind === 'session') return `fi:${id}`;
+      if (blocked.has(id)) return null; // 자기 자신·하위 폴더에는 못 놓음
+      return `${ratio < 0.25 ? 'fb' : ratio > 0.75 ? 'fa' : 'fi'}:${id}`;
+    }
+    return null;
+  }
+
+  /** 목록 위·아래 가장자리 근처에 있으면 목록을 스크롤한다 */
+  function autoScroll() {
     if (!drag) return;
-    if (drag.kind === 'session') return accept(e, `fi:${f.id}`);
-    if (descendants(drag.id).has(f.id)) return; // 자기 자신·하위 폴더에는 못 놓음
-    const r = ratio(e);
-    accept(e, `${r < 0.25 ? 'fb' : r > 0.75 ? 'fa' : 'fi'}:${f.id}`);
+    if (treeEl) {
+      const r = treeEl.getBoundingClientRect();
+      const { x, y } = lastPt;
+      let dy = 0;
+      if (y < r.top + SCROLL_EDGE_PX) dy = -(r.top + SCROLL_EDGE_PX - y);
+      else if (y > r.bottom - SCROLL_EDGE_PX) dy = y - (r.bottom - SCROLL_EDGE_PX);
+      if (dy && x >= r.left && x <= r.right) {
+        const before = treeEl.scrollTop;
+        treeEl.scrollTop += Math.max(-20, Math.min(20, Math.round(dy / 3) || Math.sign(dy)));
+        if (treeEl.scrollTop !== before) hitTest();
+      }
+    }
+    scrollRaf = requestAnimationFrame(autoScroll);
   }
 
-  function overRoot(e: DragEvent) {
-    if (drag) accept(e, 'root');
-  }
-
-  async function drop(e: DragEvent) {
-    e.preventDefault();
-    e.stopPropagation();
+  function onDragUp(e: PointerEvent) {
+    if (!press || e.pointerId !== press.pointerId) return;
     const d = drag;
     const target = dropTarget;
+    finishDrag();
+    if (!d) return; // 움직이지 않았으면 평소 클릭으로 처리된다
+    swallowClick = true;
+    if (target) void drop(d, target);
+  }
+
+  function onDragKey(e: KeyboardEvent) {
+    if (e.key !== 'Escape') return;
+    if (drag) {
+      // Esc: 드래그 취소 (뒤따르는 click도 무시)
+      e.preventDefault();
+      e.stopPropagation();
+      swallowClick = true;
+    }
+    finishDrag();
+  }
+
+  function cancelDrag() {
+    if (drag) swallowClick = true;
+    finishDrag();
+  }
+
+  function finishDrag() {
+    window.removeEventListener('pointermove', onDragMove);
+    window.removeEventListener('pointerup', onDragUp);
+    window.removeEventListener('pointercancel', cancelDrag);
+    window.removeEventListener('keydown', onDragKey, true);
+    window.removeEventListener('blur', cancelDrag);
+    cancelAnimationFrame(scrollRaf);
+    if (press?.el.hasPointerCapture(press.pointerId)) press.el.releasePointerCapture(press.pointerId);
+    press = null;
     drag = null;
     dropTarget = null;
-    if (!d || !target) return;
+    ghost = null;
+  }
+
+  $effect(() => finishDrag); // 사이드바가 사라질 때 리스너 정리
+
+  async function drop(d: NonNullable<typeof drag>, target: string) {
     const [kind, id] = target === 'root' ? ['root', ''] : [target.slice(0, 2), target.slice(3)];
-    const folderOf = (sid: string) => app.sessions.find((s) => s.id === sid)?.folder ?? '';
-    const parentOf = (fid: string) => app.folders.find((f) => f.id === fid)?.parent ?? '';
+    const folderOf = (sid: string) => sessionById.get(sid)?.folder ?? '';
+    const parentOf = (fid: string) => folderById.get(fid)?.parent ?? '';
 
     if (d.kind === 'session') {
-      if (kind === 'sb' || kind === 'sa') await app.moveSession(d.id, folderOf(id), id, kind === 'sb' ? 'before' : 'after');
-      else if (kind === 'fi') await app.moveSession(d.id, id);
-      else if (kind === 'root') await app.moveSession(d.id, '');
+      const pos = kind === 'sb' ? 'before' : 'after';
+      if (d.ids.length > 1) {
+        // 여러 세션: 원래 순서를 지키며 한꺼번에 옮긴다
+        if (kind === 'sb' || kind === 'sa') await app.moveSessionsAt(d.ids, folderOf(id), id, pos);
+        else if (kind === 'fi') await app.moveSessions(d.ids, id);
+        else if (kind === 'root') await app.moveSessions(d.ids, '');
+      } else {
+        if (kind === 'sb' || kind === 'sa') await app.moveSession(d.id, folderOf(id), id, pos);
+        else if (kind === 'fi') await app.moveSession(d.id, id);
+        else if (kind === 'root') await app.moveSession(d.id, '');
+      }
     } else {
       if (kind === 'fb' || kind === 'fa') await app.placeFolder(d.id, parentOf(id), id, kind === 'fb' ? 'before' : 'after');
       else if (kind === 'fi') await app.placeFolder(d.id, id);
@@ -280,15 +431,193 @@
     }
   }
 
-  function endDrag() {
-    drag = null;
-    dropTarget = null;
+  // ── 키보드 ────────────────────────────────────
+  /** 키보드로 메뉴를 연 직후 뒤따르는 기본 contextmenu 이벤트는 무시한다 (메뉴가 두 번 열리지 않게) */
+  let kbMenuUntil = 0;
+
+  function rowContextMenu(e: MouseEvent, row: RowRef) {
+    if (performance.now() < kbMenuUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    focusKey = row.key;
+    openRowMenu(e, row);
   }
 
-  function leave(e: DragEvent, target: string) {
-    // 행 안의 자식 요소로 옮겨갈 때는 무시
-    if ((e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) return;
-    if (dropTarget?.endsWith(target)) dropTarget = null;
+  function openRowMenu(e: MouseEvent, row: RowRef) {
+    const s = row.kind === 'session' ? sessionById.get(row.id) : undefined;
+    const f = row.kind === 'folder' ? folderById.get(row.id) : undefined;
+    if (s) sessionMenu(e, s);
+    else if (f) folderMenu(e, f);
+  }
+
+  /** 줄 위치에 우클릭 메뉴를 연다 (메뉴 키 / Shift+F10) */
+  function menuAtRow(el: HTMLElement, row: RowRef) {
+    kbMenuUntil = performance.now() + 1000;
+    const r = el.getBoundingClientRect();
+    openRowMenu(new MouseEvent('contextmenu', { clientX: r.left + 24, clientY: r.bottom }), row);
+  }
+
+  /**
+   * idx 줄로 이동. extend = Shift(여러 개 선택 넓히기), focusOnly = Ctrl/⌘(선택은 그대로 두고 포커스만)
+   */
+  function goRow(idx: number, extend = false, focusOnly = false) {
+    const r = rows[idx];
+    if (!r) return;
+    const prev = rows.find((x) => x.key === currentKey);
+    if (!focusOnly) {
+      if (r.kind === 'session') {
+        if (extend) {
+          const order = visibleOrder();
+          if (!pickAnchor || !order.includes(pickAnchor)) pickAnchor = prev?.kind === 'session' ? prev.id : r.id;
+          const a = order.indexOf(pickAnchor);
+          const b = order.indexOf(r.id);
+          const [lo, hi] = a < b ? [a, b] : [b, a];
+          picked = new Set(order.slice(lo, hi + 1));
+        } else {
+          picked = new Set([r.id]);
+          pickAnchor = r.id;
+        }
+      } else if (!extend) {
+        picked = new Set();
+      }
+    }
+    void focusRow(r.key);
+  }
+
+  async function deleteRow(row: Row, idx: number) {
+    const s = row.kind === 'session' ? sessionById.get(row.id) : undefined;
+    const f = row.kind === 'folder' ? folderById.get(row.id) : undefined;
+    if (s) await (picked.size > 1 && picked.has(s.id) ? app.removeSessions(pickedSessions()) : app.removeSession(s));
+    else if (f) await app.removeFolder(f);
+    // 확인창이 닫히거나 줄이 지워져 포커스를 잃었으면 같은 자리의 줄로 되돌린다
+    await tick();
+    const lost = !document.activeElement || document.activeElement === document.body;
+    if (lost) void focusRow(rows.some((r) => r.key === row.key) ? row.key : rows[Math.min(idx, rows.length - 1)]?.key);
+  }
+
+  function rowKey(e: KeyboardEvent, key: string) {
+    if (e.isComposing || e.target !== e.currentTarget) return;
+    const i = rows.findIndex((r) => r.key === key);
+    const row = rows[i];
+    if (!row) return;
+    const s = row.kind === 'session' ? sessionById.get(row.id) : undefined;
+    const f = row.kind === 'folder' ? folderById.get(row.id) : undefined;
+    const mod = e.ctrlKey || e.metaKey;
+    // 키를 누르고 있을 때 반복되는 keydown은 무시 (Enter 반복으로 같은 세션이 여러 번 열리는 것 방지).
+    // 화살표·Home·End 이동만 반복을 허용합니다.
+    if (e.repeat && !['ArrowDown', 'ArrowUp', 'Home', 'End', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+      if (['Enter', ' ', 'F2', 'Delete', 'ContextMenu', 'F10', 'Backspace'].includes(e.key)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      return;
+    }
+    let handled = true;
+    switch (e.key) {
+      case 'ArrowDown':
+        goRow(i + 1, e.shiftKey, mod);
+        break;
+      case 'ArrowUp':
+        goRow(i - 1, e.shiftKey, mod);
+        break;
+      case 'Home':
+        goRow(0, e.shiftKey, mod);
+        break;
+      case 'End':
+        goRow(rows.length - 1, e.shiftKey, mod);
+        break;
+      case 'ArrowRight':
+        // 닫힌 폴더는 펼치고, 열린 폴더는 첫 번째 하위 항목으로
+        if (row.kind === 'folder') {
+          if (!row.open) toggle(row.id);
+          else if (rows[i + 1]?.parent === row.id) goRow(i + 1);
+        }
+        break;
+      case 'ArrowLeft':
+        // 열린 폴더는 접고, 아니면 상위 폴더로
+        if (row.kind === 'folder' && row.open && !q) toggle(row.id);
+        else if (row.parent) goRow(rows.findIndex((r) => r.key === `f:${row.parent}`));
+        break;
+      case 'Enter':
+        if (s) {
+          if (picked.size > 1 && picked.has(s.id)) openPicked();
+          else app.openSession(s);
+        } else if (f) toggle(f.id);
+        break;
+      case ' ':
+        // Space: 세션 선택 (Ctrl/⌘+Space는 선택에 넣고 빼기), 폴더는 접기·펼치기
+        if (s) {
+          if (mod) {
+            const next = new Set(picked);
+            if (next.has(s.id)) next.delete(s.id);
+            else next.add(s.id);
+            picked = next;
+          } else picked = new Set([s.id]);
+          pickAnchor = s.id;
+        } else if (f) toggle(f.id);
+        break;
+      case 'F2':
+        if (s) app.dialog = { mode: 'edit', session: { ...s } };
+        else if (f) void app.renameFolder(f);
+        break;
+      case 'Delete':
+        void deleteRow(row, i);
+        break;
+      case 'Backspace':
+        // macOS: ⌘+Backspace로 삭제 (Finder와 같음)
+        if (IS_MAC && e.metaKey) void deleteRow(row, i);
+        else handled = false;
+        break;
+      case 'ContextMenu':
+        menuAtRow(e.currentTarget as HTMLElement, row);
+        break;
+      case 'F10':
+        if (e.shiftKey) menuAtRow(e.currentTarget as HTMLElement, row);
+        else handled = false;
+        break;
+      default:
+        handled = false;
+    }
+    if (handled) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
+
+  /** 검색창: ↓ 첫 결과로 이동, Enter 첫 세션 열기, Esc 검색어 지우기 */
+  function searchKey(e: KeyboardEvent) {
+    if (e.isComposing || e.keyCode === 229) return; // 한글 조합 중
+    if (e.key === 'ArrowDown' && rows.length) {
+      e.preventDefault();
+      void focusRow(rows[0].key);
+    } else if (e.key === 'Enter' && q) {
+      // 반복 입력은 무시 (Enter를 길게 눌러 같은 세션이 여러 번 열리는 것 방지)
+      if (e.repeat) {
+        e.preventDefault();
+        return;
+      }
+      const first = rows.find((r) => r.kind === 'session');
+      const s = first && sessionById.get(first.id);
+      if (s) {
+        e.preventDefault();
+        app.openSession(s);
+      }
+    } else if (e.key === 'Escape' && query) {
+      e.preventDefault();
+      e.stopPropagation();
+      query = '';
+    }
+  }
+
+  function clickFolder(id: string) {
+    if (swallowClick) {
+      swallowClick = false;
+      return;
+    }
+    focusKey = `f:${id}`;
+    toggle(id);
   }
 
   /** 폴더를 닫으면 하위 폴더도 모두 닫아서, 다시 열 때 한 단계만 펼쳐지게 한다 */
@@ -306,24 +635,20 @@
     class="row item"
     class:active={activeSid === s.id}
     class:picked={picked.has(s.id)}
-    class:dragging={drag?.id === s.id}
+    class:dragging={!!drag?.ids.includes(s.id)}
     class:drop-before={dropTarget === `sb:${s.id}`}
     class:drop-after={dropTarget === `sa:${s.id}`}
     style:padding-left="{8 + depth * 16}px"
     role="treeitem"
     aria-selected={activeSid === s.id}
-    tabindex="0"
-    draggable={!flat}
+    tabindex={currentKey === `s:${s.id}` ? 0 : -1}
+    data-key="s:{s.id}"
     title="{s.username ? s.username + '@' : ''}{s.host}:{s.port}"
+    onpointerdown={(e) => pressRow(e, 'session', s.id)}
     onclick={(e) => clickSession(e, s)}
     ondblclick={() => app.openSession(s)}
-    onkeydown={(e) => e.key === 'Enter' && (picked.size > 1 && picked.has(s.id) ? openPicked() : app.openSession(s))}
-    oncontextmenu={(e) => sessionMenu(e, s)}
-    ondragstart={(e) => startDrag(e, 'session', s.id)}
-    ondragend={endDrag}
-    ondragover={(e) => overSession(e, s)}
-    ondragleave={(e) => leave(e, s.id)}
-    ondrop={drop}
+    onkeydown={(e) => rowKey(e, `s:${s.id}`)}
+    oncontextmenu={(e) => rowContextMenu(e, { key: `s:${s.id}`, kind: 'session', id: s.id })}
   >
     <span class="dot" class:connected={connectedSids.has(s.id)}></span>
     <span class="name">{s.name || s.host}</span>
@@ -347,16 +672,12 @@
       role="treeitem"
       aria-selected="false"
       aria-expanded={open}
-      tabindex="0"
-      draggable={!q}
-      onclick={() => toggle(f.id)}
-      onkeydown={(e) => e.key === 'Enter' && toggle(f.id)}
-      oncontextmenu={(e) => folderMenu(e, f)}
-      ondragstart={(e) => startDrag(e, 'folder', f.id)}
-      ondragend={endDrag}
-      ondragover={(e) => overFolder(e, f)}
-      ondragleave={(e) => leave(e, f.id)}
-      ondrop={drop}
+      tabindex={currentKey === `f:${f.id}` ? 0 : -1}
+      data-key="f:{f.id}"
+      onpointerdown={(e) => pressRow(e, 'folder', f.id)}
+      onclick={() => clickFolder(f.id)}
+      onkeydown={(e) => rowKey(e, `f:${f.id}`)}
+      oncontextmenu={(e) => rowContextMenu(e, { key: `f:${f.id}`, kind: 'folder', id: f.id })}
     >
       <i class="ti {open ? 'ti-chevron-down' : 'ti-chevron-right'} chev"></i>
       <i class="ti {open ? 'ti-folder-open' : 'ti-folder'} ficon"></i>
@@ -378,7 +699,7 @@
   <div class="head">
     <div class="search">
       <i class="ti ti-search"></i>
-      <input placeholder={t('sb.search')} bind:value={query} spellcheck="false" />
+      <input placeholder={t('sb.search')} bind:value={query} spellcheck="false" onkeydown={searchKey} />
       {#if query}
         <button class="clear" aria-label={t('a11y.clear')} onclick={() => (query = '')}><i class="ti ti-x"></i></button>
       {/if}
@@ -410,7 +731,7 @@
   </div>
 
   {#if view !== 'all'}
-    <div class="tree" role="tree">
+    <div class="tree" role="tree" bind:this={treeEl}>
       {#each flatList as s (s.id)}
         {@render sessionRow(s, 0, true)}
       {:else}
@@ -418,7 +739,7 @@
       {/each}
     </div>
   {:else}
-  <div class="tree" role="tree">
+  <div class="tree" class:dnd={!!drag} role="tree" bind:this={treeEl}>
     {#each tree.childFolders.get('') ?? [] as f (f.id)}
       {@render folderNode(f, 0)}
     {/each}
@@ -431,9 +752,7 @@
       class="root-drop"
       class:drop-in={dropTarget === 'root'}
       role="presentation"
-      ondragover={overRoot}
-      ondragleave={() => dropTarget === 'root' && (dropTarget = null)}
-      ondrop={drop}
+      data-drop="root"
     >
       {#if app.sessions.length === 0}
         <p class="empty">{t('sb.empty')}</p>
@@ -445,6 +764,13 @@
   </div>
   {/if}
 </div>
+
+{#if ghost}
+  <!-- 끄는 동안 포인터를 따라다니는 이름표 (포인터 아래 줄 찾기를 가리지 않게 pointer-events: none) -->
+  <div class="drag-ghost" style:left="{ghost.x + 12}px" style:top="{ghost.y + 10}px">
+    <i class="ti {drag?.kind === 'folder' ? 'ti-folder' : 'ti-terminal-2'}"></i>{ghost.label}
+  </div>
+{/if}
 
 <style>
   .sidebar {
@@ -507,8 +833,35 @@
   .row:hover {
     background: var(--bg-hover);
   }
+  .row {
+    user-select: none;
+    -webkit-user-select: none;
+  }
   .row:focus-visible {
-    box-shadow: inset 0 0 0 1px var(--accent);
+    box-shadow: inset 0 0 0 2px var(--accent);
+  }
+  .tree.dnd,
+  .tree.dnd .row {
+    cursor: grabbing;
+  }
+  .drag-ghost {
+    position: fixed;
+    z-index: 1000;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 240px;
+    padding: 4px 10px;
+    border-radius: var(--radius);
+    background: var(--bg-active);
+    border: 1px solid var(--accent);
+    color: var(--text-strong);
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
   }
   .row.picked {
     background: var(--accent-soft);

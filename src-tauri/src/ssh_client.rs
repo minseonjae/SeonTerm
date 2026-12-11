@@ -51,6 +51,11 @@ fn pending() -> &'static Mutex<HashMap<String, (PublicKey, Option<usize>)>> {
     P.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 화면에 보여 주는 SHA-256 지문 ("SHA256:" 없이)
+fn key_fingerprint(key: &PublicKey) -> String {
+    key.fingerprint(HashAlg::Sha256).to_string().trim_start_matches("SHA256:").to_string()
+}
+
 pub struct CheckingHandler {
     host: String,
     port: u16,
@@ -68,8 +73,7 @@ impl client::Handler for CheckingHandler {
         };
         let server_key = &server_key;
         let id = format!("{}:{}", self.host, self.port);
-        let fp = server_key.fingerprint(HashAlg::Sha256).to_string();
-        let fp = fp.trim_start_matches("SHA256:").to_string();
+        let fp = key_fingerprint(server_key);
         match check_known_hosts(&self.host, self.port, server_key) {
             Ok(true) => Ok(true),
             Err(russh::keys::Error::KeyChanged { .. }) if self.policy == HostKeyPolicy::KnownOnly => {
@@ -93,13 +97,17 @@ impl client::Handler for CheckingHandler {
 
 /// 사용자가 지문을 확인하고 승인한 서버 키를 known_hosts에 등록 (바뀐 키면 예전 줄을 지우고 교체)
 #[tauri::command]
-pub fn trust_host_key(host: String, port: u16) -> Result<(), String> {
+pub fn trust_host_key(host: String, port: u16, fingerprint: String) -> Result<(), String> {
     let id = format!("{}:{}", host, port);
-    let (key, changed_line) = pending()
-        .lock()
-        .unwrap()
-        .remove(&id)
-        .ok_or("No pending host key — connect again first")?;
+    // 사용자가 본 지문과 지금 대기 중인 키가 같을 때만 등록 (그사이 다른 접속이 바꿔 놓았으면 거부)
+    let (key, changed_line) = {
+        let mut pending = pending().lock().unwrap();
+        let (key, _) = pending.get(&id).ok_or("No pending host key — connect again first")?;
+        if key_fingerprint(key) != fingerprint {
+            return Err("The host key changed while waiting for confirmation — connect again".into());
+        }
+        pending.remove(&id).unwrap()
+    };
     if let Some(line) = changed_line {
         let path = dirs::home_dir().ok_or("No home folder")?.join(".ssh").join("known_hosts");
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -212,12 +220,20 @@ fn expand_home(path: &str) -> std::path::PathBuf {
 
 async fn authenticate(handle: &mut client::Handle<CheckingHandler>, username: &str, password: &str, key_path: &str) -> Result<(), String> {
     // 1) 개인 키 (암호가 걸린 키면 password를 키 암호로 시도)
+    //    password가 키 암호로 쓰였으면 그 값을 서버 비밀번호로 다시 보내지 않는다 (키 암호가 서버로 새지 않게)
+    let mut password = password;
     if !key_path.trim().is_empty() {
-        let pass = if password.is_empty() { None } else { Some(password) };
         let path = expand_home(key_path.trim());
-        let key = russh::keys::load_secret_key(&path, pass)
-            .or_else(|_| russh::keys::load_secret_key(&path, None))
-            .map_err(|e| format!("Cannot read key file {}: {}", key_path, e))?;
+        let key = match russh::keys::load_secret_key(&path, None) {
+            Ok(k) => k,
+            Err(_) if !password.is_empty() => {
+                let k = russh::keys::load_secret_key(&path, Some(password))
+                    .map_err(|e| format!("Cannot read key file {}: {}", key_path, e))?;
+                password = "";
+                k
+            }
+            Err(e) => return Err(format!("Cannot read key file {}: {}", key_path, e)),
+        };
         // RSA 키는 서버가 지원하는 가장 좋은 해시(SHA-512/256)로 서명
         let hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
         let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
@@ -246,6 +262,14 @@ async fn authenticate(handle: &mut client::Handle<CheckingHandler>, username: &s
                 KeyboardInteractiveAuthResponse::Success => return Ok(()),
                 KeyboardInteractiveAuthResponse::Failure { .. } => break,
                 KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                    // 비밀번호를 묻는 칸에만 답한다. OTP 등 다른 질문이 있으면 비밀번호를 보내지 않고 멈춘다
+                    let is_pw = |p: &str| {
+                        let p = p.to_lowercase();
+                        p.contains("password") || p.contains("passcode") || p.contains("암호") || p.contains("비밀번호")
+                    };
+                    if prompts.iter().any(|p| !is_pw(&p.prompt)) {
+                        break;
+                    }
                     let answers = prompts.iter().map(|_| password.to_string()).collect();
                     resp = handle
                         .authenticate_keyboard_interactive_respond(answers)
