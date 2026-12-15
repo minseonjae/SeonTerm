@@ -114,9 +114,16 @@
   <button class="tool" class:on={app.broadcast} title={t('tb.multiTip')} onclick={() => app.toggleBroadcast()}>
     <i class="ti ti-broadcast"></i><span>{t('tb.multi')}</span>
   </button>
-  <button class="tool" title={t('tb.multiPasteTip', { key: shortcutLabel('multiPaste', app.settings.shortcuts) })} onclick={() => (app.multiPasteOpen = true)}>
-    <i class="ti ti-clipboard-list"></i><span>{t('tb.multiPaste')}</span>
-  </button>
+  <!-- 동시 붙여넣기는 동시 입력을 켰을 때만 보인다 -->
+  {#if app.broadcast}
+    <button
+      class="tool"
+      title={t('tb.multiPasteTip', { key: shortcutLabel('multiPaste', app.settings.shortcuts) })}
+      onclick={() => (app.multiPasteOpen = true)}
+    >
+      <i class="ti ti-clipboard-list"></i><span>{t('tb.multiPaste')}</span>
+    </button>
+  {/if}
   <button class="tool" title={t('tb.logTip')} onclick={openLogs}>
     <i class="ti ti-file-text"></i><span>{t('tb.log')}</span>
   </button>

@@ -348,7 +348,9 @@ class AppStore {
         this.toggleBroadcast();
         break;
       case 'multiPaste':
-        this.multiPasteOpen = true;
+        // 동시 붙여넣기는 동시 입력이 켜져 있을 때만
+        if (this.broadcast) this.multiPasteOpen = true;
+        else this.toast(t('tb.multiPasteOff'), 'info');
         break;
       case 'settings':
         this.settingsOpen = true;

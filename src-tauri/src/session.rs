@@ -168,7 +168,7 @@ impl Default for RdpOptions {
             animations: false,
             font_smoothing: true,
             low_bandwidth: false,
-            fps: 40,
+            fps: 30,
             remotefx: false,
             local_cursor: true,
         }

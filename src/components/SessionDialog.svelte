@@ -107,6 +107,7 @@
       const bad = checkForward(f);
       if (bad) {
         fwdErrRow = i;
+        showFwd = true; // 접혀 있으면 문제 있는 줄이 보이게 펼친다
         error = t(bad === 'port' ? 'fwd.errPort' : bad === 'dest' ? 'fwd.errDest' : 'fwd.errValue', { n: i + 1 });
         return null;
       }
@@ -117,6 +118,9 @@
 
   // 고급(키·점프 호스트)은 값이 있으면 펼친 상태로 시작
   let showAdvanced = $state(!!(init?.key_path || init?.jump_host));
+  // tmux·포트 포워딩도 접었다 펼 수 있다 (기본은 접힘, 값이 있으면 펼친 상태로 시작)
+  let showTmux = $state(!!init?.tmux);
+  let showFwd = $state(!!init?.forwards?.length);
 
   async function browseKey() {
     const f = await openFile({ multiple: false, directory: false });
@@ -226,7 +230,7 @@
 </script>
 
 <!-- 포트 포워딩 줄이 있으면 한 줄에 들어가도록 조금 넓힌다 -->
-<Modal {title} width={type === 'SSH' && forwards.length ? 580 : 480} onclose={() => (app.dialog = null)}>
+<Modal {title} width={type === 'SSH' && showFwd && forwards.length ? 580 : 480} onclose={() => (app.dialog = null)}>
   <div class="form" role="presentation" onkeydown={onKeydown}>
     <div class="types" role="radiogroup">
       {#each SESSION_TYPES as tp}
@@ -372,8 +376,13 @@
     {/if}
 
     {#if type === 'SSH'}
+      <button class="adv-toggle" type="button" onclick={() => (showTmux = !showTmux)}>
+        <i class="ti {showTmux ? 'ti-chevron-down' : 'ti-chevron-right'}"></i>tmux
+        {#if !showTmux && tmux}<span class="adv-badge">{tmuxName.trim() || t('tmux.on')}</span>{/if}
+      </button>
+    {/if}
+    {#if type === 'SSH' && showTmux}
       <fieldset class="opt tmuxbox">
-        <legend><i class="ti ti-layout-board"></i>tmux</legend>
         <label class="check">
           <input type="checkbox" bind:checked={tmux} />
           <span>{t('tmux.enable')}</span>
@@ -389,8 +398,13 @@
     {/if}
 
     {#if type === 'SSH'}
+      <button class="adv-toggle" type="button" onclick={() => (showFwd = !showFwd)}>
+        <i class="ti {showFwd ? 'ti-chevron-down' : 'ti-chevron-right'}"></i>{t('fwd.title')}
+        {#if !showFwd && forwards.length}<span class="adv-badge">{t('fwd.count', { n: forwards.length })}</span>{/if}
+      </button>
+    {/if}
+    {#if type === 'SSH' && showFwd}
       <fieldset class="opt fwdbox">
-        <legend><i class="ti ti-arrows-exchange"></i>{t('fwd.title')}</legend>
         {#each forwards as f, i}
           <div
             class="fwd"
@@ -648,12 +662,6 @@
   .inline input {
     flex: 1;
     min-width: 0;
-  }
-  .tmuxbox legend {
-    color: var(--c-ssh);
-  }
-  .fwdbox legend {
-    color: var(--c-ssh);
   }
   .fwd {
     display: flex;
