@@ -401,11 +401,20 @@ async fn copy_up(sftp: &SftpSession, local: &std::path::Path, remote: &str, t: &
             let _ = sftp.remove_file(remote).await;
             return Err(CANCELLED.into());
         }
-        let n = src.read(&mut buf).await.map_err(|e| format!("Failed to read {}: {}", local.display(), e))?;
-        if n == 0 {
-            break;
-        }
-        dst.write_all(&buf[..n]).await.map_err(|e| err("Upload failed", e))?;
+        // 읽기·쓰기가 중간에 실패하면 올리다 만(잘린) 파일이 정상 이름으로 남지 않게 지운다 (연결이 끊겼으면 지우기도 실패하고 넘어간다)
+        let step = match src.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => dst.write_all(&buf[..n]).await.map(|_| n).map_err(|e| err("Upload failed", e)),
+            Err(e) => Err(format!("Failed to read {}: {}", local.display(), e)),
+        };
+        let n = match step {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = dst.shutdown().await;
+                let _ = sftp.remove_file(remote).await;
+                return Err(e);
+            }
+        };
         n_total += n as u64;
         t.p.done += n as u64;
         t.emit(false);

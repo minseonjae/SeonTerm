@@ -798,7 +798,12 @@ pub async fn delete(conn: Arc<FtpConn>, path: String, is_dir: bool) -> Result<()
         if is_dir {
             // 폴더를 가리키는 링크는 목록에 폴더로 보이지만, 링크만 지워야 한다 (대상 내용은 건드리지 않음)
             let (parent, name) = split_parent(&path);
-            let is_link = list_raw(c, &parent).ok().and_then(|v| v.into_iter().find(|e| e.name == name)).map(|e| e.is_link).unwrap_or(false);
+            // 링크인지 확인하지 못하면 지우지 않는다: 링크를 폴더로 알고 지우면 링크가 가리키는 폴더의 내용이 지워진다
+            let is_link = list_raw(c, &parent)?
+                .into_iter()
+                .find(|e| e.name == name)
+                .map(|e| e.is_link)
+                .ok_or_else(|| OpErr::from(format!("Failed to delete {}: not found in {}", path, parent)))?;
             if !is_link {
                 return delete_tree(c, &path);
             }
@@ -916,7 +921,9 @@ fn copy_up(c: &mut Client, local: &Path, remote: &str, t: &mut Tracker<'_>, tran
         let n = match src.read(&mut buf) {
             Ok(n) => n,
             Err(e) => {
+                // 올리다 만(잘린) 파일이 정상 이름으로 남지 않게 지운다
                 c.abort(dst);
+                let _ = c.ftp.rm(remote);
                 return Err(format!("Failed to read {}: {}", local.display(), e).into());
             }
         };
@@ -925,6 +932,7 @@ fn copy_up(c: &mut Client, local: &Path, remote: &str, t: &mut Tracker<'_>, tran
         }
         if let Err(e) = dst.write_all(&buf[..n]) {
             c.abort(dst);
+            let _ = c.ftp.rm(remote);
             return Err(OpErr { msg: format!("Upload failed: {}", e), net: true });
         }
         n_total += n as u64;

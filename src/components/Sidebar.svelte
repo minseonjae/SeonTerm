@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { IS_MAC } from '../lib/shortcuts';
   import { app, localStore, type MenuItem } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
@@ -185,6 +185,15 @@
   }
 
   const pickedSessions = () => app.sessions.filter((s) => picked.has(s.id));
+
+  // 검색·폴더 접기·보기 전환으로 화면에서 사라진 세션은 선택에서 뺀다
+  // (보이지 않는 세션까지 Enter로 한꺼번에 열리거나 Delete로 지워지는 일 방지)
+  $effect(() => {
+    const shown = new Set(visibleOrder());
+    untrack(() => {
+      if ([...picked].some((id) => !shown.has(id))) picked = new Set([...picked].filter((id) => shown.has(id)));
+    });
+  });
 
   function openPicked() {
     for (const s of pickedSessions()) app.openSession(s);

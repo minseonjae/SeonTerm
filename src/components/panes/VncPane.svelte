@@ -3,6 +3,7 @@
   import { onMount } from 'svelte';
   import RFB from '@novnc/novnc';
   import { app } from '../../lib/state.svelte';
+  import { canTakeFocus } from '../Modal.svelte';
   import * as api from '../../lib/api';
   import { t } from '../../lib/i18n';
   import type { Tab } from '../../lib/types';
@@ -76,7 +77,8 @@
           connected = true;
           clearTimeout(timer);
           app.setStatus(id, 'connected');
-          r.focus();
+          // 접속을 기다리는 사이 다른 탭·입력칸·대화상자로 옮겨 갔으면 포커스를 빼앗지 않는다
+          if (app.activeId === id && canTakeFocus()) r.focus();
           resolve();
         });
         r.addEventListener('credentialsrequired', () => {
@@ -153,7 +155,7 @@
     if (visible && rfb && app.activeId === id) {
       requestAnimationFrame(() => {
         window.dispatchEvent(new Event('resize'));
-        rfb?.focus();
+        if (canTakeFocus()) rfb?.focus();
       });
     }
   });

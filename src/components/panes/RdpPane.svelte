@@ -6,6 +6,7 @@
   //  - 끊김 사유: JSON {"type":"closed","message"}
   import { onMount } from 'svelte';
   import { app } from '../../lib/state.svelte';
+  import { canTakeFocus } from '../Modal.svelte';
   import { t } from '../../lib/i18n';
   import * as api from '../../lib/api';
   import { DEFAULT_RDP, type RdpOptions, type Tab } from '../../lib/types';
@@ -121,7 +122,7 @@
           desktopW = canvas.width = msg.width;
           desktopH = canvas.height = msg.height;
           app.setStatus(id, 'connected');
-          canvas.focus();
+          // 포커스는 아래 $effect가 준다 (보고 있는 탭이고, 입력칸·대화상자를 쓰는 중이 아닐 때만)
         } else if (msg.type === 'closed') {
           // 서버가 끊은 이유 (다른 사용자 로그인, 로그오프 등) → 닫힐 때 표시
           serverReason = msg.message ?? '';
@@ -328,6 +329,9 @@
     if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
   }
 
+  /** e.button 번호(0 왼쪽, 1 가운데, 2 오른쪽, 3 뒤로, 4 앞으로)에 해당하는 e.buttons 비트 */
+  const BUTTON_BITS = [1, 4, 2, 8, 16];
+
   function pos(e: MouseEvent) {
     const r = canvas.getBoundingClientRect();
     // canvas는 비율 유지(contain)로 축소되므로 실제 그려진 영역 기준으로 환산
@@ -377,7 +381,12 @@
   });
 
   $effect(() => {
-    if (visible && app.activeId === id && tab.status === 'connected') requestAnimationFrame(() => canvas.focus());
+    // 접속을 기다리며 검색창·대화상자에 치던 글자가 원격 PC로 넘어가지 않게, 입력 중이면 포커스를 빼앗지 않는다
+    if (visible && app.activeId === id && tab.status === 'connected') {
+      requestAnimationFrame(() => {
+        if (canTakeFocus()) canvas.focus();
+      });
+    }
   });
 
   // 연결되면 탭 줄 오른쪽에 RDP 도구 버튼 등록 (이 탭을 선택했을 때만 보임)
@@ -427,7 +436,13 @@
     onfocus={syncLocalClipboard}
     onmouseenter={syncLocalClipboard}
     data-remote-input
-    onpointermove={(e) => send({ type: 'mouse', ...pos(e) })}
+    onpointermove={(e) => {
+      // 버튼을 누른 채 다른 버튼을 누르거나 떼면 pointerdown/up이 아니라 pointermove로 온다 (e.button이 -1이 아님).
+      // 이를 놓치면 원격에 버튼이 눌린 채 남는다
+      if (e.button >= 0 && e.button < BUTTON_BITS.length) {
+        send({ type: e.buttons & BUTTON_BITS[e.button] ? 'mouse_down' : 'mouse_up', ...pos(e), button: e.button });
+      } else send({ type: 'mouse', ...pos(e) });
+    }}
     onpointerdown={(e) => {
       canvas.focus();
       // 화면 밖에서 버튼을 떼도 떼는 신호가 가도록 포인터를 붙잡는다

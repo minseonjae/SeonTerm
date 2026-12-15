@@ -218,29 +218,42 @@ fn expand_home(path: &str) -> std::path::PathBuf {
     }
 }
 
-async fn authenticate(handle: &mut client::Handle<CheckingHandler>, username: &str, password: &str, key_path: &str) -> Result<(), String> {
+/// key_optional: 키 파일을 읽지 못해도(암호가 맞지 않음 등) 멈추지 않고 비밀번호 인증으로 넘어간다.
+/// 점프 서버 비밀번호를 따로 적은 경우에 쓴다: 그 값은 키 암호가 아니라 점프 서버 비밀번호다
+async fn authenticate(
+    handle: &mut client::Handle<CheckingHandler>,
+    username: &str,
+    password: &str,
+    key_path: &str,
+    key_optional: bool,
+) -> Result<(), String> {
     // 1) 개인 키 (암호가 걸린 키면 password를 키 암호로 시도)
     //    password가 키 암호로 쓰였으면 그 값을 서버 비밀번호로 다시 보내지 않는다 (키 암호가 서버로 새지 않게)
     let mut password = password;
     if !key_path.trim().is_empty() {
         let path = expand_home(key_path.trim());
         let key = match russh::keys::load_secret_key(&path, None) {
-            Ok(k) => k,
-            Err(_) if !password.is_empty() => {
-                let k = russh::keys::load_secret_key(&path, Some(password))
-                    .map_err(|e| format!("Cannot read key file {}: {}", key_path, e))?;
-                password = "";
-                k
-            }
+            Ok(k) => Some(k),
+            Err(_) if !password.is_empty() => match russh::keys::load_secret_key(&path, Some(password)) {
+                Ok(k) => {
+                    password = "";
+                    Some(k)
+                }
+                Err(_) if key_optional => None,
+                Err(e) => return Err(format!("Cannot read key file {}: {}", key_path, e)),
+            },
+            Err(_) if key_optional => None,
             Err(e) => return Err(format!("Cannot read key file {}: {}", key_path, e)),
         };
-        // RSA 키는 서버가 지원하는 가장 좋은 해시(SHA-512/256)로 서명
-        let hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
-        let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-        match handle.authenticate_publickey(username, key).await {
-            Ok(AuthResult::Success) => return Ok(()),
-            Ok(_) => {}
-            Err(e) => return Err(format!("Key authentication error: {}", e)),
+        if let Some(key) = key {
+            // RSA 키는 서버가 지원하는 가장 좋은 해시(SHA-512/256)로 서명
+            let hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
+            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+            match handle.authenticate_publickey(username, key).await {
+                Ok(AuthResult::Success) => return Ok(()),
+                Ok(_) => {}
+                Err(e) => return Err(format!("Key authentication error: {}", e)),
+            }
         }
     }
 
@@ -309,7 +322,7 @@ pub async fn connect(o: &ConnectOpts, policy: HostKeyPolicy) -> Result<SshConn, 
 
     if o.jump_host.trim().is_empty() {
         let mut handle = open(&o.host, o.port, policy).await?;
-        authenticate(&mut handle, &o.username, &o.password, &o.key_path).await?;
+        authenticate(&mut handle, &o.username, &o.password, &o.key_path, false).await?;
         return Ok(SshConn { handle, _jump: None });
     }
 
@@ -317,7 +330,8 @@ pub async fn connect(o: &ConnectOpts, policy: HostKeyPolicy) -> Result<SshConn, 
     let (ju, jh, jp) = parse_jump(o.jump_host.trim(), &o.username).map_err(|e| e.to_string())?;
     let mut jump = open(&jh, jp, policy).await?;
     let jpw = if o.jump_password.is_empty() { &o.password } else { &o.jump_password };
-    authenticate(&mut jump, &ju, jpw, &o.key_path)
+    // 점프 비밀번호를 따로 적었으면 그 값으로 키가 안 풀려도(대상 서버용 키 암호가 다름) 비밀번호 인증을 시도한다
+    authenticate(&mut jump, &ju, jpw, &o.key_path, !o.jump_password.is_empty())
         .await
         .map_err(|e| format!("Jump host {}: {}", jh, e))?;
     let channel = jump
@@ -329,6 +343,6 @@ pub async fn connect(o: &ConnectOpts, policy: HostKeyPolicy) -> Result<SshConn, 
         .await
         .map_err(|_| format!("Connection to {}:{} via {} timed out", o.host, o.port, jh))?
         .map_err(|e| connect_error(&format!("{}:{}", o.host, o.port), e))?;
-    authenticate(&mut handle, &o.username, &o.password, &o.key_path).await?;
+    authenticate(&mut handle, &o.username, &o.password, &o.key_path, false).await?;
     Ok(SshConn { handle, _jump: Some(jump) })
 }

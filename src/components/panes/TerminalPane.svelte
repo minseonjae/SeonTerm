@@ -11,6 +11,7 @@
   import { IS_MAC } from '../../lib/shortcuts';
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import { app } from '../../lib/state.svelte';
+  import { canTakeFocus } from '../Modal.svelte';
   import { t } from '../../lib/i18n';
   import * as api from '../../lib/api';
   import type { Tab } from '../../lib/types';
@@ -31,6 +32,10 @@
   let passwordSent = false;
   let logEnabled = false;
   let enterCount = 0;
+  /** 로그인 완료 추정에 쓰는 Enter 횟수 (비밀번호·확인 질문에 답한 Enter는 세지 않는다) */
+  let shellEnters = 0;
+  /** 마지막 출력 줄 (줄바꿈 뒤에 남은 부분). 지금 비밀번호 등을 묻는 중인지 보는 데 쓴다 */
+  let tailLine = '';
   let unlisten: UnlistenFn[] = [];
   let disposed = false;
   const decoder = new TextDecoder();
@@ -138,12 +143,22 @@
     // 저장된 비밀번호는 로그인 단계의 대상 서버 프롬프트에 한 번만 자동 입력
     // (다른 계정으로 접속했거나 로그인이 끝난 뒤에는 보내지 않음)
     const pw = user === tab.session?.username ? tab.session?.password : '';
-    if (pw && !passwordSent && isLoginPrompt(plain)) {
+    if (pw && !passwordSent && !logEnabled && isLoginPrompt(plain)) {
       passwordSent = true;
       api.writePty(id, pw + '\r').catch(() => {});
     }
+    const lines = plain.split(/\r?\n/);
+    const last = lines[lines.length - 1];
+    tailLine = lines.length > 1 ? last : (tailLine + last).slice(-256);
     // 로그인 완료로 보이는 출력이 나오면 로그 기록 시작 (비밀번호 입력 구간 제외)
-    if (!logEnabled && (/Last login:|Welcome to/.test(plain) || /[$#>]\s*$/.test(plain))) enableLog();
+    // 프롬프트 모양($ # > %)은 줄바꿈 없이 끝난 마지막 줄에서만 본다: 비밀번호를 묻기 전에 나오는
+    // 배너의 "####" 줄이나 "Welcome to …"를 로그인 완료로 잘못 보면, 동시 입력 중인 다른 탭으로 비밀번호가 나간다
+    if (!logEnabled && (/Last login:/.test(plain) || /[$#>%][ \t]*$/.test(last))) enableLog();
+  }
+
+  /** 지금 비밀번호·키 암호·인증 코드·서버 신원 확인(yes/no)을 묻는 중인가 */
+  function askingSecret(): boolean {
+    return /(?:password|passphrase|passcode|code|otp|token|pin)[^:]*:\s*$|\(yes\/no[^)]*\)\?\s*$/i.test(tailLine);
   }
 
   function onExit() {
@@ -209,8 +224,12 @@
       return;
     }
     if (data.includes('\r')) {
-      enterCount += data.split('\r').length - 1;
-      if (enterCount >= 2) enableLog();
+      const n = data.split('\r').length - 1;
+      enterCount += n;
+      // 셸에서 Enter를 두 번 쳤으면 로그인이 끝난 것으로 본다 (프롬프트 모양이 달라 못 알아본 경우 대비).
+      // 비밀번호를 틀려 다시 입력하는 Enter까지 세면 로그인 전에 "연결됨"이 된다
+      if (!askingSecret()) shellEnters += n;
+      if (shellEnters >= 2) enableLog();
     }
     api.writePty(id, data).catch(() => {});
   }
@@ -278,6 +297,8 @@
     passwordSent = false;
     logEnabled = false;
     enterCount = 0;
+    shellEnters = 0;
+    tailLine = '';
     app.setStatus(id, 'connecting');
     // '-'로 시작하는 값은 ssh가 옵션(-oProxyCommand=… 등)으로 읽어 로컬 명령이 실행될 수 있으므로 거부한다.
     // 점프 호스트(-J)나 ~/.ssh/config의 ProxyCommand는 OpenSSH가 호스트(%h)·사용자(%r)를 셸 명령에 그대로 넣어 실행한다.
@@ -468,7 +489,8 @@
       } else {
         await askLogin();
       }
-      term.focus();
+      // 접속을 기다리는 사이 다른 탭·입력칸·대화상자로 옮겨 갔으면 포커스를 빼앗지 않는다
+      if (!disposed && app.activeId === id && canTakeFocus()) term.focus();
     })();
 
     return () => {

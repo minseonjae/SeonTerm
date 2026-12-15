@@ -200,9 +200,13 @@
     };
   }
 
+  // 저장이 끝나기 전에 다시 눌러(Enter를 길게 누르거나 버튼을 두 번 눌러) 같은 세션이 여러 개 생기지 않게 한다
+  let saving = false;
   async function submit(connect: boolean) {
+    if (saving) return;
     const s = build();
     if (!s) return;
+    saving = true;
     try {
       let session = s;
       if (saveToList) session = await app.saveSession(s);
@@ -211,6 +215,8 @@
       if (connect) app.openSession(session);
     } catch (e) {
       error = String(e);
+    } finally {
+      saving = false;
     }
   }
 
@@ -221,6 +227,7 @@
     const el = e.target as HTMLElement;
     if (el.closest('button, a, textarea')) return;
     e.preventDefault();
+    if (e.repeat) return;
     submit(dlg.mode === 'quick');
   }
 

@@ -294,6 +294,9 @@ pub struct SessionStore {
     /// 시작할 때 sessions.json을 다 읽지 못했으면 그 안내 (화면이 한 번 가져가서 알림)
     #[serde(skip)]
     load_warning: Option<String>,
+    /// sessions.json을 읽지도 백업하지도 못했다 → 이번 실행에서는 저장하지 않는다 (빈 목록으로 원본을 덮어쓰지 않게)
+    #[serde(skip)]
+    save_blocked: bool,
 }
 
 impl SessionStore {
@@ -305,6 +308,7 @@ impl SessionStore {
             settings: AppSettings::default(),
             file_path: file_path.clone(),
             load_warning: None,
+            save_blocked: false,
         };
         store.load();
         store
@@ -368,25 +372,37 @@ impl SessionStore {
     /// 읽지 못한 내용이 있는 sessions.json을 "sessions.json.broken-<시각>"으로 복사해 두고 안내를 남긴다.
     /// 내용이 같은 백업이 이미 있으면 새로 만들지 않는다 (실행할 때마다 백업이 늘어나지 않게)
     fn backup_broken_file(&mut self, whole: bool) {
-        let original = fs::read(&self.file_path).unwrap_or_default();
+        // 원본을 읽지 못했으면(다른 프로그램이 잠금 등) 내용을 비교할 수 없으므로 기존 백업을 찾지 않는다
+        let original = fs::read(&self.file_path).ok();
         let dir = self.file_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let existing = fs::read_dir(&dir).ok().and_then(|entries| {
-            entries.flatten().map(|e| e.path()).find(|p| {
+        let existing = original.as_ref().and_then(|original| {
+            fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).find(|p| {
                 p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("sessions.json.broken-"))
-                    && fs::read(p).is_ok_and(|d| d == original)
+                    && fs::read(p).is_ok_and(|d| &d == original)
             })
         });
-        let backup = existing.unwrap_or_else(|| {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let backup = self.file_path.with_file_name(format!("sessions.json.broken-{secs}"));
-            let _ = fs::copy(&self.file_path, &backup);
-            backup
-        });
+        let (backup, backed_up) = match existing {
+            Some(p) => (p, true),
+            None => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = self.file_path.with_file_name(format!("sessions.json.broken-{secs}"));
+                let ok = fs::copy(&self.file_path, &backup).is_ok();
+                (backup, ok)
+            }
+        };
         let what = if whole { "could not be read" } else { "had entries that could not be read" };
-        self.load_warning = Some(format!("sessions.json {what}. The original was kept as {}", backup.display()));
+        self.load_warning = Some(if backed_up {
+            format!("sessions.json {what}. The original was kept as {}", backup.display())
+        } else if whole {
+            // 백업도 못 했는데 빈 목록을 저장하면 세션이 모두 사라진다 → 이번 실행에서는 저장을 막는다
+            self.save_blocked = true;
+            format!("sessions.json {what} and could not be backed up. Nothing will be saved until SeonTerm is restarted, so the file is left untouched")
+        } else {
+            format!("sessions.json {what}, and the backup copy could not be made. Saving will drop those entries")
+        });
     }
 
     /// 시작할 때 남긴 안내를 꺼낸다 (한 번만)
@@ -395,6 +411,9 @@ impl SessionStore {
     }
 
     fn save(&self) -> Result<(), String> {
+        if self.save_blocked {
+            return Err("Not saved: sessions.json could not be read when SeonTerm started. Restart SeonTerm and try again".into());
+        }
         let data = serde_json::to_string_pretty(&self).map_err(|e| e.to_string())?;
         write_atomic(&self.file_path, data.as_bytes()).map_err(|e| format!("Failed to save sessions: {}", e))
     }

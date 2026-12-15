@@ -4,6 +4,13 @@
   export function modalOpen(): boolean {
     return stack.length > 0;
   }
+  /** 접속이 끝난 화면(터미널·RDP·VNC)이 스스로 포커스를 가져가도 되는가.
+   *  대화상자가 열려 있거나 사용자가 입력칸(검색창 등)에 치고 있으면 안 된다 (치던 글자가 원격으로 넘어감) */
+  export function canTakeFocus(): boolean {
+    if (modalOpen()) return false;
+    const el = document.activeElement;
+    return !el?.matches('input, textarea, select, [contenteditable]') || !!el.closest('.xterm');
+  }
 </script>
 
 <script lang="ts">

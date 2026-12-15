@@ -18,6 +18,8 @@ pub struct SshLogEntry {
     esc: Vec<char>,
     /// 쓰기 실패를 이미 알렸는지 (한 번만 알림)
     failed: bool,
+    /// 쓰고 있는 파일 (다른 탭이 같은 파일에 섞어 쓰지 않게 확인하는 데 쓴다)
+    path: PathBuf,
 }
 
 pub struct SshLogManager {
@@ -116,7 +118,16 @@ impl SshLogManager {
             })
             .collect();
 
-        let filepath = dir.join(&filename);
+        // 같은 서버·계정 탭을 같은 초에 열면(여러 개 골라 열기, 탭 복원) 이름이 겹친다.
+        // 다른 탭이 쓰고 있는 파일이면 " (2)", " (3)"…을 붙여 한 파일에 섞이지 않게 한다 (같은 탭의 다시 연결은 이어 쓴다)
+        let in_use = |p: &PathBuf| self.logs.iter().any(|(id, e)| id != session_id && &e.path == p);
+        let mut filepath = dir.join(&filename);
+        let stem = filename[..filename.len() - 4].to_string();
+        let mut n = 2;
+        while in_use(&filepath) {
+            filepath = dir.join(format!("{stem} ({n}).log"));
+            n += 1;
+        }
 
         let file = OpenOptions::new()
             .create(true)
@@ -133,6 +144,7 @@ impl SshLogManager {
                 cursor: 0,
                 esc: Vec::new(),
                 failed: false,
+                path: filepath,
             },
         );
 

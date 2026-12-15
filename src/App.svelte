@@ -168,7 +168,7 @@
   function typeIntoActivePane(e: KeyboardEvent) {
     if (modalOpen() || e.ctrlKey || e.metaKey || e.altKey) return;
     const el = e.target as HTMLElement | null;
-    if (el?.closest?.('input, textarea, select, [contenteditable], [role="menu"], .xterm')) return;
+    if (el?.closest?.('input, textarea, select, [contenteditable], [role="menu"], [role="search"], .xterm')) return;
     // 사이드바·탭 줄·파일 목록은 Space·Enter·Backspace를 자기 조작에 쓴다
     const navArea = !!el?.closest?.('[role="tree"], [role="tablist"], [role="listbox"], [role="grid"]');
     const printable = e.key.length === 1 && !(navArea && e.key === ' ');
