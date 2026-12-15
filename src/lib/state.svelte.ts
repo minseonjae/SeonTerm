@@ -76,6 +76,13 @@ export const localStore = {
       /* 저장 불가 */
     }
   },
+  remove(key: string) {
+    try {
+      localStorage.removeItem(`seonterm.${key}`);
+    } catch {
+      /* 무시 */
+    }
+  },
   /** JSON 문자열 배열 읽기 (없거나 깨졌으면 빈 배열) */
   getList(key: string): string[] {
     try {
@@ -101,7 +108,11 @@ class AppStore {
   tabs = $state<Tab[]>([]);
   activeId = $state<string | null>(null);
   layout = $state<Layout>('single');
+  /** 분할 화면에서 뺀 탭 (분할 버튼 오른쪽 클릭으로 고름). 뺀 탭을 탭 줄에서 고르면 다시 보이게 된다 */
+  splitHidden = $state<string[]>([]);
   broadcast = $state(false);
+  /** 늘리면 지금 보고 있는 터미널이 키보드 포커스를 다시 가져간다 (도구 막대 버튼을 누른 뒤 등) */
+  focusTick = $state(0);
 
   dialog = $state<DialogState | null>(null);
   settingsOpen = $state(false);
@@ -126,12 +137,32 @@ class AppStore {
    *  - 분할 켜짐: 종류와 관계없이 열린 탭 전부
    *  - 그 외: 활성 탭 하나
    */
+  /** 이 탭이 지금 동시입력을 받는지 (빼지 않았고, 분할 화면에 보이고, 연결된 터미널) */
+  receivesBroadcast(tab: Tab): boolean {
+    return (
+      this.broadcast &&
+      (tab.kind === 'ssh' || tab.kind === 'local') &&
+      !tab.excluded &&
+      tab.status === 'connected' &&
+      this.visibleIds.includes(tab.id)
+    );
+  }
+
+  /** 분할 화면에 들어갈 수 있는 탭 (동시입력 중 터미널을 보고 있으면 터미널 탭만) */
+  get splitPool(): Tab[] {
+    const active = this.activeTab;
+    if (this.broadcast && active && (active.kind === 'ssh' || active.kind === 'local')) return this.terminalTabs;
+    return this.tabs;
+  }
+
   get visibleIds(): string[] {
     const active = this.activeTab;
     if (!active) return [];
     const isTerm = active.kind === 'ssh' || active.kind === 'local';
-    if (this.broadcast && isTerm) return this.terminalTabs.map((t) => t.id);
-    if (this.layout !== 'single' && !this.broadcast) return this.tabs.map((t) => t.id);
+    // 분할 화면에서 뺀 탭은 숨긴다 (보고 있는 탭은 항상 보임)
+    if ((this.broadcast && isTerm) || (this.layout !== 'single' && !this.broadcast)) {
+      return this.splitPool.filter((t) => t.id === active.id || !this.splitHidden.includes(t.id)).map((t) => t.id);
+    }
     return [active.id];
   }
 
@@ -148,6 +179,9 @@ class AppStore {
       const first = this.terminalTabs[0];
       if (first) this.activeId = first.id;
     }
+    // Windows(WebView2)는 누른 버튼에 포커스가 남아, 이어서 치는 키가 터미널 대신 버튼으로 간다
+    // (스페이스·Enter는 동시입력을 다시 끔) → 터미널로 포커스를 돌려준다
+    this.focusTick++;
   }
 
   // ── 초기 로드 ───────────────────────────────────
@@ -181,7 +215,8 @@ class AppStore {
       .then((w) => w && this.toast(t('sessions.loadWarning', { msg: w }), 'error'))
       .catch(() => {});
     if (this.settings.restore_tabs) this.restoreTabs();
-    this.layout = (localStore.get('layout') as Layout) || 'single';
+    // 분할 방식은 저장하지 않는다 (켤 때마다 단일 화면). 예전 버전이 남긴 값은 지운다
+    localStore.remove('layout');
     this.ready = true;
   }
 
@@ -506,6 +541,14 @@ class AppStore {
     this.activeId = tabId;
   }
 
+  /** 탭을 모두 닫는다 */
+  closeAll() {
+    this.monitor = {};
+    this.splitHidden = [];
+    this.tabs = [];
+    this.activeId = null;
+  }
+
   /** 기준 탭의 왼쪽(-1) 또는 오른쪽(1) 탭을 모두 닫는다 */
   closeSide(tabId: string, side: -1 | 1) {
     const idx = this.tabs.findIndex((t) => t.id === tabId);
@@ -532,11 +575,33 @@ class AppStore {
     this.inputHandlers.delete(tabId);
   }
 
+  // ── 키보드 포커스 되돌리기 (창의 다른 곳을 누른 뒤 친 글자를 지금 보는 탭으로) ──
+  private focusHandlers = new Map<string, () => void>();
+  registerFocus(tabId: string, focus: () => void) {
+    this.focusHandlers.set(tabId, focus);
+  }
+  unregisterFocus(tabId: string) {
+    this.focusHandlers.delete(tabId);
+  }
+  /** 지금 보는 탭에 바로(같은 키 입력 중에) 포커스를 준다. 줄 수 있으면 그 탭을 돌려준다 */
+  focusActivePane(): Tab | undefined {
+    const tab = this.activeTab;
+    const focus = tab && this.focusHandlers.get(tab.id);
+    if (!focus) return undefined;
+    focus();
+    return tab;
+  }
+
+  /** 동시 입력은 "연결됨" 상태인 탭끼리만 주고받는다.
+   *  끊김·연결 확인·ID/비밀번호 입력(로그인 전) 중인 탭은 다른 탭 입력을 받지도, 자기 키를 퍼뜨리지도 않는다
+   *  (다시 연결하려고 누른 Enter가 다른 탭에서 실행되거나, 다른 탭 키가 비밀번호 칸에 들어가는 일 방지) */
   sendInput(fromId: string, data: string) {
     const from = this.tabs.find((t) => t.id === fromId);
-    if (this.broadcast && from && !from.excluded) {
+    if (this.broadcast && from && !from.excluded && from.status === 'connected') {
+      // 분할 화면에서 뺀(보이지 않는) 탭에는 보내지 않는다
+      const shown = new Set(this.visibleIds);
       for (const t of this.terminalTabs) {
-        if (!t.excluded) this.inputHandlers.get(t.id)?.(data, t.id === fromId);
+        if (t.id === fromId || (!t.excluded && t.status === 'connected' && shown.has(t.id))) this.inputHandlers.get(t.id)?.(data, t.id === fromId);
       }
     } else {
       this.inputHandlers.get(fromId)?.(data, true);

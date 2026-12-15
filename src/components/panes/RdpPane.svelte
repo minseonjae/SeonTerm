@@ -11,6 +11,8 @@
   import { DEFAULT_RDP, type RdpOptions, type Tab } from '../../lib/types';
   import ConnOverlay from './ConnOverlay.svelte';
   import CredentialsForm from './CredentialsForm.svelte';
+  import { formatSize } from './FileList.svelte';
+  import { IS_MAC } from '../../lib/shortcuts';
 
   let { tab, visible }: { tab: Tab; visible: boolean } = $props();
   // svelte-ignore state_referenced_locally
@@ -57,6 +59,10 @@
     closedReason = null;
     serverReason = '';
     failed = false;
+    // 새 연결: 이전 연결의 받기 안내·클립보드 기억은 버린다 (새 연결에 내 PC 클립보드를 다시 알리게)
+    clip = null;
+    pendingOffer = null;
+    lastClip = '';
     app.setStatus(id, 'connecting');
     // 이전 연결을 먼저 떼어 놓고 닫는다 (닫힘 이벤트가 새 접속의 상태를 "끊김"으로 덮어쓰지 않게)
     const prev = ws;
@@ -90,6 +96,9 @@
         sock.onclose = (ev) => {
           if (ws !== sock || failed) return;
           const reason = serverReason || ev.reason || t('rdp.closed');
+          // 끊기면 Rust가 받던 파일을 지우므로 받기 안내도 내린다
+          clip = null;
+          pendingOffer = null;
           if (tab.status === 'connected') {
             app.setStatus(id, 'disconnected');
             closedReason = reason;
@@ -123,6 +132,8 @@
           // 원격에서 복사한 텍스트 → 내 PC 클립보드
           lastClip = msg.text ?? '';
           api.clipboardWrite(lastClip).catch(() => {});
+        } else if (msg.type.startsWith('clip_')) {
+          onClipMessage(msg);
         } else if (msg.type === 'error') {
           // Rust에서 보낸 접속 실패 사유 (인증서 확인 필요, 인증 실패, 포트 막힘 등)
           failed = true;
@@ -192,11 +203,21 @@
     }
   }
 
-  // ── 클립보드 (텍스트) ───────────────────────────────
-  // RDP 화면에 들어올 때 내 PC 클립보드를 원격에 알려 둔다 → 원격에서 Ctrl+V 하면 이 내용이 붙는다
+  // ── 클립보드 (텍스트·파일) ──────────────────────────
+  // RDP 화면에 들어올 때 내 PC 클립보드를 원격에 알려 둔다 → 원격에서 Ctrl+V 하면 이 내용이 붙는다.
+  // 파일을 복사해 두었으면 파일 목록을 알린다 (Rust가 클립보드를 직접 다시 읽어 목록을 만든다)
   let lastClip = '';
   async function syncLocalClipboard() {
     if (tab.status !== 'connected') return;
+    const files = await api.clipboardFiles().catch(() => [] as string[]);
+    if (files.length) {
+      const key = 'F:' + files.join('\n');
+      if (key !== lastClip) {
+        lastClip = key;
+        send({ type: 'clipboard_files' });
+      }
+      return;
+    }
     try {
       const text = await api.clipboardRead();
       if (text && text !== lastClip) {
@@ -206,6 +227,82 @@
     } catch {
       /* 클립보드를 읽을 수 없음 */
     }
+  }
+
+  // ── 파일 받기 안내 (원격에서 파일을 복사했을 때) ────────
+  type ClipState =
+    | { kind: 'offer'; count: number; total: number; unknown: boolean; names: string[] }
+    | { kind: 'progress'; done: number; total: number; filesDone: number; filesTotal: number }
+    | { kind: 'done'; count: number; kept: boolean }
+    | { kind: 'error'; message: string };
+  let clip = $state<ClipState | null>(null);
+  /** 받는 중에 원격이 새로 복사한 목록 → 받기가 끝나면 보여 준다 */
+  let pendingOffer: ClipState | null = null;
+
+  /** Rust가 보낸 오류 코드 → 문구 */
+  function clipError(code: string): string {
+    const [head, ...rest] = String(code).split('|');
+    const arg = rest.join('|');
+    switch (head) {
+      case 'RDP_CLIP_TOO_MANY':
+        return t('rdpclip.tooMany');
+      case 'RDP_CLIP_UNSUPPORTED':
+        return t('rdpclip.unsupported');
+      case 'RDP_CLIP_NOTHING':
+        return t('rdpclip.nothing');
+      case 'RDP_CLIP_REMOTE_FAILED':
+        return t('rdpclip.remoteFailed', { name: arg });
+      case 'RDP_CLIP_BAD_SIZE':
+        return t('rdpclip.badSize');
+      case 'RDP_CLIP_TOO_LARGE':
+        return t('rdpclip.tooLarge');
+      case 'RDP_CLIP_SET_FAILED':
+        return t('rdpclip.setFailed', { e: arg });
+      default:
+        return t('rdpclip.failed', { e: code });
+    }
+  }
+
+  function onClipMessage(msg: any) {
+    switch (msg.type) {
+      case 'clip_files': {
+        const offer: ClipState = { kind: 'offer', count: msg.count, total: msg.total, unknown: !!msg.unknown, names: msg.names ?? [] };
+        // 받는 중이면 진행 표시를 그대로 두고, 끝난 뒤에 보여 준다 (받기는 복사했던 때의 목록으로 계속됨)
+        if (clip?.kind === 'progress') pendingOffer = offer;
+        else clip = offer;
+        break;
+      }
+      case 'clip_files_gone':
+        pendingOffer = null;
+        if (clip?.kind === 'offer') clip = null;
+        break;
+      case 'clip_progress':
+        clip = { kind: 'progress', done: msg.done, total: msg.total, filesDone: msg.files_done, filesTotal: msg.files_total };
+        break;
+      case 'clip_done':
+        // 내 PC 클립보드가 받은 파일로 바뀌었다 → 다시 원격으로 되돌려 알리지 않게 기억
+        // kept: 받는 중에 새로 복사한 내용이 있어 클립보드는 그대로 둠 (폴더로만 안내)
+        if (!msg.kept) lastClip = 'F:' + (msg.paths ?? []).join('\n');
+        clip = pendingOffer ?? { kind: 'done', count: msg.count, kept: !!msg.kept };
+        pendingOffer = null;
+        break;
+      case 'clip_failed':
+        clip = { kind: 'error', message: clipError(msg.message) };
+        break;
+      case 'clip_cancelled':
+        // 취소 직전에 이미 끝났거나 실패했으면 그 안내를 남긴다
+        if (clip?.kind === 'progress') {
+          clip = pendingOffer;
+          pendingOffer = null;
+        }
+        break;
+    }
+  }
+
+  function fetchClipFiles() {
+    if (clip?.kind !== 'offer') return;
+    clip = { kind: 'progress', done: 0, total: clip.total, filesDone: 0, filesTotal: clip.count };
+    send({ type: 'clipboard_fetch' });
   }
 
   // ── 전체 화면 / 특수 키 ───────────────────────────
@@ -301,8 +398,15 @@
       },
     ];
   });
-  onMount(() => () => {
-    delete app.paneActions[id];
+  onMount(() => {
+    // 창의 다른 곳을 누른 뒤 친 키를 이 화면으로 (연결된 뒤에만)
+    app.registerFocus(id, () => {
+      if (tab.status === 'connected') canvas.focus();
+    });
+    return () => {
+      delete app.paneActions[id];
+      app.unregisterFocus(id);
+    };
   });
 
   // 전체 화면 상태 (Esc로 빠져나온 경우도 반영)
@@ -337,6 +441,53 @@
     onkeydown={(e) => onKey(e, true)}
     onkeyup={(e) => onKey(e, false)}
   ></canvas>
+  {#if clip && tab.status === 'connected'}
+    <div class="clipbar" class:error={clip.kind === 'error'} role="status">
+      {#if clip.kind === 'offer'}
+        <i class="ti ti-files"></i>
+        <span class="msg" title={clip.names.join('\n')}
+          >{t('rdpclip.offer', {
+            count: clip.count,
+            size: formatSize(clip.total) + (clip.unknown ? `, ${t('rdpclip.sizeUnknown')}` : ''),
+          })}</span
+        >
+        <button class="btn primary" onclick={fetchClipFiles}><i class="ti ti-download"></i>{t('rdpclip.fetch')}</button>
+        <button class="icon-btn" aria-label={t('dlg.cancel')} title={t('dlg.cancel')} onclick={() => (clip = null)}><i class="ti ti-x"></i></button>
+      {:else if clip.kind === 'progress'}
+        <i class="ti ti-download"></i>
+        <span class="msg"
+          >{t('rdpclip.receiving', {
+            files: `${clip.filesDone}/${clip.filesTotal}`,
+            bytes: `${formatSize(clip.done)} / ${formatSize(clip.total)}`,
+          })}</span
+        >
+        <progress max={clip.total || 1} value={clip.done}></progress>
+        <button class="btn" onclick={() => send({ type: 'clipboard_cancel' })}>{t('dlg.cancel')}</button>
+      {:else if clip.kind === 'done'}
+        <i class="ti ti-circle-check"></i>
+        <span class="msg"
+          >{clip.kept ? t('rdpclip.doneKept', { count: clip.count }) : t('rdpclip.done', { count: clip.count, app: IS_MAC ? 'Finder' : t('rdpclip.explorer') })}</span
+        >
+        <button class="btn" onclick={() => api.openRdpClipFolder().catch((e) => app.toast(String(e), 'error'))}
+          ><i class="ti ti-folder-open"></i>{t('rdpclip.openFolder')}</button
+        >
+        <button class="icon-btn" aria-label={t('ok')} title={t('ok')} onclick={() => (clip = null)}><i class="ti ti-x"></i></button>
+      {:else}
+        <i class="ti ti-alert-triangle"></i>
+        <span class="msg">{clip.message}</span>
+        <button
+          class="icon-btn"
+          aria-label={t('ok')}
+          title={t('ok')}
+          onclick={() => {
+            // 받는 중에 원격이 새로 복사한 목록이 있으면 이어서 보여 준다
+            clip = pendingOffer;
+            pendingOffer = null;
+          }}><i class="ti ti-x"></i></button
+        >
+      {/if}
+    </div>
+  {/if}
   {#if closedReason}
     <div class="closed">
       <span>{closedReason}</span>
@@ -367,6 +518,41 @@
     object-fit: contain;
     outline: none;
     cursor: default;
+  }
+  /* 파일 받기 안내 (원격 화면 위쪽 가운데) */
+  .clipbar {
+    position: absolute;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: calc(100% - 40px);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px 8px 14px;
+    background: var(--bg-bar);
+    color: var(--text-strong);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+    z-index: 3;
+    font-size: 13px;
+  }
+  .clipbar.error {
+    border-color: var(--danger);
+  }
+  .clipbar .msg {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .clipbar progress {
+    width: 120px;
+    flex: none;
+  }
+  .clipbar .btn {
+    flex: none;
   }
   .closed {
     position: absolute;

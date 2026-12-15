@@ -13,6 +13,7 @@ mod local_fs;
 mod monitor;
 mod pty;
 mod rdp_client;
+mod rdp_clipfile;
 mod s3;
 mod session;
 mod sftp;
@@ -185,6 +186,8 @@ pub fn run() {
             system::open_notices,
             system::clipboard_read,
             system::clipboard_write,
+            system::clipboard_files,
+            system::open_rdp_clip_folder,
             system::check_tcp,
             system::open_url,
             ssh_client::trust_host_key,

@@ -160,8 +160,8 @@
 
   // ── 입력 (동시 입력이면 다른 탭에서도 이 함수가 호출됨) ──
   function handleInput(data: string, fromSelf: boolean) {
-    // 연결 끊김 상태(Enter 재연결 / Esc 닫기)는 이 탭에서 직접 친 키에만 반응 — 동시입력으로 전부 재연결·닫힘 방지
-    // ID 입력(login as:)은 동시입력으로 함께 받는다
+    // 동시 입력은 "연결됨" 탭끼리만 오간다(state.sendInput). 끊김 상태는 한 번 더 막아 둔다
+    // (동시 붙여넣기 pasteTo가 고른 뒤 끊긴 탭에 Enter가 들어가 전부 재연결되는 일 방지)
     if (mode === 'ended' && !fromSelf) return;
     // 다른 탭에서 온 붙여넣기는 붙여넣기 표시(ESC[200~ … ESC[201~)를 뗀다.
     // 원래 탭의 셸이 켠 모드라서, 그 모드가 아닌 셸(네트워크 장비 등)에는 "200~"가 글자로 찍힌다
@@ -447,6 +447,7 @@
     term.onData((d) => app.sendInput(id, d.normalize('NFC')));
     term.onResize(({ rows, cols }) => api.resizePty(id, rows, cols).catch(() => {}));
     app.registerInput(id, handleInput);
+    app.registerFocus(id, () => term.focus());
 
     const ro = new ResizeObserver(() => refit());
     ro.observe(host);
@@ -475,6 +476,7 @@
       host.removeEventListener('wheel', onWheel, { capture: true });
       ro.disconnect();
       app.unregisterInput(id);
+      app.unregisterFocus(id);
       unlisten.forEach((u) => u());
       api.closePty(id).catch(() => {});
       api.stopMonitor(id).catch(() => {});
@@ -525,6 +527,7 @@
   $effect(() => {
     if (!term || !visible) return;
     const active = app.activeId === id;
+    void app.focusTick;
     requestAnimationFrame(() => {
       if (disposed) return;
       refit();

@@ -40,9 +40,6 @@
     app.persistTabs();
   });
   $effect(() => {
-    if (app.ready) localStore.set('layout', app.layout);
-  });
-  $effect(() => {
     localStore.set('sidebarWidth', String(sidebarWidth));
   });
 
@@ -155,12 +152,35 @@
     // RDP·VNC 화면에서는 키를 모두 원격으로 보낸다 (원격의 Ctrl+Shift+W 등이 SeonTerm 탭을 닫지 않게)
     if ((e.target as HTMLElement)?.closest?.('[data-remote-input]')) return;
     const action = matchAction(e, app.settings.shortcuts);
-    if (!action) return;
+    if (!action) {
+      typeIntoActivePane(e);
+      return;
+    }
     // 대화상자가 열려 있으면 화면 확대·축소만 허용 (편집 중인 내용이 사라지거나 뒤의 탭이 닫히지 않게)
     if (modalOpen() && !action.startsWith('zoom')) return;
     e.preventDefault();
     e.stopPropagation();
     app.runAction(action);
+  }
+
+  /** 창의 다른 곳(버튼, 빈 곳, 사이드바 등)을 누른 뒤 친 글자는 지금 보는 탭(터미널·RDP·VNC)으로 보낸다.
+   *  입력칸·대화상자·메뉴는 그대로 두고, 사이드바·탭 줄·파일 목록의 조작키(방향키·Enter·Delete 등)도 그대로 둔다 */
+  function typeIntoActivePane(e: KeyboardEvent) {
+    if (modalOpen() || e.ctrlKey || e.metaKey || e.altKey) return;
+    const el = e.target as HTMLElement | null;
+    if (el?.closest?.('input, textarea, select, [contenteditable], [role="menu"], .xterm')) return;
+    // 사이드바·탭 줄·파일 목록은 Space·Enter·Backspace를 자기 조작에 쓴다
+    const navArea = !!el?.closest?.('[role="tree"], [role="tablist"], [role="listbox"], [role="grid"]');
+    const printable = e.key.length === 1 && !(navArea && e.key === ' ');
+    // 글자가 아닌 키는 Enter·Backspace만, 조작 영역이 아닐 때만 보낸다
+    const special = (e.key === 'Enter' || e.key === 'Backspace') && !navArea;
+    if (!printable && !special) return;
+    const tab = app.focusActivePane();
+    if (!tab) return;
+    if (printable) return; // 포커스만 옮기면 이 글자는 새로 포커스된 곳으로 들어간다 (기본 동작을 막지 않음)
+    // Enter·Backspace는 글자 입력 이벤트가 없어서 직접 보낸다 (버튼이 Enter로 눌리지 않게 막는다)
+    e.preventDefault();
+    if (tab.kind === 'ssh' || tab.kind === 'local') app.sendInput(tab.id, e.key === 'Enter' ? '\r' : '\x7f');
   }
 
   // 입력창 밖에서는 브라우저 기본 우클릭 메뉴를 막는다

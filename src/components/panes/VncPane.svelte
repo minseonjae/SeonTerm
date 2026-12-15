@@ -130,6 +130,12 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') syncClipboard();
   }
 
+  // 창의 다른 곳을 누른 뒤 친 키를 이 화면으로
+  onMount(() => {
+    app.registerFocus(id, () => rfb?.focus());
+    return () => app.unregisterFocus(id);
+  });
+
   onMount(() => {
     connect();
     return () => {

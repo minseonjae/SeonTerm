@@ -222,7 +222,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sftp_log_filename_format: DEFAULT_LOG_FORMAT,
   language: 'ko',
   highlight_keywords: false,
-  restore_tabs: true,
+  restore_tabs: false,
   theme: 'dark',
   shortcuts: {},
   scrollback: 10000,

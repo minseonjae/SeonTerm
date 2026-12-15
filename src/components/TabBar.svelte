@@ -17,6 +17,7 @@
     if (app.tabs.length > 1) items.push({ label: t('menu.closeOthers'), icon: 'ti-layers-subtract', action: () => app.closeOthers(tab.id) });
     if (idx > 0) items.push({ label: t('menu.closeLeft'), icon: 'ti-arrow-bar-to-left', action: () => app.closeSide(tab.id, -1) });
     if (idx < app.tabs.length - 1) items.push({ label: t('menu.closeRight'), icon: 'ti-arrow-bar-to-right', action: () => app.closeSide(tab.id, 1) });
+    if (app.tabs.length > 1) items.push({ label: t('menu.closeAll'), icon: 'ti-square-x', action: () => app.closeAll() });
     app.openMenu(e, items);
   }
 
@@ -120,7 +121,7 @@
         <span class="dot {tab.status}"></span>
         <i class="ti {KIND_ICONS[tab.kind]} kc-{tab.kind}"></i>
         <span class="title">{tab.title}</span>
-        {#if app.broadcast && (tab.kind === 'ssh' || tab.kind === 'local') && !tab.excluded}
+        {#if app.receivesBroadcast(tab)}
           <i class="ti ti-broadcast bc" title={t('st.multiOn')}></i>
         {/if}
         <button

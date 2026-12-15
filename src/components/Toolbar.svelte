@@ -12,18 +12,57 @@
     { id: 'grid', icon: 'ti-layout-grid' },
   ];
 
-  const layoutIcon = $derived(layouts.find((l) => l.id === app.layout)?.icon ?? 'ti-square');
+  const layoutIcon = $derived(layouts.find((l) => l.id === app.effectiveLayout)?.icon ?? 'ti-square');
 
   function openSplitMenu(e: MouseEvent) {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     app.menu = {
       x: r.left,
       y: r.bottom + 4,
-      items: layouts.map((l) => ({
-        label: t(`layout.${l.id}`),
-        icon: l.id === app.layout ? 'ti-check' : l.icon,
-        action: () => (app.layout = l.id),
-      })),
+      // 동시입력 중에는 항상 분할되므로 단일 화면은 고를 수 없다
+      items: layouts
+        .filter((l) => !(app.broadcast && l.id === 'single'))
+        .map((l) => ({
+          label: t(`layout.${l.id}`),
+          icon: l.id === app.effectiveLayout ? 'ti-check' : l.icon,
+          action: () => (app.layout = l.id),
+        })),
+    };
+  }
+
+  /** 오른쪽 클릭: 분할 화면에 보일 탭 고르기. 고를 때마다 메뉴를 다시 열어 여러 개를 이어서 고를 수 있다 */
+  function openSplitTabsMenu(x: number, y: number) {
+    const hidden = app.splitHidden;
+    app.menu = {
+      x,
+      y,
+      items: [
+        ...app.splitPool.map((tab) => ({
+          label: tab.title,
+          // 뺀 탭이라도 지금 보고 있으면 화면에 있으므로 체크로 보인다
+          icon: hidden.includes(tab.id) && tab.id !== app.activeId ? 'ti-square' : 'ti-square-check',
+          action: () => {
+            if (hidden.includes(tab.id) && tab.id !== app.activeId) {
+              app.splitHidden = hidden.filter((id) => id !== tab.id);
+            } else {
+              // 보고 있는 탭을 빼면 남은 탭 중 첫 번째로 옮겨 간다 (남는 탭이 없으면 뺄 수 없음)
+              const next = app.splitPool.find((o) => o.id !== tab.id && !hidden.includes(o.id));
+              if (!next) {
+                app.toast(t('split.keepOne'), 'info');
+                openSplitTabsMenu(x, y);
+                return;
+              }
+              if (!hidden.includes(tab.id)) app.splitHidden = [...hidden, tab.id];
+              if (app.activeId === tab.id) app.activeId = next.id;
+            }
+            // 단일 화면이었다면 고른 탭이 보이게 격자로 나눈다
+            if (app.layout === 'single') app.layout = 'grid';
+            openSplitTabsMenu(x, y);
+          },
+        })),
+        { divider: true },
+        { label: t('split.showAll'), icon: 'ti-eye', action: () => (app.splitHidden = []) },
+      ],
     };
   }
 
@@ -61,7 +100,15 @@
     </button>
   {/each}
   <div class="sep"></div>
-  <button class="tool" class:on={app.layout !== 'single'} title={t('tb.splitTip')} onclick={openSplitMenu}>
+  <button class="tool" class:on={app.effectiveLayout !== 'single'} title={t('tb.splitTip')}
+    onclick={openSplitMenu}
+    oncontextmenu={(e) => {
+      e.preventDefault();
+      if (!app.tabs.length) return;
+      const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      openSplitTabsMenu(r.left, r.bottom + 4);
+    }}
+  >
     <i class="ti {layoutIcon}"></i><span>{t('tb.split')}</span>
   </button>
   <button class="tool" class:on={app.broadcast} title={t('tb.multiTip')} onclick={() => app.toggleBroadcast()}>

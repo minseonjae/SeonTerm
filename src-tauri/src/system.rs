@@ -56,6 +56,29 @@ pub fn clipboard_read() -> Result<String, String> {
         .map_err(|e| format!("Clipboard read failed: {}", e))
 }
 
+/// 클립보드의 파일·폴더 목록 (Finder·탐색기에서 복사한 것). 파일이 아니면 빈 목록
+#[tauri::command]
+pub fn clipboard_files() -> Vec<String> {
+    arboard::Clipboard::new()
+        .and_then(|mut c| c.get().file_list())
+        .map(|v| v.into_iter().map(|p| p.to_string_lossy().into_owned()).collect())
+        .unwrap_or_default()
+}
+
+/// RDP 원격에서 받은 파일이 있는 폴더를 연다 (경로는 프런트에서 받지 않음)
+#[tauri::command]
+pub fn open_rdp_clip_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let root = crate::rdp_clipfile::clip_root();
+    // 가장 최근에 받은 폴더 (폴더 이름이 받은 시각)
+    let dir = std::fs::read_dir(&root)
+        .ok()
+        .and_then(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).max())
+        .unwrap_or(root);
+    app.opener()
+        .open_path(dir.to_string_lossy(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
 /// 클립보드에 텍스트 쓰기
 #[tauri::command]
 pub fn clipboard_write(text: String) -> Result<(), String> {

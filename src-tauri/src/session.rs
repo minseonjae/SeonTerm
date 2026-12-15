@@ -208,8 +208,8 @@ pub struct AppSettings {
     /// 터미널 출력의 ERROR/WARN/OK 등 키워드 색 강조
     #[serde(default)]
     pub highlight_keywords: bool,
-    /// 다음 실행 때 열려 있던 탭 다시 열기
-    #[serde(default = "default_true")]
+    /// 다음 실행 때 열려 있던 탭 다시 열기 (기본 꺼짐: 켜 두면 다시 켤 때 탭이 모두 다시 접속함)
+    #[serde(default)]
     pub restore_tabs: bool,
     /// "dark" | "light" | "system"
     #[serde(default = "default_theme")]
@@ -260,7 +260,7 @@ impl Default for AppSettings {
             sftp_log_filename_format: "{T}_{A}_{U}_{Y}-{M}-{D}_{H}-{m}-{s}".to_string(),
             language: "ko".to_string(),
             highlight_keywords: false,
-            restore_tabs: true,
+            restore_tabs: false,
             theme: default_theme(),
             shortcuts: Default::default(),
             scrollback: default_scrollback(),
