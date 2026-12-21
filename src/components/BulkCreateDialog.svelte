@@ -70,6 +70,14 @@
       error = preview.err || t('bulk.badStart');
       return;
     }
+    // 포트 칸을 비우면 기본 포트를 쓰고, 적은 값은 1~65535 정수여야 한다
+    const blank = port == null || (port as unknown) === '';
+    const p = Number(port);
+    if (!blank && !(Number.isInteger(p) && p >= 1 && p <= 65535)) {
+      error = t('dlg.badPort');
+      return;
+    }
+    error = '';
     busy = true;
     try {
       // 파일은 한 번만 저장한다 (예전에는 세션마다 sessions.json 전체를 다시 씀)
@@ -109,7 +117,7 @@
     <div class="row">
       <label class="grow"><span>{t('bulk.start')}</span><input bind:value={startIp} placeholder="10.0.0.11" spellcheck="false" /></label>
       <label class="grow"><span>{t('bulk.end')}</span><input bind:value={endIp} placeholder="10.0.0.18" spellcheck="false" /></label>
-      <label class="port"><span>{t('dlg.port')}</span><input type="number" bind:value={port} /></label>
+      <label class="port"><span>{t('dlg.port')}</span><input type="number" bind:value={port} min="1" max="65535" /></label>
     </div>
     <div class="row">
       <label class="grow">

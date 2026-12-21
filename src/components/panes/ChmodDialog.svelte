@@ -39,12 +39,19 @@
   const who = ['owner', 'group', 'others'] as const;
   const what = ['r', 'w', 'x'] as const;
 
+  // 숫자 칸에 3~4자리 8진수가 아닌 값(자릿수 부족 등)이 적혀 있는가.
+  // 이때는 적힌 값을 반영할 수 없으므로, 이전 값이 조용히 적용되지 않게 확인 버튼을 막는다
+  let octalBad = $state(false);
+  const validOctal = (v: string) => /^[0-7]{3,4}$/.test(v);
+
   function toggle(bit: number) {
     mode ^= bit;
+    octalBad = false; // 체크박스를 누르면 숫자 칸이 새 값으로 다시 채워진다
   }
 
   // 3자리를 입력하면 특수 비트는 그대로 두고, 4자리면 특수 비트까지 바꾼다
   function setOctal(v: string) {
+    octalBad = !validOctal(v);
     // 4자리가 보이는 상태에서 한 글자를 지우는 중(3자리)에는 바꾸지 않는다 (입력 도중 값이 튀는 것 방지)
     if (/^[0-7]{3}$/.test(v) && octal.length === 3) mode = (mode & 0o7000) | parseInt(v, 8);
     else if (/^[0-7]{4}$/.test(v)) mode = parseInt(v, 8);
@@ -53,8 +60,15 @@
   // 입력을 마치면(Enter·포커스 이동) 3자리 값도 반영하고, 실제 적용될 값을 다시 보여 준다
   // (4755가 보이던 칸을 755로 고쳐도 반영되지 않아 화면과 실제 값이 달라지던 문제)
   function commitOctal(el: HTMLInputElement) {
+    // 잘못된 값은 이전 값으로 되돌리지 않고 그대로 둔 채 표시한다
+    octalBad = !validOctal(el.value);
+    if (octalBad) return;
     if (/^[0-7]{3}$/.test(el.value)) mode = (mode & 0o7000) | parseInt(el.value, 8);
     el.value = octal;
+  }
+
+  function apply() {
+    if (!octalBad) onapply(mode);
   }
 </script>
 
@@ -80,6 +94,8 @@
     <input
       value={octal}
       maxlength="4"
+      class:invalid={octalBad}
+      aria-invalid={octalBad}
       oninput={(e) => setOctal((e.target as HTMLInputElement).value)}
       onchange={(e) => commitOctal(e.target as HTMLInputElement)}
       onkeydown={(e) => {
@@ -91,7 +107,7 @@
 
   {#snippet footer()}
     <button class="btn" onclick={onclose}>{t('dlg.cancel')}</button>
-    <button class="btn primary" onclick={() => onapply(mode)}>{t('ok')}</button>
+    <button class="btn primary" disabled={octalBad} onclick={apply}>{t('ok')}</button>
   {/snippet}
 </Modal>
 
@@ -127,5 +143,11 @@
   .oct input {
     width: 80px;
     font-family: var(--font-mono);
+  }
+  .oct input.invalid {
+    border-color: var(--danger) !important;
+  }
+  .btn:disabled {
+    opacity: 0.5;
   }
 </style>

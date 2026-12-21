@@ -317,6 +317,8 @@
 
   function onDragMove(e: PointerEvent) {
     if (!press || e.pointerId !== press.pointerId) return;
+    // 왼쪽 버튼이 이미 떼어져 있으면(창 밖에서 놓음) 끌기를 취소한다. 다음에 움직일 때 엉뚱한 곳에 놓이지 않게
+    if ((e.buttons & 1) === 0) return cancelDrag();
     lastPt = { x: e.clientX, y: e.clientY };
     if (!drag) {
       if (Math.hypot(e.clientX - press.x, e.clientY - press.y) <= DRAG_START_PX) return;
@@ -631,6 +633,8 @@
 
   /** 폴더를 닫으면 하위 폴더도 모두 닫아서, 다시 열 때 한 단계만 펼쳐지게 한다 */
   function toggle(id: string) {
+    // 검색 중에는 모든 폴더를 펼쳐 보여 주므로 눌러도 화면이 그대로다. 보이지 않는 접힘 상태만 바뀌어 저장되지 않게 한다
+    if (q) return;
     if (collapsed[id]) {
       collapsed[id] = false;
       return;

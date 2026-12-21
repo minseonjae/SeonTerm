@@ -1,11 +1,10 @@
 <script lang="ts">
   import { app, type DialogState } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { DEFAULT_PORTS, DEFAULT_RDP, FTPS_IMPLICIT_PORT, SESSION_TYPES, type RdpOptions, type Session, type SessionType } from '../lib/types';
+  import { DEFAULT_PORTS, DEFAULT_RDP, FTPS_IMPLICIT_PORT, SESSION_TYPES, type PortForward, type RdpOptions, type Session, type SessionType } from '../lib/types';
   import Modal from './Modal.svelte';
   import { open as openFile } from '@tauri-apps/plugin-dialog';
   import { checkForward, cleanHost } from '../lib/forward';
-  import type { PortForward } from '../lib/types';
 
   let { dlg }: { dlg: DialogState } = $props();
 
@@ -152,6 +151,18 @@
     ftpSecurity = next;
   }
 
+  // 숫자 칸을 비우면 null(또는 빈 문자열)이 된다. 비운 칸은 기본값으로 채우고, 적은 값만 범위를 검사한다
+  const blank = (v: unknown) => v == null || v === '';
+  const inRange = (v: unknown, min: number, max: number) => Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max;
+  /** 포트 칸에 1~65535 정수가 아닌 값이 적혀 있는가 (S3는 포트 칸이 없다) */
+  const portBad = () => type !== 'S3' && !blank(port) && !inRange(port, 1, 65535);
+  // RDP 해상도 직접 입력: Rust(rdp_client.rs)가 받는 범위와 같다 (너비 640~7680, 높이 480~4320)
+  const rdpCustom = () => type === 'RDP' && rdp.resolution === 'custom';
+  const widthBad = () => rdpCustom() && !blank(rdp.width) && !inRange(rdp.width, 640, 7680);
+  const heightBad = () => rdpCustom() && !blank(rdp.height) && !inRange(rdp.height, 480, 4320);
+  /** 저장할 해상도 값. 직접 입력이 아닐 때 쓰이지 않는 값이 저장 형식(0~65535 정수)을 벗어나 있으면 기본값으로 바꾼다 */
+  const rdpSize = (v: unknown, def: number) => (inRange(v, 0, 65535) ? Number(v) || def : def);
+
   function build(): Session | null {
     const isS3 = type === 'S3';
     // S3는 호스트 대신 엔드포인트(비우면 AWS)를 쓴다. host·port는 화면 표시용으로만 채운다
@@ -165,6 +176,14 @@
       s3Url = u;
     } else if (!host.trim()) {
       error = t('dlg.hostRequired');
+      return null;
+    }
+    if (portBad()) {
+      error = t('dlg.badPort');
+      return null;
+    }
+    if (widthBad() || heightBad()) {
+      error = t('rdp.badSize');
       return null;
     }
     fwdErrRow = -1;
@@ -182,11 +201,12 @@
       password,
       folder: saveToList ? folder : '',
       order: init?.order ?? 0,
-      rdp: { ...rdp, width: Number(rdp.width) || 1600, height: Number(rdp.height) || 900 },
+      rdp: { ...rdp, width: rdpSize(rdp.width, 1600), height: rdpSize(rdp.height, 900) },
       tmux: type === 'SSH' && tmux,
       key_path: type === 'SSH' || type === 'SFTP' ? keyPath.trim() : '',
       jump_host: type === 'SSH' || type === 'SFTP' ? jumpHost.trim() : '',
-      jump_password: type === 'SSH' || type === 'SFTP' ? jumpPassword : '',
+      // 점프 호스트를 지웠으면 쓰이지 않는 점프 비밀번호도 남기지 않는다
+      jump_password: (type === 'SSH' || type === 'SFTP') && jumpHost.trim() ? jumpPassword : '',
       tmux_session: tmuxName.trim(),
       ftp_security: ftpSecurity,
       ftp_active: ftpActive,
@@ -268,7 +288,7 @@
       </label>
       <label class="port">
         <span>{t('dlg.port')}</span>
-        <input type="number" bind:value={port} min="1" max="65535" />
+        <input type="number" bind:value={port} min="1" max="65535" class:invalid={!!error && portBad()} oninput={() => (error = '')} />
       </label>
     </div>
     {/if}
@@ -298,7 +318,7 @@
         {#if !showAdvanced && (keyPath || jumpHost)}<span class="adv-badge">{[keyPath && t('adv.keyShort'), jumpHost && t('adv.jumpShort')].filter(Boolean).join(' · ')}</span>{/if}
       </button>
       {#if showAdvanced}
-        <fieldset class="opt adv">
+        <fieldset class="opt">
           <label>
             <span>{t('adv.key')}</span>
             <div class="inline">
@@ -389,7 +409,7 @@
       </button>
     {/if}
     {#if type === 'SSH' && showTmux}
-      <fieldset class="opt tmuxbox">
+      <fieldset class="opt">
         <label class="check">
           <input type="checkbox" bind:checked={tmux} />
           <span>{t('tmux.enable')}</span>
@@ -411,7 +431,7 @@
       </button>
     {/if}
     {#if type === 'SSH' && showFwd}
-      <fieldset class="opt fwdbox">
+      <fieldset class="opt">
         {#each forwards as f, i}
           <div
             class="fwd"
@@ -447,7 +467,7 @@
     {/if}
 
     {#if type === 'RDP'}
-      <fieldset class="opt rdp">
+      <fieldset class="opt">
         <legend><i class="ti ti-device-desktop"></i>{t('rdp.options')}</legend>
         <div class="row">
           <label class="grow">
@@ -465,11 +485,11 @@
           {#if rdp.resolution === 'custom'}
             <label class="num">
               <span>{t('rdp.width')}</span>
-              <input type="number" min="640" max="7680" bind:value={rdp.width} />
+              <input type="number" min="640" max="7680" bind:value={rdp.width} class:invalid={!!error && widthBad()} oninput={() => (error = '')} />
             </label>
             <label class="num">
               <span>{t('rdp.height')}</span>
-              <input type="number" min="480" max="4320" bind:value={rdp.height} />
+              <input type="number" min="480" max="4320" bind:value={rdp.height} class:invalid={!!error && heightBad()} oninput={() => (error = '')} />
             </label>
           {/if}
         </div>

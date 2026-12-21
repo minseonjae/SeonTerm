@@ -79,16 +79,22 @@
   let lastKeyPath: string | null = null;
   let listEl: HTMLDivElement;
 
+  // 비교기는 한 번만 만들어 재사용한다. 옵션 없는 기본 Collator라 localeCompare와 순서가 같다
+  const collator = new Intl.Collator();
+
   const view = $derived.by(() => {
     const dir = sortAsc ? 1 : -1;
+    // 이름 정렬에 쓰는 소문자 이름은 비교할 때마다 만들지 않고 항목마다 한 번만 만든다
+    const lower = new Map<T, string>();
+    if (sortKey === 'name') for (const f of entries) lower.set(f, f.name.toLowerCase());
     return [...entries].sort((a, b) => {
       if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1; // 폴더 먼저
       let c = 0;
       if (sortKey === 'size') c = a.size - b.size;
-      else if (sortKey === 'modified') c = a.modified.localeCompare(b.modified);
-      else if (sortKey === 'permissions') c = (a.permissions ?? '').localeCompare(b.permissions ?? '');
-      else c = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
-      return c * dir || a.name.localeCompare(b.name);
+      else if (sortKey === 'modified') c = collator.compare(a.modified, b.modified);
+      else if (sortKey === 'permissions') c = collator.compare(a.permissions ?? '', b.permissions ?? '');
+      else c = collator.compare(lower.get(a)!, lower.get(b)!);
+      return c * dir || collator.compare(a.name, b.name);
     });
   });
   const selectedEntries = $derived(view.filter((f) => selected.has(f.path)));

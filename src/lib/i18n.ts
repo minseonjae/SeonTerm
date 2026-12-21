@@ -214,6 +214,7 @@ const ko = {
   'dlg.cancel': '취소',
   'dlg.saveToList': '세션 목록에 저장',
   'dlg.hostRequired': '호스트를 입력하세요',
+  'dlg.badPort': '포트는 1~65535 사이의 정수여야 합니다',
   'dlg.userHintSsh': '비워 두면 터미널에서 물어봅니다',
 
   'set.title': '설정',
@@ -395,6 +396,7 @@ const ko = {
   'rdp.custom': '직접 입력',
   'rdp.width': '너비',
   'rdp.height': '높이',
+  'rdp.badSize': '해상도는 너비 640~7680, 높이 480~4320 사이의 정수여야 합니다',
   'rdp.domain': '도메인 (선택)',
   'rdp.wallpaper': '바탕화면 배경',
   'rdp.themes': '창 테마',
@@ -618,6 +620,7 @@ const en: Record<Key, string> = {
   'dlg.cancel': 'Cancel',
   'dlg.saveToList': 'Save to session list',
   'dlg.hostRequired': 'Enter a host',
+  'dlg.badPort': 'The port must be a whole number between 1 and 65535',
   'dlg.userHintSsh': 'Leave blank to be asked in the terminal',
 
   'set.title': 'Settings',
@@ -799,6 +802,7 @@ const en: Record<Key, string> = {
   'rdp.custom': 'Custom',
   'rdp.width': 'Width',
   'rdp.height': 'Height',
+  'rdp.badSize': 'The resolution must be whole numbers: width 640–7680, height 480–4320',
   'rdp.domain': 'Domain (optional)',
   'rdp.wallpaper': 'Desktop wallpaper',
   'rdp.themes': 'Window themes',
