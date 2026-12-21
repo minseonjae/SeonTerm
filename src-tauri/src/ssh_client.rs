@@ -8,7 +8,7 @@
 //!     * Strict(SFTP): 처음 보는 서버 → HOSTKEY_UNKNOWN 오류(프런트가 지문을 보여주고 승인받음)
 //!     * KnownOnly(모니터링): known_hosts에 이미 있는 서버만 접속 (처음 보거나 바뀐 키면 확인창 없이 실패)
 //!     * 둘 다: 등록된 키와 다르면 HOSTKEY_CHANGED 오류로 거부
-//! - 연결 10초 제한, 30초 keepalive
+//! - 연결 10초 제한(점프 터널 열기 포함), 점프 서버 인증 30초 제한, 30초 keepalive
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -45,10 +45,21 @@ pub enum HostKeyPolicy {
     KnownOnly,
 }
 
-/// 승인 대기 중인 호스트 키 ("host:port" → (키, 바뀐 경우 known_hosts 줄 번호))
-fn pending() -> &'static Mutex<HashMap<String, (PublicKey, Option<usize>)>> {
-    static P: OnceLock<Mutex<HashMap<String, (PublicKey, Option<usize>)>>> = OnceLock::new();
+/// 승인 대기 중인 호스트 키 ("host:port" → (키, 바뀐 경우 known_hosts에 있던 예전 줄의 내용))
+fn pending() -> &'static Mutex<HashMap<String, (PublicKey, Option<String>)>> {
+    static P: OnceLock<Mutex<HashMap<String, (PublicKey, Option<String>)>>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn known_hosts_file() -> Option<std::path::PathBuf> {
+    dirs::home_dir().map(|h| h.join(".ssh").join("known_hosts"))
+}
+
+/// known_hosts의 line번째 줄 내용. KeyChanged의 줄 번호는 1부터이고, russh는 '#' 주석 줄을 세지 않는다 → 같은 규칙으로 센다.
+/// 읽지 못하면 빈 문자열 (어느 줄과도 같지 않으므로 나중에 아무 줄도 지우지 않는다)
+fn known_hosts_line(line: usize) -> String {
+    let text = known_hosts_file().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    text.lines().filter(|l| !l.starts_with('#')).nth(line.wrapping_sub(1)).unwrap_or_default().to_string()
 }
 
 /// 화면에 보여 주는 SHA-256 지문 ("SHA256:" 없이)
@@ -80,7 +91,8 @@ impl client::Handler for CheckingHandler {
                 Err(anyhow::anyhow!("Host key of {} has changed", id))
             }
             Err(russh::keys::Error::KeyChanged { line }) => {
-                pending().lock().unwrap().insert(id, (server_key.clone(), Some(line)));
+                // 줄 번호 대신 그 줄의 내용을 기억한다: 확인창이 떠 있는 동안 파일이 바뀌면 같은 번호가 다른 서버의 줄일 수 있다
+                pending().lock().unwrap().insert(id, (server_key.clone(), Some(known_hosts_line(line))));
                 Err(anyhow::anyhow!("HOSTKEY_CHANGED|{}|{}|{}", self.host, self.port, fp))
             }
             // 처음 보는 서버, 또는 known_hosts를 읽을 수 없는 경우
@@ -100,7 +112,7 @@ impl client::Handler for CheckingHandler {
 pub fn trust_host_key(host: String, port: u16, fingerprint: String) -> Result<(), String> {
     let id = format!("{}:{}", host, port);
     // 사용자가 본 지문과 지금 대기 중인 키가 같을 때만 등록 (그사이 다른 접속이 바꿔 놓았으면 거부)
-    let (key, changed_line) = {
+    let (key, old_line) = {
         let mut pending = pending().lock().unwrap();
         let (key, _) = pending.get(&id).ok_or("No pending host key — connect again first")?;
         if key_fingerprint(key) != fingerprint {
@@ -108,22 +120,17 @@ pub fn trust_host_key(host: String, port: u16, fingerprint: String) -> Result<()
         }
         pending.remove(&id).unwrap()
     };
-    if let Some(line) = changed_line {
-        let path = dirs::home_dir().ok_or("No home folder")?.join(".ssh").join("known_hosts");
+    if let Some(old) = old_line.filter(|l| !l.trim().is_empty()) {
+        let path = known_hosts_file().ok_or("No home folder")?;
+        // 심볼릭 링크면 가리키는 실제 파일을 고친다 (링크 자리에 일반 파일을 바꿔 넣지 않게)
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        // KeyChanged의 줄 번호는 1부터이고, russh는 '#' 주석 줄을 세지 않는다 → 같은 규칙으로 센다
-        let mut n = 0;
-        let kept: Vec<&str> = text
-            .lines()
-            .filter(|l| {
-                if l.starts_with('#') {
-                    return true;
-                }
-                n += 1;
-                n != line
-            })
-            .collect();
-        crate::session::write_atomic(&path, (kept.join("\n") + "\n").as_bytes()).map_err(|e| e.to_string())?;
+        // 접속할 때 본 예전 줄과 내용이 똑같은 줄만 지운다. 그사이 파일이 바뀌어 그 줄이 없으면 아무것도 지우지 않는다
+        // (다른 서버의 줄을 지우지 않게 — 예전 줄이 다른 모양으로 남아 있으면 다음 접속 때 다시 묻는다)
+        let kept: Vec<&str> = text.lines().filter(|l| *l != old).collect();
+        if kept.len() != text.lines().count() {
+            crate::session::write_atomic(&path, (kept.join("\n") + "\n").as_bytes()).map_err(|e| e.to_string())?;
+        }
     }
     learn_known_hosts(&host, port, &key).map_err(|e| format!("Failed to save host key: {}", e))
 }
@@ -232,16 +239,22 @@ async fn authenticate(
     let mut password = password;
     if !key_path.trim().is_empty() {
         let path = expand_home(key_path.trim());
-        let key = match russh::keys::load_secret_key(&path, None) {
-            Ok(k) => Some(k),
-            Err(_) if !password.is_empty() => match russh::keys::load_secret_key(&path, Some(password)) {
-                Ok(k) => {
+        // 키 파일 읽기와 암호 풀기(일부러 느리게 만든 계산)는 별도 스레드에서 한다. 돌려주는 것: (키, password를 키 암호로 썼는지)
+        let pw = password.to_string();
+        let loaded = tokio::task::spawn_blocking(move || match russh::keys::load_secret_key(&path, None) {
+            Ok(k) => Ok((k, false)),
+            Err(_) if !pw.is_empty() => russh::keys::load_secret_key(&path, Some(&pw)).map(|k| (k, true)),
+            Err(e) => Err(e),
+        })
+        .await
+        .map_err(|e| format!("Internal error: {}", e))?;
+        let key = match loaded {
+            Ok((k, used_password)) => {
+                if used_password {
                     password = "";
-                    Some(k)
                 }
-                Err(_) if key_optional => None,
-                Err(e) => return Err(format!("Cannot read key file {}: {}", key_path, e)),
-            },
+                Some(k)
+            }
             Err(_) if key_optional => None,
             Err(e) => return Err(format!("Cannot read key file {}: {}", key_path, e)),
         };
@@ -296,6 +309,9 @@ async fn authenticate(
     Err(format!("Authentication failed for {}: check the username, password or key", username))
 }
 
+/// 점프 서버 인증 제한 시간 (서버가 응답하지 않을 때 "연결 중"으로 오래 멈추지 않게)
+const JUMP_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 오류 문자열 정리 (호스트 키 오류는 프런트가 알아볼 수 있게 그대로 둔다)
 fn connect_error(target: &str, e: anyhow::Error) -> String {
     let msg = format!("{:#}", e);
@@ -331,12 +347,14 @@ pub async fn connect(o: &ConnectOpts, policy: HostKeyPolicy) -> Result<SshConn, 
     let mut jump = open(&jh, jp, policy).await?;
     let jpw = if o.jump_password.is_empty() { &o.password } else { &o.jump_password };
     // 점프 비밀번호를 따로 적었으면 그 값으로 키가 안 풀려도(대상 서버용 키 암호가 다름) 비밀번호 인증을 시도한다
-    authenticate(&mut jump, &ju, jpw, &o.key_path, !o.jump_password.is_empty())
+    tokio::time::timeout(JUMP_AUTH_TIMEOUT, authenticate(&mut jump, &ju, jpw, &o.key_path, !o.jump_password.is_empty()))
         .await
+        .map_err(|_| format!("Jump host {}: authentication timed out ({}s)", jh, JUMP_AUTH_TIMEOUT.as_secs()))?
         .map_err(|e| format!("Jump host {}: {}", jh, e))?;
-    let channel = jump
-        .channel_open_direct_tcpip(o.host.clone(), o.port as u32, "127.0.0.1", 0)
+    // 터널 열기도 직접 접속과 같은 10초 제한 (점프 서버가 대상 서버에 닿지 못하면 응답이 한참 뒤에 올 수 있다)
+    let channel = tokio::time::timeout(Duration::from_secs(10), jump.channel_open_direct_tcpip(o.host.clone(), o.port as u32, "127.0.0.1", 0))
         .await
+        .map_err(|_| format!("Jump host {} could not reach {}:{}: timed out (10s)", jh, o.host, o.port))?
         .map_err(|e| format!("Jump host {} could not reach {}:{}: {}", jh, o.host, o.port, e))?;
     let handler = CheckingHandler { host: o.host.clone(), port: o.port, policy };
     let mut handle = tokio::time::timeout(Duration::from_secs(10), client::connect_stream(config(), channel.into_stream(), handler))

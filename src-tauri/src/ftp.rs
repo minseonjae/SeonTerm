@@ -8,8 +8,6 @@
 //! - FTPS 인증서는 RDP와 같은 방식으로 고정한다 (cert_pin, 저장 파일은 ftp_known_hosts.json)
 //! - 암묵적 FTPS: suppaftp의 connect_secure_implicit_with_stream을 쓴다 (기능 플래그 deprecated 필요 — 라이브러리가
 //!   암묵적 방식을 권장하지 않는다는 뜻일 뿐 동작은 정식). 로그인 전에 PBSZ 0 / PROT P를 직접 보낸다.
-//!   대신 이 PC 안의 임시 소켓이 "220/234" 인사를 대신 해 주고, 실제 서버 연결은 TLS 연결기가
-//!   처음 불릴 때 바꿔 끼운다 (open 함수 참고)
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -27,8 +25,8 @@ use tauri::Manager;
 
 use crate::cert_pin::{self, PinKind, PinnedCertVerifier};
 use crate::sftp::{
-    cancel_set, exists_error, format_permissions, format_time, is_cancelled, join, safe_local_name, FileEntry, RemoteItem, Tracker,
-    TransferResult, CANCELLED, CHUNK, LOST,
+    cancel_set, create_part_blocking, exists_error, format_permissions, format_time, is_cancelled, join, safe_local_name, FileEntry,
+    RemoteItem, Tracker, TransferResult, CANCELLED, CHUNK, LOST,
 };
 use crate::AppState;
 
@@ -747,8 +745,22 @@ pub async fn mkdir(conn: Arc<FtpConn>, path: String) -> Result<(), String> {
     with_ctrl(conn, move |c| c.ftp.mkdir(&path).map_err(|e| fe("Failed to create folder", e))).await
 }
 
+/// 이름 바꾸기. 같은 이름이 이미 있으면 바꾸지 않는다 (SFTP와 같은 정책).
+/// FTP의 RNTO는 서버에 따라 기존 파일을 말없이 덮어쓰므로 보내기 전에 목록에서 확인한다
 pub async fn rename(conn: Arc<FtpConn>, old_path: String, new_path: String) -> Result<(), String> {
-    with_ctrl(conn, move |c| c.ftp.rename(&old_path, &new_path).map_err(|e| fe("Failed to rename", e))).await
+    with_ctrl(conn, move |c| {
+        if old_path == new_path {
+            return Ok(());
+        }
+        // 이름을 글자 그대로 비교한다: 대소문자만 바꾸는 경우("a.txt" → "A.txt")는 막지 않는다.
+        // 목록을 읽지 못하면 확인 없이 덮어쓸 수 있으므로 바꾸지 않고 그 오류를 돌려준다
+        let (parent, name) = split_parent(&new_path);
+        if list_raw(c, &parent)?.iter().any(|e| e.name == name) {
+            return Err(format!("Failed to rename: {} already exists", name).into());
+        }
+        c.ftp.rename(&old_path, &new_path).map_err(|e| fe("Failed to rename", e))
+    })
+    .await
 }
 
 /// 권한 변경 (SITE CHMOD). 서버가 지원하지 않으면 "FTP_NO_CHMOD" 오류
@@ -831,14 +843,18 @@ fn stream_timeouts(s: &suppaftp::TransferStream<TlsSock>) {
 }
 
 /// 원격 폴더 아래 모든 파일을 (원격 경로, 상대 경로, 크기)로, 폴더를 상대 경로로 모은다.
-/// 받을 때만 쓰므로 서버가 준 이름을 검사하고, 폴더를 가리키는 링크는 건너뛴다
+/// 받을 때만 쓰므로 서버가 준 이름을 검사하고, 폴더를 가리키는 링크는 건너뛴다.
+/// 로컬 이름으로 쓸 수 없는 항목은 그 항목만(폴더면 그 안까지) 건너뛰고 `skipped`에 더한다
 fn walk_remote(c: &mut Client, root: &str, skipped: &mut usize) -> Result<(Vec<(String, String, u64)>, Vec<String>), OpErr> {
     let mut files = Vec::new();
     let mut dirs = vec![String::new()];
     let mut stack = vec![(root.to_string(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
         for e in list_raw(c, &dir)? {
-            safe_local_name(&e.name)?;
+            if safe_local_name(&e.name).is_err() {
+                *skipped += 1;
+                continue;
+            }
             let full = join(&dir, &e.name);
             let rel_path = if rel.is_empty() { e.name.clone() } else { format!("{}/{}", rel, e.name) };
             if e.is_link {
@@ -859,11 +875,10 @@ fn walk_remote(c: &mut Client, root: &str, skipped: &mut usize) -> Result<(Vec<(
 }
 
 /// 원격 파일 하나를 로컬로. "<이름>.part"에 받은 뒤 다 받으면 원래 이름으로 바꾼다
+/// (".part" 이름이 이미 있으면 덮어쓰지 않고 다른 임시 이름을 쓴다 — create_part_blocking)
 fn copy_down(c: &mut Client, remote: &str, local: &Path, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, OpErr> {
-    let mut part = local.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let r = copy_down_to(c, remote, &part, t, transfer_id)
+    let (part, dst) = create_part_blocking(local)?;
+    let r = copy_down_to(c, remote, dst, &part, t, transfer_id)
         .and_then(|n| std::fs::rename(&part, local).map(|_| n).map_err(|e| format!("Failed to save {}: {}", local.display(), e).into()));
     if r.is_err() {
         let _ = std::fs::remove_file(&part);
@@ -871,8 +886,8 @@ fn copy_down(c: &mut Client, remote: &str, local: &Path, t: &mut Tracker<'_>, tr
     r
 }
 
-fn copy_down_to(c: &mut Client, remote: &str, local: &Path, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, OpErr> {
-    let mut dst = std::fs::File::create(local).map_err(|e| format!("Failed to create {}: {}", local.display(), e))?;
+/// dst: 이미 만들어 둔 임시 파일, local: 그 경로 (오류 문구용)
+fn copy_down_to(c: &mut Client, remote: &str, mut dst: std::fs::File, local: &Path, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, OpErr> {
     let mut src = c.data(|f| f.retr_as_stream(remote)).map_err(|e| fe(&format!("Failed to open {}", remote), e))?;
     stream_timeouts(&src);
     let mut buf = vec![0u8; CHUNK];
@@ -960,7 +975,8 @@ fn download_blocking(
     let mut jobs: Vec<(String, PathBuf, u64)> = Vec::new();
     let mut make_dirs: Vec<PathBuf> = Vec::new();
     for item in items {
-        let name = item.path.trim_end_matches('/').rsplit('/').next().unwrap_or("download").to_string();
+        let trimmed = item.path.trim_end_matches('/');
+        let name = trimmed.rsplit_once('/').map_or(trimmed, |(_, n)| n).to_string();
         // 다른 이름으로 저장(local_file)할 때는 사용자가 고른 경로를 쓰므로 원격 이름을 검사하지 않는다
         if item.is_dir || local_file.is_none() || items.len() != 1 {
             safe_local_name(&name)?;
@@ -1065,6 +1081,10 @@ fn upload_blocking(
             if !listed.contains_key(dir) {
                 let names = match list_raw(c, dir) {
                     Ok(entries) => entries.into_iter().map(|e| e.name).collect(),
+                    // 연결 문제 → 확인하지 못한 채 덮어쓰지 않고 멈춘다
+                    Err(e) if e.net => return Err(e),
+                    // 서버가 거절(550 등): FTP는 "폴더가 아직 없음"과 "읽기 권한 없음"을 같은 코드로 답해서 구분할 수 없다.
+                    // 새로 만들 폴더에 올리는 정상 동작이 막히지 않게 겹치는 파일이 없는 것으로 본다
                     Err(_) => HashSet::new(),
                 };
                 listed.insert(dir.to_string(), names);

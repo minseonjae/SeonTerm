@@ -19,8 +19,8 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::sftp::{
-    cancel_set, exists_error, format_time, is_cancelled, log, log_result, safe_local_name, FileEntry, RemoteItem, Tracker,
-    TransferResult, CANCELLED,
+    cancel_set, create_part, exists_error, format_time, is_cancelled, log, log_result, safe_local_name, FileEntry, RemoteItem,
+    Tracker, TransferResult, CANCELLED,
 };
 use crate::AppState;
 
@@ -900,8 +900,9 @@ impl S3Conn {
             .map(|_| ())
     }
 
-    async fn abort_multipart(&self, bucket: &str, key: &str, upload_id: &str) {
-        let _ = self.send(Req::new(Method::DELETE, Some(bucket), key).q("uploadId", upload_id)).await;
+    /// 멀티파트 업로드 중단. 실패하면 올리다 만 조각이 버킷에 남으므로(AWS는 요금이 붙음) 부르는 쪽이 오류 문구에 남긴다
+    async fn abort_multipart(&self, bucket: &str, key: &str, upload_id: &str) -> Result<(), S3Err> {
+        self.send(Req::new(Method::DELETE, Some(bucket), key).q("uploadId", upload_id)).await.map(|_| ())
     }
 
     /// 서버 안에서 복사 (5 GiB를 넘으면 UploadPartCopy로 나눠서)
@@ -938,10 +939,15 @@ impl S3Conn {
             self.complete_multipart(dst_bucket, dst_key, &upload_id, &parts).await
         }
         .await;
-        if r.is_err() {
-            self.abort_multipart(dst_bucket, dst_key, &upload_id).await;
+        match r {
+            Ok(()) => Ok(()),
+            Err(mut e) => {
+                if let Err(a) = self.abort_multipart(dst_bucket, dst_key, &upload_id).await {
+                    e.message = format!("{} ({})", e.message, abort_failed(&a));
+                }
+                Err(e)
+            }
         }
-        r
     }
 
     /// 버킷 만들기 (AWS에서 us-east-1이 아니면 LocationConstraint 필요)
@@ -965,6 +971,11 @@ impl S3Conn {
     async fn list_all(&self, bucket: &str, prefix: &str) -> Result<Vec<Obj>, S3Err> {
         self.list_objects(bucket, prefix, false, None).await.map(|(o, _)| o)
     }
+}
+
+/// 멀티파트 중단이 실패했을 때 원래 오류 뒤에 붙이는 안내
+fn abort_failed(e: &S3Err) -> String {
+    format!("failed to abort the multipart upload, incomplete parts may remain in the bucket: {}", e)
 }
 
 struct Obj {
@@ -1004,7 +1015,8 @@ fn need_bucket(path: &str) -> Result<(String, String), String> {
 }
 
 fn last_name(path: &str) -> String {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string()
+    let p = path.trim_end_matches('/');
+    p.rsplit_once('/').map_or(p, |(_, n)| n).to_string()
 }
 
 /// 상대 경로("a/b/c.txt")의 조각이 모두 로컬 이름으로 안전한지
@@ -1194,24 +1206,51 @@ pub async fn rename(c: Arc<S3Conn>, old_path: String, new_path: String) -> Resul
     if !c.list_objects(&nb, &np, false, Some(1)).await?.0.is_empty() || c.head_object(&nb, &nk).await?.is_some() {
         return Err(format!("{} already exists", last_name(&new_path)));
     }
+    // 서버가 준 키가 접두어로 시작하지 않으면(비정상 응답) 아무것도 바꾸지 않고 멈춘다
+    let mut pairs: Vec<(&Obj, String)> = Vec::with_capacity(objs.len());
     for o in &objs {
-        let rel = &o.key[op.len()..];
-        c.copy_object(&ob, &o.key, &nb, &format!("{}{}", np, rel), o.size).await?;
+        let Some(rel) = o.key.strip_prefix(op.as_str()) else {
+            return Err(format!("Unexpected object key from the server: {}", o.key));
+        };
+        pairs.push((o, format!("{}{}", np, rel)));
+    }
+    // 복사하다 실패하면 그때까지 새 이름으로 복사한 것을 지워서 처음 상태로 돌린다 (원본은 아직 하나도 지우지 않았다).
+    // 그대로 두면 반쯤 복사된 폴더가 남고, 다시 시도해도 "already exists"에 막힌다
+    let mut copied: Vec<String> = Vec::new();
+    for (o, dst) in &pairs {
+        if let Err(e) = c.copy_object(&ob, &o.key, &nb, dst, o.size).await {
+            // 응답을 받지 못했거나(연결 문제·시간 초과) 서버 오류면 이번 복사도 서버에는 만들어졌을 수 있으므로 함께 지운다
+            if e.status == 0 || e.status >= 500 {
+                copied.push(dst.clone());
+            }
+            // 지우는 것은 위에서 비어 있음을 확인한 새 접두어 아래에 이번에 만든 키뿐이다.
+            // 원본 접두어 아래의 키는 (위 검사로 있을 수 없지만) 절대 지우지 않는다
+            copied.retain(|k| nb != ob || !k.starts_with(op.as_str()));
+            if copied.is_empty() {
+                return Err(e.into());
+            }
+            let n = copied.len();
+            return Err(match delete_keys(&c, &nb, copied).await {
+                Ok(()) => format!("{} (nothing was renamed; the partial copy was removed)", e),
+                Err(d) => format!("{} (partially copied: up to {} objects remain under {} - {})", e, n, last_name(&new_path), d),
+            });
+        }
+        copied.push(dst.clone());
     }
     delete_keys(&c, &ob, objs.into_iter().map(|o| o.key).collect()).await
 }
 
 /// 객체 여러 개를 동시에 몇 개씩 지운다 (DeleteObjects는 Content-MD5가 필요해 하나씩 보냄)
 async fn delete_keys(c: &Arc<S3Conn>, bucket: &str, keys: Vec<String>) -> Result<(), String> {
-    let results: Vec<Result<(), S3Err>> = stream::iter(keys.into_iter().map(|k| {
+    let results: Vec<Result<(), String>> = stream::iter(keys.into_iter().map(|k| {
         let c = c.clone();
         let b = bucket.to_string();
-        async move { c.delete_object(&b, &k).await.map_err(|e| S3Err { message: format!("{}: {}", k, e), ..S3Err::local("") }) }
+        async move { c.delete_object(&b, &k).await.map_err(|e| format!("{}: {}", k, e)) }
     }))
     .buffer_unordered(DELETE_PARALLEL)
     .collect()
     .await;
-    results.into_iter().find_map(|r| r.err()).map_or(Ok(()), |e| Err(format!("Failed to delete {}", e.message)))
+    results.into_iter().find_map(|r| r.err()).map_or(Ok(()), |e| Err(format!("Failed to delete {}", e)))
 }
 
 pub async fn delete(c: Arc<S3Conn>, path: String, is_dir: bool) -> Result<(), String> {
@@ -1237,11 +1276,12 @@ pub async fn delete(c: Arc<S3Conn>, path: String, is_dir: bool) -> Result<(), St
 // ─── 전송 ───────────────────────────────────────────────────────────────────
 
 /// 객체 하나를 로컬로. "<이름>.part"에 받은 뒤 다 받으면 원래 이름으로 바꾼다
+/// (".part" 이름이 이미 있으면 덮어쓰지 않고 다른 임시 이름을 쓴다 — create_part)
 async fn copy_down(c: &S3Conn, bucket: &str, key: &str, local: &Path, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, String> {
-    let mut part = local.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let r = copy_down_to(c, bucket, key, &part, t, transfer_id).await;
+    // 요청이 실패하면 임시 파일을 만들지 않는다
+    let resp = cancellable(transfer_id, c.send(Req::new(Method::GET, Some(bucket), key))).await??;
+    let (part, dst) = create_part(local).await?;
+    let r = copy_down_to(resp, dst, &part, t, transfer_id).await;
     let r = match r {
         Ok(n) => tokio::fs::rename(&part, local).await.map(|_| n).map_err(|e| format!("Failed to save {}: {}", local.display(), e)),
         Err(e) => Err(e),
@@ -1252,9 +1292,14 @@ async fn copy_down(c: &S3Conn, bucket: &str, key: &str, local: &Path, t: &mut Tr
     r
 }
 
-async fn copy_down_to(c: &S3Conn, bucket: &str, key: &str, local: &Path, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, String> {
-    let mut resp = cancellable(transfer_id, c.send(Req::new(Method::GET, Some(bucket), key))).await??;
-    let mut dst = tokio::fs::File::create(local).await.map_err(|e| format!("Failed to create {}: {}", local.display(), e))?;
+/// resp: GET 응답, dst: 이미 만들어 둔 임시 파일, local: 그 경로 (오류 문구용)
+async fn copy_down_to(
+    mut resp: reqwest::Response,
+    mut dst: tokio::fs::File,
+    local: &Path,
+    t: &mut Tracker<'_>,
+    transfer_id: &str,
+) -> Result<u64, String> {
     let mut n_total = 0u64;
     loop {
         if is_cancelled(transfer_id) {
@@ -1322,10 +1367,14 @@ async fn copy_up(c: &S3Conn, local: &Path, bucket: &str, key: &str, size: u64, t
         Ok(n_total)
     }
     .await;
-    if r.is_err() {
-        c.abort_multipart(bucket, key, &upload_id).await;
+    match r {
+        Ok(n) => Ok(n),
+        // 취소("CANCELLED")도 앞머리는 그대로 두고 뒤에 붙인다 (화면은 포함 여부로 취소를 알아본다)
+        Err(e) => match c.abort_multipart(bucket, key, &upload_id).await {
+            Ok(()) => Err(e),
+            Err(a) => Err(format!("{} ({})", e, abort_failed(&a))),
+        },
     }
-    r
 }
 
 /// 원격 객체·폴더들을 로컬로 받는다 (sftp_download와 같은 규칙)
@@ -1375,7 +1424,11 @@ async fn download_inner(
             make_dirs.push(base.clone());
             let prefix = dir_prefix(&key);
             for o in c.list_all(&bucket, &prefix).await? {
-                let rel = &o.key[prefix.len()..];
+                // 접두어로 시작하지 않는 키(비정상 응답)는 어디에 둘지 알 수 없어 건너뛴다
+                let Some(rel) = o.key.strip_prefix(prefix.as_str()) else {
+                    skipped += 1;
+                    continue;
+                };
                 if rel.is_empty() {
                     continue;
                 }
@@ -1422,13 +1475,33 @@ async fn download_inner(
     for d in &make_dirs {
         tokio::fs::create_dir_all(d).await.map_err(|e| format!("Failed to create {}: {}", d.display(), e))?;
     }
+    // 대소문자만 다른 키("A.txt"와 "a.txt")는 macOS·Windows에서 같은 파일이 되어 뒤의 것이 앞의 것을 덮어쓴다.
+    // 로컬 경로가 소문자로 같아지는 받기를 먼저 받는 쪽과 짝지어 두고, 받을 차례에 실제로 같은 파일인지 확인한다
+    let mut by_lower: HashMap<String, usize> = HashMap::new();
+    let mut case_twin: HashMap<usize, usize> = HashMap::new();
+    for (i, j) in jobs.iter().enumerate() {
+        match by_lower.get(&j.2.to_string_lossy().to_lowercase()) {
+            Some(&first) => {
+                case_twin.insert(i, first);
+            }
+            None => {
+                by_lower.insert(j.2.to_string_lossy().to_lowercase(), i);
+            }
+        }
+    }
 
     // 2) 차례로 받기
     let total: u64 = jobs.iter().map(|j| j.3).sum();
     let mut t = Tracker::new(app, session_id, transfer_id, false, total, jobs.len());
     t.emit(true);
     let mut result = Ok(());
-    for (bucket, key, local, _) in &jobs {
+    for (i, (bucket, key, local, _)) in jobs.iter().enumerate() {
+        // 앞에서 받은 파일과 디스크에서 같은 파일이면(대소문자를 구분하지 않는 디스크) 덮어쓰지 않고 건너뛴다
+        if case_twin.get(&i).is_some_and(|&first| crate::local_fs::same_file(&jobs[first].2, local)) {
+            skipped += 1;
+            log(state, session_id, &format!("DOWNLOAD /{}/{} - SKIPPED: the name differs only in letter case from a file already downloaded", bucket, key)).await;
+            continue;
+        }
         t.p.name = last_name(key);
         t.emit(true);
         let r = copy_down(c, bucket, key, local, &mut t, transfer_id).await;
@@ -1497,7 +1570,7 @@ async fn upload_inner(
     // 버킷 목록("/")에는 올릴 수 없다
     need_bucket(remote_dir)?;
     // 1) 올릴 파일 목록 (폴더는 안쪽까지)
-    let (jobs, make_dirs, skipped) = crate::sftp::collect_upload(local_paths, remote_dir)?;
+    let (jobs, make_dirs, mut skipped) = crate::sftp::collect_upload_async(local_paths.to_vec(), remote_dir.to_string()).await?;
     // 같은 이름이 있으면 먼저 묻는다 (폴더마다 목록을 한 번씩만 읽음)
     if !overwrite {
         let mut listed: HashMap<String, HashSet<String>> = HashMap::new();
@@ -1506,7 +1579,14 @@ async fn upload_inner(
             let (dir, name) = remote.rsplit_once('/').unwrap_or(("", remote));
             if !listed.contains_key(dir) {
                 let names = match split(dir) {
-                    (Some(b), k) => names_in(c, &b, &dir_prefix(&k)).await.unwrap_or_default(),
+                    (Some(b), k) => match names_in(c, &b, &dir_prefix(&k)).await {
+                        Ok(n) => n,
+                        // 목록 권한이 없는 키(올리기만 되는 키 등, 403)나 없는 버킷(404)은 확인할 방법이 없다.
+                        // 정상 올리기가 막히지 않게 겹치는 것이 없는 것으로 본다 (S3는 없는 폴더의 목록을 오류가 아니라 빈 목록으로 준다)
+                        Err(e) if matches!(e.status, 403 | 404) => HashSet::new(),
+                        // 그 밖의 오류(연결 문제, 서버 오류) → 확인하지 못한 채 덮어쓰지 않고 멈춘다
+                        Err(e) => return Err(format!("Failed to list {}: {}", dir, e)),
+                    },
                     (None, _) => HashSet::new(),
                 };
                 listed.insert(dir.to_string(), names);
@@ -1520,13 +1600,26 @@ async fn upload_inner(
         }
     }
     // 빈 폴더는 폴더 표시 객체("이름/")를 만들어야 보인다 (안에 파일이 있으면 필요 없음)
+    // 안에 무엇이 있는 폴더 = 올릴 파일·폴더 경로의 상위 경로들 (한 번만 모아 둔다)
+    let mut parents: HashSet<&str> = HashSet::new();
+    for p in jobs.iter().map(|j| j.1.as_str()).chain(make_dirs.iter().map(|d| d.as_str())) {
+        let mut cur = p;
+        while let Some((up, _)) = cur.rsplit_once('/') {
+            // 이미 넣은 경로면 그 위쪽도 모두 들어 있다
+            if !parents.insert(up) {
+                break;
+            }
+            cur = up;
+        }
+    }
     for d in &make_dirs {
-        let inner = format!("{}/", d);
-        let has_child = jobs.iter().any(|j| j.1.starts_with(&inner)) || make_dirs.iter().any(|o| o.starts_with(&inner));
-        if !has_child {
+        if !parents.contains(d.as_str()) {
             let (b, k) = need_bucket(d)?;
-            // 이미 있으면 같은 내용으로 덮어쓰므로 실패해도 무시
-            let _ = c.put_object(&b, &dir_prefix(&k), Vec::new()).await;
+            // 이미 있으면 같은 내용으로 덮어쓴다. 실패하면 그 빈 폴더만 빠지므로 멈추지 않고 건너뛴 수에 더한다
+            if let Err(e) = c.put_object(&b, &dir_prefix(&k), Vec::new()).await {
+                skipped += 1;
+                log(state, session_id, &format!("MKDIR {} - FAILED: {}", d, e)).await;
+            }
         }
     }
 

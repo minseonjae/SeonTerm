@@ -79,7 +79,7 @@ fn hidden_attr(_meta: &std::fs::Metadata) -> bool {
 
 /// 두 경로가 디스크의 같은 파일인지 (이름의 대소문자만 다른 경우 판단용)
 #[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (a.symlink_metadata(), b.symlink_metadata()) {
         (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
@@ -89,7 +89,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Windows(NTFS)는 기본적으로 대소문자를 구분하지 않는다
 #[cfg(not(unix))]
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
@@ -122,7 +122,8 @@ pub async fn local_list_dir(path: String) -> Result<Vec<LocalEntry>, String> {
                 name,
             });
         }
-        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        // 폴더 먼저, 그다음 이름(대소문자 무시). 소문자 이름은 항목마다 한 번만 만든다
+        out.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
         Ok(out)
     })
     .await
