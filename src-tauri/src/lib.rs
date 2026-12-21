@@ -195,6 +195,19 @@ pub fn run() {
             transfer::export_sessions,
             transfer::import_sessions,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // 앱을 끌 때 열려 있는 로그를 모두 마무리한다 (줄바꿈 없이 남은 마지막 줄 기록).
+            // 다른 작업이 잠금을 오래 잡고 있어도 종료가 멈추지 않게 1초만 기다린다
+            if let tauri::RunEvent::Exit = event {
+                let state = tauri::Manager::state::<AppState>(app);
+                tauri::async_runtime::block_on(async {
+                    let lock = tokio::time::timeout(std::time::Duration::from_secs(1), state.ssh_log_manager.lock());
+                    if let Ok(mut manager) = lock.await {
+                        manager.stop_all();
+                    }
+                });
+            }
+        });
 }

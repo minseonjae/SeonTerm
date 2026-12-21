@@ -143,12 +143,14 @@ fn wsl_distros(system_root: &std::path::Path, timeout: std::time::Duration) -> O
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    if !system_root.join(r"System32\wsl.exe").is_file() {
+    // 있는지 확인한 그 파일을 전체 경로로 실행한다 (이름만 주면 PATH·현재 폴더의 다른 wsl.exe가 실행될 수 있음)
+    let wsl = system_root.join(r"System32\wsl.exe");
+    if !wsl.is_file() {
         return Some(Vec::new());
     }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let out = Command::new("wsl.exe")
+        let out = Command::new(&wsl)
             .args(["-l", "-q"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -188,6 +190,15 @@ fn decode_wsl_output(bytes: &[u8]) -> String {
     text.replace(['\u{feff}', '\0'], "")
 }
 
+/// 로그인 셸 옵션(-l)을 받는 셸만 -l을 붙인다 (`system::default_shell`도 같은 규칙을 쓴다)
+#[cfg(not(windows))]
+pub(crate) fn login_args(name: &str) -> Vec<String> {
+    match name {
+        "sh" | "bash" | "zsh" | "ksh" | "mksh" | "dash" | "fish" | "tcsh" | "csh" | "nu" => vec!["-l".to_string()],
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(not(windows))]
 fn detect() -> ShellList {
     use std::collections::HashSet;
@@ -196,13 +207,6 @@ fn detect() -> ShellList {
     let mut list: Vec<ShellInfo> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let file_name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    // 로그인 셸 옵션(-l)을 받는 셸만 -l을 붙인다
-    let login_args = |name: &str| -> Vec<String> {
-        match name {
-            "sh" | "bash" | "zsh" | "ksh" | "mksh" | "dash" | "fish" | "tcsh" | "csh" | "nu" => vec!["-l".to_string()],
-            _ => Vec::new(),
-        }
-    };
 
     // 1) 사용자의 로그인 셸($SHELL) — 기존 기본 셸과 같은 것
     if let Ok(shell) = std::env::var("SHELL") {

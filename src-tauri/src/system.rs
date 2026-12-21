@@ -37,7 +37,8 @@ pub fn default_shell() -> ShellInfo {
             .unwrap_or_else(|| "shell".to_string());
         ShellInfo {
             command,
-            args: vec!["-l".to_string()],
+            // 로그인 셸 옵션(-l)은 받는 셸에만 붙인다 (셸 목록과 같은 규칙)
+            args: crate::shells::login_args(&name),
             name,
         }
     }

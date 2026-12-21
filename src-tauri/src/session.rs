@@ -285,9 +285,7 @@ pub enum SessionType {
 #[derive(Debug, Serialize)]
 pub struct SessionStore {
     sessions: HashMap<String, Session>,
-    #[serde(default)]
     folders: HashMap<String, Folder>,
-    #[serde(default)]
     pub settings: AppSettings,
     #[serde(skip)]
     file_path: PathBuf,
@@ -332,6 +330,12 @@ impl SessionStore {
             self.backup_broken_file(true);
             return;
         };
+        // JSON이기는 하지만 최상위가 객체가 아니면(null, [] 등) 세션 파일이 아니다. 깨진 파일과 똑같이 백업해 둔다
+        // (예전에는 백업 없이 빈 목록으로 읽혀, 다음 저장이 원본을 덮어썼음)
+        if !store.is_object() {
+            self.backup_broken_file(true);
+            return;
+        }
         let mut broken = false;
 
         // 항목을 하나씩 읽는다. 하나가 깨졌다고 전체를 버리지 않는다
@@ -410,7 +414,8 @@ impl SessionStore {
         self.load_warning.take()
     }
 
-    fn save(&self) -> Result<(), String> {
+    /// 지금 내용을 파일에 저장
+    pub fn save(&self) -> Result<(), String> {
         if self.save_blocked {
             return Err("Not saved: sessions.json could not be read when SeonTerm started. Restart SeonTerm and try again".into());
         }
@@ -430,7 +435,7 @@ impl SessionStore {
         Ok(session)
     }
 
-    /// 저장하지 않고 넣기만 한다 (여러 개를 넣은 뒤 flush로 한 번에 저장)
+    /// 저장하지 않고 넣기만 한다 (여러 개를 넣은 뒤 save로 한 번에 저장)
     pub fn insert_session(&mut self, mut session: Session) -> Session {
         if session.id.is_empty() {
             session.id = Uuid::new_v4().to_string();
@@ -438,15 +443,10 @@ impl SessionStore {
         // order가 0이면 다음 순서 번호 자동 할당
         if session.order == 0 {
             let max_order = self.sessions.values().map(|s| s.order).max().unwrap_or(0);
-            session.order = max_order + 1;
+            session.order = max_order.saturating_add(1);
         }
         self.sessions.insert(session.id.clone(), session.clone());
         session
-    }
-
-    /// 지금 내용을 파일에 저장
-    pub fn flush(&self) -> Result<(), String> {
-        self.save()
     }
 
     pub fn remove(&mut self, id: &str) -> Result<bool, String> {
@@ -552,7 +552,7 @@ pub async fn save_sessions(state: tauri::State<'_, AppState>, sessions: Vec<Sess
     for s in sessions {
         store.insert_session(s);
     }
-    store.flush()
+    store.save()
 }
 
 /// 여러 세션을 지우고 파일은 한 번만 저장한다
@@ -562,7 +562,7 @@ pub async fn delete_sessions(state: tauri::State<'_, AppState>, ids: Vec<String>
     for id in &ids {
         store.sessions.remove(id);
     }
-    store.flush()
+    store.save()
 }
 
 /// sessions.json을 다 읽지 못했을 때의 안내 (없으면 null)

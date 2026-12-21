@@ -67,8 +67,15 @@ pub async fn spawn_pty(
     // slave를 놓아야 자식 프로세스 종료 시 EOF가 전달된다
     drop(pair.slave);
 
-    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-    let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+    // 여기서 실패하면 방금 띄운 프로세스가 주인 없이 남으므로 종료시킨다
+    let io = pair.master.try_clone_reader().and_then(|reader| Ok((reader, pair.master.take_writer()?)));
+    let (mut reader, mut writer) = match io {
+        Ok(io) => io,
+        Err(e) => {
+            let _ = child.kill();
+            return Err(e.to_string());
+        }
+    };
     let killer = child.clone_killer();
 
     // 입력 쓰기 전용 스레드. 원격이 입력을 안 읽어 PTY 버퍼가 차면 쓰기가 막히는데,
@@ -182,8 +189,10 @@ pub async fn spawn_pty(
             let sid2 = sid.clone();
             tauri::async_runtime::block_on(async move {
                 let state = app2.state::<crate::AppState>();
-                // master를 놓으면 읽기 스레드도 정리된다
-                state.pty_manager.ptys.lock().unwrap().remove(&sid2);
+                // master를 놓으면 읽기 스레드도 정리된다.
+                // 항목은 잠금을 놓은 뒤에 버린다 (PTY 닫기가 오래 걸려도 다른 탭의 입력·크기 조절이 막히지 않게)
+                let entry = state.pty_manager.ptys.lock().unwrap().remove(&sid2);
+                drop(entry);
                 state.ssh_log_manager.lock().await.stop_log(&sid2);
             });
             let _ = app.emit(&format!("pty-exit-{}", sid), ());

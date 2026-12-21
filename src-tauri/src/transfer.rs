@@ -9,7 +9,7 @@
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::session::{Folder, Session};
 use crate::AppState;
@@ -92,9 +92,10 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
     let mut pending: Vec<Folder> = raw_folders
         .into_iter()
         .filter_map(|raw| serde_json::from_value::<Folder>(raw).ok())
-        .filter(|f| !f.name.trim().is_empty())
+        // id가 빈 폴더는 건너뛴다: 넣으면 폴더가 없는(folder가 빈) 세션이 모두 그 폴더로 들어간다
+        .filter(|f| !f.id.is_empty() && !f.name.trim().is_empty())
         .collect();
-    let file_ids: std::collections::HashSet<String> = pending.iter().map(|f| f.id.clone()).collect();
+    let file_ids: HashSet<String> = pending.iter().map(|f| f.id.clone()).collect();
     let mut folder_map: HashMap<String, String> = HashMap::new();
     while !pending.is_empty() {
         let before = pending.len();
@@ -126,7 +127,7 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
     }
 
     // 세션: 종류·이름·호스트·포트·사용자가 모두 같으면 이미 있는 것으로 보고 건너뜀
-    let mut existing: Vec<(String, String, String, u16, String)> = store
+    let mut existing: HashSet<(String, String, String, u16, String)> = store
         .get_all()
         .into_iter()
         .map(|s| (format!("{:?}", s.session_type), s.name, s.host, s.port, s.username))
@@ -150,11 +151,11 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
         s.order = 0; // 맨 뒤에 붙임
         s.folder = folder_map.get(&s.folder).cloned().unwrap_or_default();
         store.insert_session(s);
-        existing.push(key);
+        existing.insert(key);
         result.added += 1;
     }
 
     // 다 넣은 뒤 한 번만 저장 (예전에는 항목마다 파일 전체를 다시 썼음)
-    store.flush()?;
+    store.save()?;
     Ok(result)
 }

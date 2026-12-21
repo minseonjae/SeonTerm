@@ -57,7 +57,7 @@ async fn exec_command(
 /// 한 번에 실행하는 수집 명령. 결과는 SECTION 줄로 나눈다
 const SECTION: &str = "@@SEONTERM@@";
 const STATS_CMD: &str = "cat /proc/stat; echo @@SEONTERM@@; cat /proc/meminfo; echo @@SEONTERM@@; \
-df -BG / 2>/dev/null; echo @@SEONTERM@@; cat /proc/net/dev; echo @@SEONTERM@@; \
+df -Pk / 2>/dev/null; echo @@SEONTERM@@; cat /proc/net/dev; echo @@SEONTERM@@; \
 cat /proc/uptime; echo @@SEONTERM@@; cat /proc/loadavg";
 
 /// /proc/stat의 cpu 줄 (user, nice, system, idle, iowait, irq, softirq, steal).
@@ -96,39 +96,51 @@ fn calc_cpu_percent(prev: &[u64], curr: &[u64]) -> f64 {
 
 fn parse_meminfo(meminfo: &str) -> (u64, u64) {
     let mut total_kb = 0u64;
-    let mut available_kb = 0u64;
+    let mut available: Option<u64> = None;
+    let (mut free_kb, mut buffers_kb, mut cached_kb) = (0u64, 0u64, 0u64);
+    let value = |line: &str| line.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok());
 
     for line in meminfo.lines() {
         if line.starts_with("MemTotal:") {
-            total_kb = line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            total_kb = value(line).unwrap_or(0);
         } else if line.starts_with("MemAvailable:") {
-            available_kb = line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            available = value(line);
+        } else if line.starts_with("MemFree:") {
+            free_kb = value(line).unwrap_or(0);
+        } else if line.starts_with("Buffers:") {
+            buffers_kb = value(line).unwrap_or(0);
+        } else if line.starts_with("Cached:") {
+            cached_kb = value(line).unwrap_or(0);
         }
     }
+    // MemAvailable은 커널 3.14부터 있다. 없는 옛 커널(CentOS 6 등)은 free 명령처럼 MemFree + Buffers + Cached로 어림한다
+    // (예전에는 0으로 읽혀 메모리가 항상 100%로 나왔음)
+    let available_kb = available.unwrap_or_else(|| free_kb.saturating_add(buffers_kb).saturating_add(cached_kb));
     let total_mb = total_kb / 1024;
     let used_mb = total_kb.saturating_sub(available_kb) / 1024;
     (total_mb, used_mb)
 }
 
+/// `df -Pk /` 결과에서 (전체, 사용) 크기를 KB로 읽는다.
+/// -P(POSIX 형식)는 GNU·BusyBox 모두 받고 장치 이름이 길어도 한 줄로 나온다. KB 단위라 작은 디스크도 정확하다
+/// (예전의 -BG는 BusyBox에서 안 되고, GB로 올림해서 작은 디스크가 부정확했음)
 fn parse_df(df_output: &str) -> (f64, f64) {
-    // Parse df -BG output: Filesystem 1G-blocks Used Available Use% Mounted
+    // Filesystem 1024-blocks Used Available Capacity Mounted on
     for line in df_output.lines().skip(1) {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 4 {
-            let total = parts[1].trim_end_matches('G').parse::<f64>().unwrap_or(0.0);
-            let used = parts[2].trim_end_matches('G').parse::<f64>().unwrap_or(0.0);
+            let total = parts[1].parse::<f64>().unwrap_or(0.0);
+            let used = parts[2].parse::<f64>().unwrap_or(0.0);
             return (total, used);
         }
     }
     (0.0, 0.0)
+}
+
+/// 네트워크 합산에서 뺄 가상 장치. 여기로 지나는 통신은 물리 장치에도 잡히므로 더하면 속도가 부풀려진다.
+/// 이름으로 확실히 알 수 있는 것만 뺀다: 루프백, Docker 브리지(docker0, br-<id>), 컨테이너 veth, libvirt 브리지(virbr0)
+fn is_virtual_net(name: &str) -> bool {
+    name == "lo" || ["docker", "br-", "veth", "virbr"].iter().any(|p| name.starts_with(p))
 }
 
 fn parse_net_dev(net_output: &str) -> (u64, u64) {
@@ -137,10 +149,10 @@ fn parse_net_dev(net_output: &str) -> (u64, u64) {
 
     for line in net_output.lines() {
         let line = line.trim();
-        if line.starts_with("lo:") {
-            continue;
-        }
         if let Some(pos) = line.find(':') {
+            if is_virtual_net(line[..pos].trim()) {
+                continue;
+            }
             let data = &line[pos + 1..];
             let parts: Vec<&str> = data.split_whitespace().collect();
             if parts.len() >= 9 {
@@ -276,9 +288,9 @@ async fn run_monitor(app_handle: &tauri::AppHandle, sid: &str, opts: &crate::ssh
             };
 
             // Parse disk
-            let (disk_total_gb, disk_used_gb) = parse_df(df);
-            let disk_percent = if disk_total_gb > 0.0 {
-                (disk_used_gb / disk_total_gb * 100.0).min(100.0)
+            let (disk_total_kb, disk_used_kb) = parse_df(df);
+            let disk_percent = if disk_total_kb > 0.0 {
+                (disk_used_kb / disk_total_kb * 100.0).min(100.0)
             } else {
                 0.0
             };

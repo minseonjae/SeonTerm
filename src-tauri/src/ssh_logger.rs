@@ -9,6 +9,11 @@ use tauri::Emitter;
 
 use crate::AppState;
 
+/// 줄바꿈 없이 이어지는 출력을 한 줄로 모아 두는 최대 글자 수. 넘으면 거기서 끊어 기록한다 (버퍼가 끝없이 자라지 않게)
+const MAX_LINE_CHARS: usize = 64 * 1024;
+/// 끝 표시 없이 이어지는 문자열 시퀀스(OSC·DCS)를 버리는 최대 글자 수. 넘으면 다시 글자로 기록한다 (로그가 계속 비지 않게)
+const MAX_STRING_SEQ_CHARS: usize = 256 * 1024;
+
 pub struct SshLogEntry {
     pub file: File,
     pub active: bool, // Set to true once the shell is ready
@@ -16,6 +21,8 @@ pub struct SshLogEntry {
     pub cursor: usize,
     /// 조각 끝에서 잘린 이스케이프 시퀀스 (다음 조각 앞에 붙여서 마저 해석)
     esc: Vec<char>,
+    /// 문자열 시퀀스(OSC·DCS) 안이면 지금까지 버린 글자 수. 끝 표시(BEL 또는 ESC \)가 올 때까지 버린다
+    string_seq: Option<usize>,
     /// 쓰기 실패를 이미 알렸는지 (한 번만 알림)
     failed: bool,
     /// 쓰고 있는 파일 (다른 탭이 같은 파일에 섞어 쓰지 않게 확인하는 데 쓴다)
@@ -143,6 +150,7 @@ impl SshLogManager {
                 line_buffer: Vec::new(),
                 cursor: 0,
                 esc: Vec::new(),
+                string_seq: None,
                 failed: false,
                 path: filepath,
             },
@@ -185,6 +193,14 @@ impl SshLogManager {
         }
     }
 
+    /// 열려 있는 모든 로그를 끝낸다 (앱 종료 때). 줄바꿈 없이 남은 마지막 줄도 기록한다
+    pub fn stop_all(&mut self) {
+        let ids: Vec<String> = self.logs.keys().cloned().collect();
+        for id in ids {
+            self.stop_log(&id);
+        }
+    }
+
     /// 지금 줄을 파일에 쓰고 비운다
     fn flush_line(entry: &mut SshLogEntry) {
         let line: String = entry.line_buffer.iter().collect();
@@ -216,6 +232,34 @@ impl SshLogManager {
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
+            if let Some(skipped) = entry.string_seq {
+                // 문자열 시퀀스(OSC·DCS) 안: 끝 표시까지 버린다. 여러 조각에 걸쳐 있어도 이어서 버린다
+                if c == '\x07' {
+                    entry.string_seq = None;
+                    i += 1;
+                } else if c == '\x1b' {
+                    match chars.get(i + 1) {
+                        // ESC가 조각 끝에 걸림 → 다음 조각에서 ESC \ 인지 본다
+                        None => {
+                            entry.esc = vec![c];
+                            return;
+                        }
+                        Some('\\') => {
+                            entry.string_seq = None;
+                            i += 2;
+                        }
+                        // 다른 ESC 시퀀스가 시작되면 문자열은 거기서 끝난 것으로 보고, 그 시퀀스를 새로 해석한다
+                        Some(_) => entry.string_seq = None,
+                    }
+                } else if skipped >= MAX_STRING_SEQ_CHARS {
+                    // 끝 표시가 끝내 오지 않음 → 그만 버리고 이 글자부터 다시 기록한다
+                    entry.string_seq = None;
+                } else {
+                    entry.string_seq = Some(skipped + 1);
+                    i += 1;
+                }
+                continue;
+            }
             if c == '\x1b' {
                 match Self::escape(entry, &chars[i..]) {
                     Some(len) => i += len,
@@ -247,6 +291,10 @@ impl SshLogManager {
                     entry.line_buffer.push(c);
                 }
                 entry.cursor += 1;
+                // 줄바꿈 없이 너무 길어지면 여기서 끊어 기록한다
+                if entry.line_buffer.len() >= MAX_LINE_CHARS {
+                    Self::flush_line(entry);
+                }
             }
         }
     }
@@ -267,18 +315,11 @@ impl SshLogManager {
                 }
                 None
             }
-            ']' => {
-                // OSC(창 제목 등): BEL 또는 ESC \ 로 끝남
-                for k in 2..s.len() {
-                    if s[k] == '\x07' {
-                        return Some(k + 1);
-                    }
-                    if s[k] == '\x1b' {
-                        s.get(k + 1)?;
-                        return Some(k + 2);
-                    }
-                }
-                None
+            // OSC(창 제목 등)·DCS: BEL 또는 ESC \ 로 끝나는 문자열. 길이 제한 없이 여러 조각에 걸칠 수 있으므로
+            // 여기서는 시작만 알리고, 내용은 process_data가 끝 표시까지 버린다
+            ']' | 'P' => {
+                entry.string_seq = Some(0);
+                Some(2)
             }
             // 문자 집합 선택: ESC ( B 처럼 글자 하나가 더 붙음
             '(' | ')' => {
@@ -306,7 +347,7 @@ impl SshLogManager {
             },
             'C' => {
                 let n: usize = params.parse().unwrap_or(1);
-                entry.cursor = std::cmp::min(entry.cursor + n, entry.line_buffer.len());
+                entry.cursor = std::cmp::min(entry.cursor.saturating_add(n), entry.line_buffer.len());
             }
             'D' => {
                 let n: usize = params.parse().unwrap_or(1);
