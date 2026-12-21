@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use ironrdp_cliprdr::pdu::{ClipboardFileAttributes, FileContentsFlags, FileContentsRequest, FileDescriptor};
 
@@ -35,7 +36,7 @@ static ACTIVE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new()
 static PLACED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// 받은 폴더를 클립보드에 올렸다고 기록한다 (탭마다 하나: 같은 탭의 예전 기록은 바꾼다)
-pub fn mark_placed(old: Option<&Path>, new: &Path) {
+fn mark_placed(old: Option<&Path>, new: &Path) {
     let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = old {
         placed.retain(|p| p != old);
@@ -82,7 +83,7 @@ fn filetime(t: std::time::SystemTime) -> Option<u64> {
 }
 
 /// 내 PC 쪽 파일 목록: 원격에 알린 순서 그대로 (번호 = FileContentsRequest의 index)
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct LocalList {
     pub paths: Vec<PathBuf>,
 }
@@ -271,7 +272,8 @@ struct Current {
 /// 진행 중인 받기 하나
 pub struct Download {
     pub dir: PathBuf,
-    list: RemoteList,
+    /// 받기 안내에 쓰던 목록을 그대로 함께 쓴다 (복제하지 않음)
+    list: Arc<RemoteList>,
     queue: std::collections::VecDeque<usize>,
     cur: Option<Current>,
     tops: Vec<PathBuf>,
@@ -298,7 +300,7 @@ pub fn clip_root() -> PathBuf {
 
 impl Download {
     /// 새 받기 폴더를 만들고 폴더 항목을 먼저 만든다. 예전에 받은 폴더는 (다른 탭이 받는 중인 것 빼고) 뒤에서 지운다
-    pub fn start(list: RemoteList, stamp: u128) -> Result<Self, String> {
+    pub fn start(list: Arc<RemoteList>, stamp: u128) -> Result<Self, String> {
         if list.files.iter().any(|d| d.file_size.is_some_and(|n| n > MAX_FILE)) {
             return Err("RDP_CLIP_TOO_LARGE".into());
         }
@@ -322,7 +324,7 @@ impl Download {
         };
         let mut dl = Self {
             dir: dir.clone(),
-            list: RemoteList { files: Vec::new(), clip_data_id: list.clip_data_id },
+            list: Arc::clone(&list),
             queue: std::collections::VecDeque::new(),
             cur: None,
             tops: Vec::new(),
@@ -350,20 +352,25 @@ impl Download {
                 dl.files_total += 1;
             }
         }
-        dl.list.files = list.files;
         if dl.tops.is_empty() && dl.queue.is_empty() {
             dl.release();
             let _ = std::fs::remove_dir_all(&dir);
             return Err("RDP_CLIP_NOTHING".into());
         }
         // 예전 받기 폴더 정리 (지금 받는 폴더들은 남김). 오래 걸릴 수 있어 따로 돈다
-        // 지울지 말지는 폴더마다 잠금 안에서 다시 본다: 받는 중이거나 클립보드에 올려 둔 폴더는 남긴다
+        // 지울지 말지는 폴더마다 잠금 안에서 다시 본다: 받는 중이거나 클립보드에 올려 둔 폴더는 남긴다.
+        // 지우기는 잠금 밖에서 한다 (큰 폴더를 지우는 동안 다른 탭의 받기 시작·완료가 막히지 않게).
+        // 새 폴더는 늘 새 이름으로 만들어지고 "받는 중 → 올려 둠" 사이에 빈틈이 없으므로,
+        // 한 번 둘 다 아닌 것으로 확인된 폴더가 나중에 다시 쓰이는 일은 없다
         std::thread::spawn(move || {
             let Ok(rd) = std::fs::read_dir(clip_root()) else { return };
             for p in rd.flatten().map(|e| e.path()) {
-                let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-                let placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
-                if !active.contains(&p) && !placed.contains(&p) {
+                let stale = {
+                    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+                    let placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+                    !active.contains(&p) && !placed.contains(&p)
+                };
+                if stale {
                     let _ = std::fs::remove_dir_all(&p);
                 }
             }
@@ -403,7 +410,7 @@ impl Download {
                 }
             }
             let Some(index) = self.queue.pop_front() else {
-                self.release();
+                // "받는 중" 표시는 아직 풀지 않는다: 받은 쪽이 finish로 "올려 둠"에 먼저 넣은 뒤에 푼다
                 return Ok(Step::Finished(self.tops.clone()));
             };
             let d = &self.list.files[index];
@@ -438,6 +445,14 @@ impl Download {
         }
         self.used.insert(key(&candidate));
         candidate
+    }
+
+    /// 다 받았다(Step::Finished 뒤에 부른다): "올려 둠"에 먼저 넣고 나서 "받는 중" 표시를 푼다.
+    /// 순서가 반대면 그 사이에 다른 탭의 정리가 방금 받은 폴더를 지울 수 있다.
+    /// old: 이 탭이 전에 올려 둔 폴더 (기록을 새 폴더로 바꾼다)
+    pub fn finish(&self, old: Option<&Path>) {
+        mark_placed(old, &self.dir);
+        self.release();
     }
 
     /// 받기가 끝났거나 멈췄다: 다른 탭의 정리 대상에서 다시 빠지지 않게 하던 표시를 푼다
@@ -483,12 +498,16 @@ impl Download {
         Some(self.next())
     }
 
-    /// 취소·실패: 받던 폴더를 지운다
+    /// 취소·실패: 받던 폴더를 지운다.
+    /// 많이 받은 뒤라면 지우는 데 오래 걸릴 수 있어 따로 돈다 (RDP 화면이 멈추지 않게).
+    /// 쓰던 파일은 먼저 닫는다 (Windows는 열린 파일을 지우지 못함)
     pub fn abort(self) {
         self.release();
         let dir = self.dir.clone();
         drop(self);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::thread::spawn(move || {
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }
 
@@ -501,12 +520,12 @@ pub fn same_paths(a: &[PathBuf], b: &[PathBuf]) -> bool {
 /// 잠긴(lock) 목록 스냅샷: 원격이 붙여넣는 도중 내 PC 클립보드가 바뀌어도 그때 목록으로 답한다
 #[derive(Debug, Default)]
 pub struct LocalLists {
-    pub current: LocalList,
-    pub locked: HashMap<u32, LocalList>,
+    pub current: Arc<LocalList>,
+    pub locked: HashMap<u32, Arc<LocalList>>,
 }
 
 impl LocalLists {
     pub fn for_request(&self, data_id: Option<u32>) -> &LocalList {
-        data_id.and_then(|id| self.locked.get(&id)).unwrap_or(&self.current)
+        data_id.and_then(|id| self.locked.get(&id)).unwrap_or(&self.current).as_ref()
     }
 }

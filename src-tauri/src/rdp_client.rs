@@ -117,12 +117,14 @@ pub async fn start_rdp_session(
         let accept_one = async {
             loop {
                 let Ok((tcp, addr)) = listener.accept().await else { return None };
-                match crate::ws_auth::accept(tcp, &expected, false).await {
-                    Ok(ws) => {
+                // 붙기만 하고 요청을 보내지 않는 연결이 진짜 화면 연결을 막지 않게 핸드셰이크는 5초까지만 기다린다
+                match tokio::time::timeout(Duration::from_secs(5), crate::ws_auth::accept(tcp, &expected, false)).await {
+                    Ok(Ok(ws)) => {
                         rdp_log!("[RDP] Frontend connected from {addr}");
                         return Some(ws);
                     }
-                    Err(e) => rdp_log!("[RDP] Rejected local connection from {addr}: {e}"),
+                    Ok(Err(e)) => rdp_log!("[RDP] Rejected local connection from {addr}: {e}"),
+                    Err(_) => rdp_log!("[RDP] Local connection from {addr} did not finish the WebSocket handshake in 5s"),
                 }
             }
         };
@@ -180,7 +182,9 @@ async fn handle_frontend(
                 break;
             }
             let msg = if frame.starts_with(b"{") {
-                Message::Text(String::from_utf8_lossy(&frame).into_owned().into())
+                // JSON은 문자열에서 만든 바이트라 그대로 되돌린다 (복사 없음). 혹시 UTF-8이 아니면 예전처럼 바꿔서 보낸다
+                let text = String::from_utf8(frame).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                Message::Text(text.into())
             } else {
                 Message::Binary(frame.into())
             };
@@ -222,13 +226,25 @@ fn rdp_blocking_thread(
     let fps = params.options.fps;
     let config = build_config(&params);
 
+    // 접속 도중 탭이 닫혔는지: 화면 연결(WebSocket)이 끊기면 frame_tx의 받는 쪽이 버려진다.
+    // 단계 사이마다 확인해, 닫힌 탭을 위해 서버 로그인(비밀번호 전송)까지 가지 않게 한다
+    let tab_gone = || {
+        let gone = frame_tx.is_closed();
+        if gone {
+            rdp_log!("[RDP] Frontend went away during connect; giving up");
+        }
+        gone
+    };
+
     // 1. TCP connect  ─────────────────────────────────────────────────────────
     // DNS 결과를 차례로 시도한다 (IPv6 주소가 먼저 와도 닿지 않으면 IPv4로 넘어감)
     let addrs: Vec<_> = (host.as_str(), port).to_socket_addrs()?.collect();
-    anyhow::ensure!(!addrs.is_empty(), "DNS resolution failed");
     let mut last_err = None;
     let mut tcp = None;
     for addr in &addrs {
+        if tab_gone() {
+            return Ok(());
+        }
         rdp_log!("[RDP] TCP connecting to {addr}");
         match std::net::TcpStream::connect_timeout(addr, Duration::from_secs(10)) {
             Ok(t) => {
@@ -243,8 +259,12 @@ fn rdp_blocking_thread(
         (None, Some((addr, e))) => {
             return Err(anyhow::Error::new(e).context(format!("Cannot connect to {addr} (is RDP enabled and port open?)")))
         }
+        // 시도한 주소가 하나도 없음 (DNS 결과가 비어 있음)
         (None, None) => anyhow::bail!("DNS resolution failed"),
     };
+    if tab_gone() {
+        return Ok(());
+    }
     let addr = tcp.peer_addr()?;
     tcp.set_nodelay(true).ok();
     rdp_log!("[RDP] TCP connected to {addr}");
@@ -262,6 +282,9 @@ fn rdp_blocking_thread(
     let should_upgrade =
         ironrdp_blocking::connect_begin(&mut framed, &mut connector).context("connect_begin")?;
     rdp_log!("[RDP] connect_begin completed");
+    if tab_gone() {
+        return Ok(());
+    }
 
     // 3. TLS upgrade  ─────────────────────────────────────────────────────────
     let plain_tcp = framed.into_inner_no_leftover();
@@ -274,6 +297,9 @@ fn rdp_blocking_thread(
     // 3-1. 서버 인증서 확인 (비밀번호를 보내기 전에) — 처음 보거나 바뀌었으면 사용자 승인 필요
     if let Err(code) = check_cert(&host, port, &cert_der) {
         anyhow::bail!(code);
+    }
+    if tab_gone() {
+        return Ok(());
     }
     let upgraded = ironrdp_blocking::mark_as_upgraded(should_upgrade, &mut connector);
     let mut tls_framed = ironrdp_blocking::Framed::new(tls_stream);
@@ -349,7 +375,7 @@ fn rdp_blocking_thread(
     // 내 PC 쪽 클립보드 텍스트 (프런트가 보내 줌) — 서버가 요청하면 이 값을 준다
     let mut local_clip = String::new();
     // 파일 복사: 원격에서 복사한 파일 목록(받기 전), 진행 중인 받기, 원격에서 받아 내 PC 클립보드에 올린 파일
-    let mut remote_files: Option<RemoteList> = None;
+    let mut remote_files: Option<Arc<RemoteList>> = None;
     let mut download: Option<Download> = None;
     let mut placed: Vec<std::path::PathBuf> = Vec::new();
     // 내 PC 파일 알림을 미뤄 둠 (채널 준비 전이거나 받는 중이라서)
@@ -596,10 +622,15 @@ fn rdp_blocking_thread(
                     }
                     None
                 }
-                // 원격이 파일을 복사함 → 파일 목록(이름·크기)만 먼저 받는다
-                ClipEvent::RemoteHasFiles(format) => active_stage
-                    .get_svc_processor_mut::<CliprdrClient>()
-                    .and_then(|c| paste_tracked(c, format, false)),
+                // 원격이 파일을 복사함 → 파일 목록(이름·크기)만 먼저 받는다.
+                // 원격 클립보드는 이미 바뀌었으므로 예전 목록의 받기 안내는 지금 내린다
+                // (새 목록을 못 받아도 예전 것이 남아 엉뚱한 파일을 받으려 하지 않게). 받는 중인 것은 그대로 계속된다
+                ClipEvent::RemoteHasFiles(format) => {
+                    drop_remote_list(&mut remote_files, &frame_tx);
+                    active_stage
+                        .get_svc_processor_mut::<CliprdrClient>()
+                        .and_then(|c| paste_tracked(c, format, false))
+                }
                 ClipEvent::RemoteNoFiles => {
                     if remote_files.take().is_some() {
                         send_json(&frame_tx, serde_json::json!({ "type": "clip_files_gone" }));
@@ -614,7 +645,7 @@ fn rdp_blocking_thread(
                             &frame_tx,
                             serde_json::json!({ "type": "clip_files", "names": names, "count": names.len(), "total": total, "unknown": unknown }),
                         );
-                        remote_files = Some(list);
+                        remote_files = Some(Arc::new(list));
                     }
                     None
                 }
@@ -756,7 +787,7 @@ enum Offer {
 }
 
 /// 원격 클립보드가 바뀌었으니 받기 전인 원격 파일 목록을 내린다
-fn drop_remote_list(remote_files: &mut Option<RemoteList>, frame_tx: &mpsc::Sender<Vec<u8>>) {
+fn drop_remote_list(remote_files: &mut Option<Arc<RemoteList>>, frame_tx: &mpsc::Sender<Vec<u8>>) {
     if remote_files.take().is_some() {
         send_json(frame_tx, serde_json::json!({ "type": "clip_files_gone" }));
     }
@@ -770,7 +801,7 @@ fn flush_pending_offer(
     framed: &mut TlsFramed,
     frame_tx: &mpsc::Sender<Vec<u8>>,
     placed: &[std::path::PathBuf],
-    remote_files: &mut Option<RemoteList>,
+    remote_files: &mut Option<Arc<RemoteList>>,
 ) -> bool {
     if !*pending || download.is_some() {
         return true;
@@ -813,7 +844,7 @@ fn offer_local_files(
         .get_svc_processor_mut::<CliprdrClient>()
         .and_then(|c| c.downcast_backend_mut::<ClipBackend>())
     {
-        b.lists.current = list;
+        b.lists.current = Arc::new(list);
     }
     let mut unsupported = false;
     let ok = clip_send(stage, framed, |c| {
@@ -848,7 +879,8 @@ fn handle_step(
         Ok(Step::Request(req)) => clip_send(stage, framed, |c| c.request_file_contents(req)),
         Ok(Step::Finished(tops)) => {
             let Some(dl) = download.take() else { return true };
-            clipfile::mark_placed(placed_dir.as_deref(), &dl.dir);
+            // "올려 둠"에 먼저 넣고 "받는 중"에서 뺀다 (그 사이에 다른 탭의 정리가 이 폴더를 지우지 못하게)
+            dl.finish(placed_dir.as_deref());
             *placed_dir = Some(dl.dir.clone());
             if !overwrite {
                 send_json(frame_tx, serde_json::json!({ "type": "clip_done", "count": tops.len(), "paths": [], "kept": true }));
@@ -1111,7 +1143,8 @@ impl CliprdrBackend for ClipBackend {
     }
     fn on_lock(&mut self, id: LockDataId) {
         // 원격이 붙여넣는 동안 내 PC 클립보드가 바뀌어도 그때 목록으로 답한다 (잠금은 ironrdp가 개수를 제한함)
-        let snapshot = self.lists.current.clone();
+        // 목록은 복제하지 않고 함께 쓴다 (새로 알릴 때는 current를 통째로 바꾸므로 스냅샷은 그대로 남는다)
+        let snapshot = Arc::clone(&self.lists.current);
         self.lists.locked.insert(id.0, snapshot);
     }
     fn on_unlock(&mut self, id: LockDataId) {

@@ -34,11 +34,32 @@ fn store_path(kind: PinKind) -> std::path::PathBuf {
     crate::session::app_config_dir().join(kind.file_name())
 }
 
-fn load(kind: PinKind) -> HashMap<String, String> {
-    std::fs::read_to_string(store_path(kind))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// 저장된 목록을 읽는다. 파일이 없으면(아직 승인한 서버가 없음) 빈 목록.
+/// 읽지 못하거나 내용이 깨졌으면 오류: 빈 목록으로 넘기면 승인했던 서버가 모두 "처음 보는 서버"로 보이고,
+/// 다음 승인 때 파일을 덮어써 기존 목록이 사라진다
+fn load(kind: PinKind) -> Result<HashMap<String, String>, String> {
+    let path = store_path(kind);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(format!("Cannot read the trusted certificate list ({}): {}", path.display(), e)),
+    };
+    if text.trim().is_empty() {
+        return Ok(HashMap::new());
+    }
+    serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "The trusted certificate list is damaged ({}): {} — fix or delete the file, then connect again",
+            path.display(),
+            e
+        )
+    })
+}
+
+/// 목록 파일을 읽고 고쳐 쓰는 동안 잡는 잠금 (두 승인이 겹쳐 한쪽이 다른 쪽을 덮어쓰지 않게)
+fn store_lock() -> &'static Mutex<()> {
+    static L: Mutex<()> = Mutex::new(());
+    &L
 }
 
 /// 승인 대기 중인 인증서 지문 ((종류, "host:port") → 지문)
@@ -53,15 +74,17 @@ pub fn fingerprint(der: &[u8]) -> String {
     Sha256::digest(der).iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(":")
 }
 
-/// 저장해 둔(사용자가 승인한) 지문
+/// 저장해 둔(사용자가 승인한) 지문.
+/// 목록을 읽지 못하면 None (접속한 쪽이 이어서 부르는 check가 오류로 알린다)
 pub fn known(kind: PinKind, host: &str, port: u16) -> Option<String> {
-    load(kind).get(&format!("{}:{}", host, port)).cloned()
+    load(kind).ok()?.get(&format!("{}:{}", host, port)).cloned()
 }
 
-/// 저장된 지문과 비교한다. 처음 보거나 바뀌었으면 승인 대기로 올려 두고 "<접두어>_UNKNOWN|..." / "_CHANGED|..." 오류
+/// 저장된 지문과 비교한다. 처음 보거나 바뀌었으면 승인 대기로 올려 두고 "<접두어>_UNKNOWN|..." / "_CHANGED|..." 오류.
+/// 목록 파일을 읽지 못하면 승인 대기로 올리지 않고 그 오류를 그대로 돌려준다 (승인 창이 뜨지 않음)
 pub fn check(kind: PinKind, host: &str, port: u16, fp: &str) -> Result<(), String> {
     let id = format!("{}:{}", host, port);
-    let state = match load(kind).get(&id) {
+    let state = match load(kind)?.get(&id) {
         Some(known) if known == fp => return Ok(()),
         Some(_) => "CHANGED",
         None => "UNKNOWN",
@@ -83,7 +106,9 @@ pub fn trust(kind: PinKind, host: &str, port: u16, fingerprint: &str) -> Result<
             None => return Err("No pending certificate — connect again first".into()),
         }
     };
-    let mut certs = load(kind);
+    // 읽기부터 쓰기까지 한 잠금 안에서 한다. 목록을 읽지 못하면 덮어쓰지 않고 오류
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut certs = load(kind)?;
     certs.insert(id, fp);
     let text = serde_json::to_string_pretty(&certs).map_err(|e| e.to_string())?;
     crate::session::write_atomic(&store_path(kind), text.as_bytes()).map_err(|e| format!("Failed to save certificate: {}", e))

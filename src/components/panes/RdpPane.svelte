@@ -161,7 +161,8 @@
     const y = v.getUint16(6, true);
     const w = v.getUint16(8, true);
     const h = v.getUint16(10, true);
-    if (!w || !h) return;
+    // 본문이 헤더에 적힌 크기보다 짧으면 버린다 (ImageData를 만들 때 예외가 나지 않게)
+    if (!w || !h || buf.byteLength < 16 + w * h * 4) return;
     ctx.putImageData(new ImageData(new Uint8ClampedArray(buf, 16, w * h * 4), w, h), x, y);
     if (tab.status !== 'connected') app.setStatus(id, 'connected');
   }
@@ -208,18 +209,21 @@
   // RDP 화면에 들어올 때 내 PC 클립보드를 원격에 알려 둔다 → 원격에서 Ctrl+V 하면 이 내용이 붙는다.
   // 파일을 복사해 두었으면 파일 목록을 알린다 (Rust가 클립보드를 직접 다시 읽어 목록을 만든다)
   let lastClip = '';
+  /** 클립보드를 읽는 중 (포커스와 마우스 진입이 겹쳐도 한 번만 읽는다) */
+  let syncing = false;
   async function syncLocalClipboard() {
-    if (tab.status !== 'connected') return;
-    const files = await api.clipboardFiles().catch(() => [] as string[]);
-    if (files.length) {
-      const key = 'F:' + files.join('\n');
-      if (key !== lastClip) {
-        lastClip = key;
-        send({ type: 'clipboard_files' });
-      }
-      return;
-    }
+    if (tab.status !== 'connected' || syncing) return;
+    syncing = true;
     try {
+      const files = await api.clipboardFiles().catch(() => [] as string[]);
+      if (files.length) {
+        const key = 'F:' + files.join('\n');
+        if (key !== lastClip) {
+          lastClip = key;
+          send({ type: 'clipboard_files' });
+        }
+        return;
+      }
       const text = await api.clipboardRead();
       if (text && text !== lastClip) {
         lastClip = text;
@@ -227,6 +231,8 @@
       }
     } catch {
       /* 클립보드를 읽을 수 없음 */
+    } finally {
+      syncing = false;
     }
   }
 
@@ -344,7 +350,15 @@
     };
   }
 
+  /** 마우스 입력을 원격 좌표와 함께 보낸다. 화면 크기를 아직 모르면(init 전) 좌표를 계산할 수 없으므로 보내지 않는다 */
+  function sendMouse(e: MouseEvent, msg: object) {
+    if (!desktopW || !desktopH) return;
+    send({ ...msg, ...pos(e) });
+  }
+
   function onKey(e: KeyboardEvent, down: boolean) {
+    // 연결된 동안에만 키를 원격으로 보낸다. 끊겼거나 접속 중이면 삼키지 않고 앱으로 넘긴다 (탭 닫기 단축키 등이 듣게)
+    if (tab.status !== 'connected') return;
     e.preventDefault();
     e.stopPropagation();
     send({ type: 'key', code: e.code, down });
@@ -359,7 +373,7 @@
     if (Math.abs(wheelAcc) < 12) return;
     const delta = Math.max(-1200, Math.min(1200, Math.round(wheelAcc)));
     wheelAcc = 0;
-    send({ type: 'wheel', ...pos(e), delta });
+    sendMouse(e, { type: 'wheel', delta });
   }
 
   /** 화면을 벗어나면(Alt+Tab, 다른 탭 클릭 등) 눌려 있던 키·버튼을 모두 뗀다 → 원격에 Alt 등이 눌린 채 남지 않게 */
@@ -435,21 +449,21 @@
     style:cursor={cursorCss}
     onfocus={syncLocalClipboard}
     onmouseenter={syncLocalClipboard}
-    data-remote-input
+    data-remote-input={tab.status === 'connected' ? '' : undefined}
     onpointermove={(e) => {
       // 버튼을 누른 채 다른 버튼을 누르거나 떼면 pointerdown/up이 아니라 pointermove로 온다 (e.button이 -1이 아님).
       // 이를 놓치면 원격에 버튼이 눌린 채 남는다
       if (e.button >= 0 && e.button < BUTTON_BITS.length) {
-        send({ type: e.buttons & BUTTON_BITS[e.button] ? 'mouse_down' : 'mouse_up', ...pos(e), button: e.button });
-      } else send({ type: 'mouse', ...pos(e) });
+        sendMouse(e, { type: e.buttons & BUTTON_BITS[e.button] ? 'mouse_down' : 'mouse_up', button: e.button });
+      } else sendMouse(e, { type: 'mouse' });
     }}
     onpointerdown={(e) => {
       canvas.focus();
       // 화면 밖에서 버튼을 떼도 떼는 신호가 가도록 포인터를 붙잡는다
       canvas.setPointerCapture(e.pointerId);
-      send({ type: 'mouse_down', ...pos(e), button: e.button });
+      sendMouse(e, { type: 'mouse_down', button: e.button });
     }}
-    onpointerup={(e) => send({ type: 'mouse_up', ...pos(e), button: e.button })}
+    onpointerup={(e) => sendMouse(e, { type: 'mouse_up', button: e.button })}
     onwheel={onWheel}
     onblur={releaseAll}
     oncontextmenu={(e) => e.preventDefault()}

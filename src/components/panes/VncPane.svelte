@@ -19,6 +19,8 @@
   // 비밀번호를 저장하지 않은 세션: 서버가 물으면 입력창을 띄우고, 입력한 값으로 답한다
   let askPw = $state<RFB | null>(null);
   let typedPw = '';
+  // 접속된 뒤 끊겼을 때 보여 줄 안내 (RDP 화면과 같은 방식: 안내와 다시 연결 버튼)
+  let closedReason = $state<string | null>(null);
 
   function submitPw(_user: string, pw: string) {
     typedPw = pw;
@@ -40,6 +42,7 @@
 
   async function connect() {
     const s = tab.session!;
+    closedReason = null;
     app.setStatus(id, 'connecting');
     askPw = null;
     try {
@@ -100,7 +103,11 @@
           clearTimeout(timer);
           askPw = null;
           if (!connected) reject(new Error(await failReason(t('vnc.closed'))));
-          else app.setStatus(id, 'disconnected');
+          else {
+            app.setStatus(id, 'disconnected');
+            // 지금 쓰는 연결이 끊긴 것이면 안내를 띄운다 (탭을 닫는 중이거나 이미 다시 연결하는 중이면 띄우지 않음)
+            if (rfb === r && !disposed) closedReason = t('vnc.closed');
+          }
         });
         // 서버 클립보드 → 로컬
         r.addEventListener('clipboard', (e: any) => {
@@ -116,8 +123,11 @@
   // 로컬 클립보드 → 서버. Ctrl+V 키는 바로 서버로 가므로, 화면에 들어오거나 포커스를 받을 때 미리 보내 둔다
   // (키를 누른 뒤에 보내면 서버가 예전 클립보드를 붙여넣음)
   let lastClip = '';
+  /** 클립보드를 읽는 중 (포커스와 마우스 진입이 겹쳐도 한 번만 읽는다) */
+  let syncing = false;
   async function syncClipboard() {
-    if (!rfb) return;
+    if (!rfb || syncing) return;
+    syncing = true;
     try {
       const text = await api.clipboardRead();
       if (text && text !== lastClip && rfb) {
@@ -126,6 +136,8 @@
       }
     } catch {
       /* ignore */
+    } finally {
+      syncing = false;
     }
   }
   function onKeydown(e: KeyboardEvent) {
@@ -161,8 +173,14 @@
   });
 </script>
 
-<div class="vnc" role="presentation" data-remote-input onkeydowncapture={onKeydown} onfocusin={syncClipboard} onmouseenter={syncClipboard}>
+<div class="vnc" role="presentation" data-remote-input={tab.status === 'connected' ? '' : undefined} onkeydowncapture={onKeydown} onfocusin={syncClipboard} onmouseenter={syncClipboard}>
   <div class="screen" bind:this={screen}></div>
+  {#if closedReason}
+    <div class="closed">
+      <span>{closedReason}</span>
+      <button class="btn" onclick={connect}><i class="ti ti-refresh"></i>{t('conn.retry')}</button>
+    </div>
+  {/if}
   {#if askPw && tab.session}
     <CredentialsForm session={tab.session} passwordOnly onsubmit={submitPw} />
   {:else}
@@ -183,5 +201,17 @@
     min-width: 0;
     min-height: 0;
     overflow: hidden;
+  }
+  .closed {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    background: rgba(0, 0, 0, 0.75);
+    color: var(--text-strong);
+    z-index: 4;
   }
 </style>

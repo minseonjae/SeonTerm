@@ -108,7 +108,13 @@ async fn handle_proxy_client(
     use tokio_tungstenite::tungstenite::Message;
 
     // 1. WebSocket 핸드셰이크 (토큰이 맞는 요청만, noVNC의 "binary" 하위 프로토콜 지원)
-    let mut ws_stream = crate::ws_auth::accept(client_stream, &token, true).await?;
+    //    붙기만 하고 요청을 보내지 않는 연결이 작업을 계속 붙잡지 않게 5초까지만 기다린다
+    let mut ws_stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::ws_auth::accept(client_stream, &token, true),
+    )
+    .await
+    .map_err(|_| "WebSocket handshake timed out (5s)")??;
     dlog!("VNC Proxy: WebSocket handshake completed");
     let target_addr = format!("{}:{}", host, port);
 
@@ -158,7 +164,8 @@ async fn handle_proxy_client(
         }
     };
 
-    let server_to_client = async move {
+    // ws_tx는 빌려 쓴다: 중계가 끝난 뒤 닫기(Close)를 보내야 한다
+    let server_to_client = async {
         // 큰 화면 갱신을 적은 WebSocket 프레임으로 보내도록 넉넉하게
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -177,6 +184,9 @@ async fn handle_proxy_client(
         _ = client_to_server => {}
         _ = server_to_client => {}
     }
+    // 서버 쪽 TCP가 끊겨 끝난 경우에도 화면 쪽에 정상 종료(Close)를 알린다.
+    // 화면 쪽이 이미 떠났으면 실패하므로 결과는 보지 않고, 오래 붙잡지 않게 2초까지만 기다린다
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws_tx.close()).await;
     dlog!("VNC Proxy: Connection closed for {}", target_addr);
     Ok(())
 }
