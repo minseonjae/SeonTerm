@@ -9,6 +9,10 @@
 
   let draft = $state<AppSettings>({ ...app.settings, shortcuts: { ...(app.settings.shortcuts ?? {}) } });
   let error = $state('');
+  // 창을 연 채 단축키·Ctrl+휠로 글자 크기를 바꾸면 그 값을 따라간다 (저장할 때 예전 크기로 되돌아가지 않게)
+  $effect(() => {
+    draft.font_size = app.settings.font_size;
+  });
   // 셸 목록이 아직 덜 찼으면(WSL 조회 지연) 다시 읽는다
   app.loadShells();
 

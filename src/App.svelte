@@ -32,7 +32,7 @@
     restoreWindow();
   });
 
-  // 열린 탭·배치·사이드바 폭 저장 (초기 복원이 끝난 뒤부터)
+  // 열린 탭·사이드바 폭 저장 (탭은 초기 복원이 끝난 뒤부터)
   $effect(() => {
     if (!app.ready) return;
     void app.tabs.map((t) => t.id).join();
@@ -171,7 +171,9 @@
     if (el?.closest?.('input, textarea, select, [contenteditable], [role="menu"], [role="search"], .xterm')) return;
     // 사이드바·탭 줄·파일 목록은 Space·Enter·Backspace를 자기 조작에 쓴다
     const navArea = !!el?.closest?.('[role="tree"], [role="tablist"], [role="listbox"], [role="grid"]');
-    const printable = e.key.length === 1 && !(navArea && e.key === ' ');
+    // Windows 입력기(한글 등)는 조합을 시작하는 글자 키를 'Process'로 알린다 → 글자 키와 같이 포커스만 옮긴다
+    const imeLetter = e.key === 'Process' && /^Key[A-Z]$/.test(e.code);
+    const printable = (e.key.length === 1 && !(navArea && e.key === ' ')) || imeLetter;
     // 글자가 아닌 키는 Enter·Backspace만, 조작 영역이 아닐 때만 보낸다
     const special = (e.key === 'Enter' || e.key === 'Backspace') && !navArea;
     if (!printable && !special) return;

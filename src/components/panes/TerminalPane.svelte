@@ -120,10 +120,11 @@
    *  - 호스트가 안 적힌 "Password:" 는 점프 호스트를 쓰지 않고(점프 서버 프롬프트일 수 있음)
    *    사용자가 아직 Enter를 친 적이 없을 때만 (명령을 실행했다면 su 같은 프롬프트일 수 있음)
    *  sudo·su·mysql 같은 다른 프롬프트에는 보내지 않는다. */
-  function isLoginPrompt(plain: string): boolean {
+  function isLoginPrompt(): boolean {
     const s = tab.session;
     if (!s) return false;
-    const line = plain.split(/\r?\n/).pop() ?? '';
+    // 조각 사이를 이어 붙인 마지막 줄로 본다 (프롬프트가 두 조각으로 나뉘어 와도 알아보게)
+    const line = tailLine;
     const withHost = line.match(/([^\s@()]+)@([^\s'()]+)(?:'s password|\) password)[^:]*:\s*$/i);
     if (withHost) {
       const h = withHost[2].replace(/^\[|\]$/g, '').toLowerCase();
@@ -137,23 +138,25 @@
     if (disposed) return;
     const text = decoder.decode(bytes, { stream: true });
     term.write(app.settings.highlight_keywords ? highlight(text) : text);
-    if (tab.kind !== 'ssh') return;
+    // 아래는 로그인 단계에서만 필요하다 (비밀번호 자동 입력, 로그인 완료 판정).
+    // 로그인 뒤에는 tailLine을 쓰는 곳이 없으므로 출력 조각마다 하는 치환·분리를 건너뛴다
+    if (tab.kind !== 'ssh' || logEnabled) return;
 
     const plain = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
-    // 저장된 비밀번호는 로그인 단계의 대상 서버 프롬프트에 한 번만 자동 입력
-    // (다른 계정으로 접속했거나 로그인이 끝난 뒤에는 보내지 않음)
-    const pw = user === tab.session?.username ? tab.session?.password : '';
-    if (pw && !passwordSent && !logEnabled && isLoginPrompt(plain)) {
-      passwordSent = true;
-      api.writePty(id, pw + '\r').catch(() => {});
-    }
     const lines = plain.split(/\r?\n/);
     const last = lines[lines.length - 1];
     tailLine = lines.length > 1 ? last : (tailLine + last).slice(-256);
+    // 저장된 비밀번호는 로그인 단계의 대상 서버 프롬프트에 한 번만 자동 입력
+    // (다른 계정으로 접속했거나 로그인이 끝난 뒤에는 보내지 않음)
+    const pw = user === tab.session?.username ? tab.session?.password : '';
+    if (pw && !passwordSent && isLoginPrompt()) {
+      passwordSent = true;
+      api.writePty(id, pw + '\r').catch(() => {});
+    }
     // 로그인 완료로 보이는 출력이 나오면 로그 기록 시작 (비밀번호 입력 구간 제외)
     // 프롬프트 모양($ # > %)은 줄바꿈 없이 끝난 마지막 줄에서만 본다: 비밀번호를 묻기 전에 나오는
     // 배너의 "####" 줄이나 "Welcome to …"를 로그인 완료로 잘못 보면, 동시 입력 중인 다른 탭으로 비밀번호가 나간다
-    if (!logEnabled && (/Last login:/.test(plain) || /[$#>%][ \t]*$/.test(last))) enableLog();
+    if (/Last login:/.test(plain) || /[$#>%][ \t]*$/.test(last)) enableLog();
   }
 
   /** 지금 비밀번호·키 암호·인증 코드·서버 신원 확인(yes/no)을 묻는 중인가 */
@@ -170,7 +173,17 @@
     mode = 'ended';
     app.setStatus(id, 'disconnected');
     api.stopMonitor(id).catch(() => {});
-    term.write(`\r\n\x1b[31m${t('term.disconnected')}\x1b[0m\r\n`);
+    // 비정상으로 끊기면 서버 프로그램(vim, htop, 셸)이 켠 터미널 모드가 남는다 → 끈다.
+    // 남아 있으면 다시 연결할 때 붙여넣기가 ESC[200~로 감싸여 login as:에서 버려지고, 마우스 선택도 안 된다.
+    // 응용 커서 키(1)·마우스 추적(9, 1000~1016)·포커스 알림(1004)·괄호 붙여넣기(2004) 끔, 숫자판 모드 원래대로, 커서 보이기
+    const reset = '\x1b[?1;9;1000;1002;1003;1004;1005;1006;1015;1016;2004l\x1b>\x1b[?25h';
+    // 대체 화면은 지금 그 화면일 때만 나온다 (일반 화면에서 1049l을 쓰면 커서가 엉뚱한 곳으로 간다).
+    // 아직 처리되지 않은 출력이 있을 수 있어, 앞선 출력이 모두 처리된 뒤(write 콜백)에 확인한다
+    term.write(reset, () => {
+      if (disposed) return;
+      const alt = term.buffer.active.type === 'alternate';
+      term.write(`${alt ? '\x1b[?1049l' : ''}\r\n\x1b[31m${t('term.disconnected')}\x1b[0m\r\n`);
+    });
   }
 
   // ── 입력 (동시 입력이면 다른 탭에서도 이 함수가 호출됨) ──
@@ -303,10 +316,10 @@
     // '-'로 시작하는 값은 ssh가 옵션(-oProxyCommand=… 등)으로 읽어 로컬 명령이 실행될 수 있으므로 거부한다.
     // 점프 호스트(-J)나 ~/.ssh/config의 ProxyCommand는 OpenSSH가 호스트(%h)·사용자(%r)를 셸 명령에 그대로 넣어 실행한다.
     // OpenSSH 9.6 미만(Windows 10 기본 ssh 등)은 이를 막지 않으므로 호스트·사용자·점프 호스트 "a,b" 각 항목을 허용 문자로만 제한한다.
-    // 점프 호스트의 %는 IPv6 범위 표시([fe80::1%eth0])에서만 쓸 수 있다. (불러온 세션 파일에 이런 값이 들어 있어도 안전하도록)
+    // 점프 호스트는 사용자·호스트 부분 모두 '-'로 시작할 수 없고(user@-v 등), %는 IPv6 범위 표시([fe80::1%eth0])에서만 쓸 수 있다. (불러온 세션 파일에 이런 값이 들어 있어도 안전하도록)
     const dest = s.host.trim();
     const jump = s.jump_host?.trim() ?? '';
-    const jumpItem = /^(?:[A-Za-z0-9._-]+@)?(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?\])(?::\d+)?$/;
+    const jumpItem = /^(?:[A-Za-z0-9._-]+@)?(?:(?!-)[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?\])(?::\d+)?$/;
     const badJump = jump !== '' && jump.split(',').some((j) => !jumpItem.test(j.trim()) || j.trim().startsWith('-'));
     if (!isSafeUser(username) || !isSafeHost(cleanHost(dest)) || badJump) {
       mode = 'ended';

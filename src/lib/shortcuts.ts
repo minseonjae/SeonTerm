@@ -99,10 +99,25 @@ export function shortcutLabel(id: ActionId, custom: Record<string, string> | und
 export function matchAction(e: KeyboardEvent, custom: Record<string, string> | undefined): ActionId | null {
   const combo = comboFromEvent(e);
   if (!combo) return null;
-  const pressed = normalize(combo);
+  return comboTable(custom).get(normalize(combo)) ?? null;
+}
+
+// 키 입력마다 표를 다시 만들지 않게 마지막 결과를 기억한다.
+// 설정 객체가 같은 채로 안의 값만 바뀌어도 알아채도록, 객체가 아니라 동작별 설정값을 비교한다
+let tableCache: { raw: (string | undefined)[]; byCombo: Map<string, ActionId> } | null = null;
+
+/** 정규화한 단축키 → 동작 (같은 단축키가 겹치면 앞의 동작) */
+function comboTable(custom: Record<string, string> | undefined): Map<string, ActionId> {
+  const raw = ACTION_IDS.map((id) => custom?.[id]);
+  if (tableCache && raw.every((v, i) => v === tableCache!.raw[i])) return tableCache.byCombo;
   const table = effectiveShortcuts(custom);
-  for (const id of ACTION_IDS) if (normalize(table[id]) === pressed) return id;
-  return null;
+  const byCombo = new Map<string, ActionId>();
+  for (const id of ACTION_IDS) {
+    const k = normalize(table[id]);
+    if (!byCombo.has(k)) byCombo.set(k, id);
+  }
+  tableCache = { raw, byCombo };
+  return byCombo;
 }
 
 /** 같은 단축키가 두 동작에 걸려 있는지 */

@@ -62,7 +62,7 @@
     <span class="cell dim"><i class="ti ti-layout-columns"></i>{t(`layout.${app.effectiveLayout}`)}</span>
   {/if}
   {#if app.broadcast}
-    <button class="cell multi" onclick={() => (app.broadcast = false)}><i class="ti ti-broadcast"></i>{t('st.multiOn')}</button>
+    <button class="cell multi" onclick={() => app.toggleBroadcast()}><i class="ti ti-broadcast"></i>{t('st.multiOn')}</button>
   {/if}
   <span class="cell dim">{t('st.tabs', { n: app.tabs.length })}</span>
 </footer>

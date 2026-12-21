@@ -9,8 +9,8 @@
   // 화면 밖으로 나가지 않게 위치 보정
   $effect(() => {
     const r = el.getBoundingClientRect();
-    x = Math.min(menu.x, window.innerWidth - r.width - 6);
-    y = Math.min(menu.y, window.innerHeight - r.height - 6);
+    x = Math.max(6, Math.min(menu.x, window.innerWidth - r.width - 6));
+    y = Math.max(6, Math.min(menu.y, window.innerHeight - r.height - 6));
   });
 
   // 메뉴를 열기 전 포커스(터미널 등)를 기억했다가 닫을 때 돌려준다
@@ -78,6 +78,9 @@
     position: fixed;
     z-index: 100;
     min-width: 190px;
+    /* 항목이 많아 창보다 길면(탭 고르기 등) 메뉴 안에서 스크롤 */
+    max-height: calc(100vh - 12px);
+    overflow-y: auto;
     padding: 4px;
     background: var(--bg-bar);
     border: 1px solid var(--border-strong);

@@ -38,7 +38,6 @@
   --c-vnc: #7dd3fc;
   --c-vnc-bg: #1c2f3a;
   --c-local: #cbd5e1;
-  --c-local-bg: #2a2e36;
 
   --radius: 6px;
   --radius-lg: 10px;
@@ -87,7 +86,6 @@
   --c-vnc: #0b6fa4;
   --c-vnc-bg: #dcf0fa;
   --c-local: #4a5568;
-  --c-local-bg: #e4e7ee;
 
   color-scheme: light;
 }
@@ -231,7 +229,6 @@ input[type='checkbox'] {
 .k-s3 { color: var(--c-s3); background: var(--c-s3-bg); }
 .k-rdp { color: var(--c-rdp); background: var(--c-rdp-bg); }
 .k-vnc { color: var(--c-vnc); background: var(--c-vnc-bg); }
-.k-local { color: var(--c-local); background: var(--c-local-bg); }
 .kc-ssh { color: var(--c-ssh); }
 .kc-sftp { color: var(--c-sftp); }
 .kc-ftp { color: var(--c-ftp); }

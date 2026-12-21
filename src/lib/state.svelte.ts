@@ -123,20 +123,11 @@ class AppStore {
 
   private inputHandlers = new Map<string, InputHandler>();
 
-  get activeTab(): Tab | undefined {
-    return this.tabs.find((t) => t.id === this.activeId);
-  }
+  // 아래 값들은 $derived라서 탭·배치가 바뀔 때만 다시 계산한다 (탭마다 여러 번 읽힘)
+  readonly activeTab: Tab | undefined = $derived(this.tabs.find((t) => t.id === this.activeId));
 
-  get terminalTabs(): Tab[] {
-    return this.tabs.filter((t) => t.kind === 'ssh' || t.kind === 'local');
-  }
+  readonly terminalTabs: Tab[] = $derived(this.tabs.filter((t) => t.kind === 'ssh' || t.kind === 'local'));
 
-  /**
-   * 지금 화면에 보여야 하는 탭 id들
-   *  - 동시입력 켜짐: 모든 터미널 탭을 자동 분할 (SFTP 등 다른 탭을 보고 있으면 그 탭만)
-   *  - 분할 켜짐: 종류와 관계없이 열린 탭 전부
-   *  - 그 외: 활성 탭 하나
-   */
   /** 이 탭이 지금 동시입력을 받는지 (빼지 않았고, 분할 화면에 보이고, 연결된 터미널) */
   receivesBroadcast(tab: Tab): boolean {
     return (
@@ -149,13 +140,19 @@ class AppStore {
   }
 
   /** 분할 화면에 들어갈 수 있는 탭 (동시입력 중 터미널을 보고 있으면 터미널 탭만) */
-  get splitPool(): Tab[] {
+  readonly splitPool: Tab[] = $derived.by(() => {
     const active = this.activeTab;
     if (this.broadcast && active && (active.kind === 'ssh' || active.kind === 'local')) return this.terminalTabs;
     return this.tabs;
-  }
+  });
 
-  get visibleIds(): string[] {
+  /**
+   * 지금 화면에 보여야 하는 탭 id들
+   *  - 동시입력 켜짐: 모든 터미널 탭을 자동 분할 (SFTP 등 다른 탭을 보고 있으면 그 탭만)
+   *  - 분할 켜짐: 종류와 관계없이 열린 탭 전부
+   *  - 그 외: 활성 탭 하나
+   */
+  readonly visibleIds: string[] = $derived.by(() => {
     const active = this.activeTab;
     if (!active) return [];
     const isTerm = active.kind === 'ssh' || active.kind === 'local';
@@ -164,7 +161,7 @@ class AppStore {
       return this.splitPool.filter((t) => t.id === active.id || !this.splitHidden.includes(t.id)).map((t) => t.id);
     }
     return [active.id];
-  }
+  });
 
   /** 실제로 적용되는 배치 (동시입력 중 단일 화면이면 격자로 자동 분할) */
   get effectiveLayout(): Layout {
@@ -214,10 +211,16 @@ class AppStore {
       .takeLoadWarning()
       .then((w) => w && this.toast(t('sessions.loadWarning', { msg: w }), 'error'))
       .catch(() => {});
-    if (this.settings.restore_tabs) this.restoreTabs();
-    // 분할 방식은 저장하지 않는다 (켤 때마다 단일 화면). 예전 버전이 남긴 값은 지운다
-    localStore.remove('layout');
-    this.ready = true;
+    try {
+      if (this.settings.restore_tabs) this.restoreTabs();
+    } catch (e) {
+      console.error('tab restore failed', e);
+    } finally {
+      // 분할 방식은 저장하지 않는다 (켤 때마다 단일 화면). 예전 버전이 남긴 값은 지운다
+      localStore.remove('layout');
+      // 복원이 실패해도 켜 둔다 (안 켜면 이후 탭 목록이 저장되지 않는다)
+      this.ready = true;
+    }
   }
 
   // ── 로컬 셸 목록 (앱 실행 중 한 번만 읽는다) ─────
@@ -282,7 +285,10 @@ class AppStore {
   private restoreTabs() {
     let list: { kind: TabKind; shell?: string; sessionId: string | null; quick: Session | null; active: boolean }[] = [];
     try {
-      list = JSON.parse(localStore.get('tabs') || '[]');
+      const raw: unknown = JSON.parse(localStore.get('tabs') || '[]');
+      // 배열이 아니거나(null, {}) 항목이 객체가 아니면 버린다
+      if (!Array.isArray(raw)) return;
+      list = raw.filter((item) => item && typeof item === 'object');
     } catch {
       return;
     }
@@ -532,6 +538,7 @@ class AppStore {
     if (idx === -1) return;
     this.tabs.splice(idx, 1);
     delete this.monitor[tabId];
+    if (this.splitHidden.includes(tabId)) this.splitHidden = this.splitHidden.filter((id) => id !== tabId);
     if (this.activeId === tabId) {
       this.activeId = this.tabs[Math.min(idx, this.tabs.length - 1)]?.id ?? null;
     }
@@ -540,6 +547,7 @@ class AppStore {
   closeOthers(tabId: string) {
     for (const t of this.tabs) if (t.id !== tabId) delete this.monitor[t.id];
     this.tabs = this.tabs.filter((t) => t.id === tabId);
+    this.splitHidden = this.splitHidden.filter((id) => id === tabId);
     this.activeId = tabId;
   }
 
@@ -559,6 +567,7 @@ class AppStore {
     const keepIds = new Set(keep.map((t) => t.id));
     for (const t of this.tabs) if (!keepIds.has(t.id)) delete this.monitor[t.id];
     this.tabs = keep;
+    this.splitHidden = this.splitHidden.filter((id) => keepIds.has(id));
     if (!this.activeId || !keepIds.has(this.activeId)) this.activeId = tabId;
   }
 

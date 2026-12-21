@@ -24,26 +24,51 @@ function paint(text: string): string {
   return text;
 }
 
-/** SGR(ESC [ … m)을 읽고 지금 색·굵기가 켜져 있는지 돌려준다 */
-function applySgr(seq: string, colored: boolean): boolean {
+/** 프로그램이 켜 둔 글자 모양. 글자색·배경색·속성(굵게, 밑줄 등)을 따로 기억한다
+ *  (글자색만 되돌린 ESC[39m 뒤에도 굵게·배경이 남아 있으면 강조하지 않아야 한다: 강조 끝의 22가 원래 굵게를 끈다) */
+interface SgrState {
+  fg: boolean;
+  bg: boolean;
+  /** 켜져 있는 속성 번호(1~9, 윗줄은 10)의 비트 */
+  attrs: number;
+}
+
+/** 속성을 끄는 코드 → 끄는 속성 번호들 */
+const ATTR_OFF: Record<number, number[]> = { 22: [1, 2], 23: [3], 24: [4], 25: [5, 6], 27: [7], 28: [8], 29: [9], 55: [10] };
+
+/** SGR(ESC [ … m)을 읽어 상태를 고친다 */
+function applySgr(seq: string, st: SgrState): void {
   const m = seq.match(/^\x1b\[([0-9;:]*)m$/);
-  if (!m) return colored;
-  const params = m[1] === '' ? ['0'] : m[1].split(/[;:]/);
+  if (!m) return;
+  const params = m[1] === '' ? ['0'] : m[1].split(';');
   for (let i = 0; i < params.length; i++) {
-    const p = Number(params[i] || 0);
-    if (p === 0 || p === 39) colored = false;
-    else if (p === 38 || p === 48) {
-      colored = true;
-      i += params[i + 1] === '5' ? 2 : 4; // 256색·트루컬러 인자 건너뛰기
-    } else if ((p >= 1 && p <= 9) || (p >= 30 && p <= 37) || (p >= 40 && p <= 47) || (p >= 90 && p <= 107)) colored = true;
+    // "38:2::r:g:b", "4:3"처럼 ':'로 이은 값은 한 덩어리 (첫 값이 코드)
+    const sub = params[i].split(':');
+    const p = Number(sub[0] || 0);
+    if (p === 0) {
+      st.fg = st.bg = false;
+      st.attrs = 0;
+    } else if (p === 38 || p === 48 || p === 58) {
+      if (p === 38) st.fg = true;
+      else if (p === 48) st.bg = true;
+      // ';'로 이은 256색(38;5;n)·트루컬러(38;2;r;g;b) 인자 건너뛰기. 58(밑줄 색)은 글자 모양에 넣지 않는다
+      if (sub.length === 1) i += params[i + 1] === '5' ? 2 : 4;
+    } else if (p === 39) st.fg = false;
+    else if (p === 49) st.bg = false;
+    else if ((p >= 30 && p <= 37) || (p >= 90 && p <= 97)) st.fg = true;
+    else if ((p >= 40 && p <= 47) || (p >= 100 && p <= 107)) st.bg = true;
+    else if (p === 4 && sub[1] === '0') st.attrs &= ~(1 << 4); // 4:0 = 밑줄 끔
+    else if (p >= 1 && p <= 9) st.attrs |= 1 << p;
+    else if (p === 21) st.attrs |= 1 << 4; // 이중 밑줄
+    else if (p === 53) st.attrs |= 1 << 10; // 윗줄
+    else if (ATTR_OFF[p]) for (const a of ATTR_OFF[p]) st.attrs &= ~(1 << a);
   }
-  return colored;
 }
 
 /** 터미널마다 하나씩 만든다 (조각 사이의 색 상태와 잘린 시퀀스를 기억) */
 export function createHighlighter(): (chunk: string) => string {
   let carry = '';
-  let colored = false;
+  const st: SgrState = { fg: false, bg: false, attrs: 0 };
   return (chunk: string) => {
     let text = carry + chunk;
     carry = '';
@@ -56,10 +81,11 @@ export function createHighlighter(): (chunk: string) => string {
       .split(ESCAPES)
       .map((part, i) => {
         if (i % 2 === 1) {
-          colored = applySgr(part, colored);
+          applySgr(part, st);
           return part;
         }
-        return colored || !/[A-Za-z]/.test(part) ? part : paint(part);
+        // 색·배경·속성이 하나라도 켜져 있는 구간은 건드리지 않는다
+        return st.fg || st.bg || st.attrs || !/[A-Za-z]/.test(part) ? part : paint(part);
       })
       .join('');
   };
