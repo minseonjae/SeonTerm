@@ -54,10 +54,11 @@ async fn exec_command(
     Ok(output)
 }
 
-/// 한 번에 실행하는 수집 명령. 결과는 SECTION 줄로 나눈다
+/// 한 번에 실행하는 수집 명령. 결과는 SECTION 줄로 나눈다.
+/// 서버의 로그인 셸이 그대로 실행하므로 셸마다 다른 문법(csh에는 없는 "2>" 등)은 쓰지 않는다. 오류 출력은 받지 않아 버려진다
 const SECTION: &str = "@@SEONTERM@@";
 const STATS_CMD: &str = "cat /proc/stat; echo @@SEONTERM@@; cat /proc/meminfo; echo @@SEONTERM@@; \
-df -Pk / 2>/dev/null; echo @@SEONTERM@@; cat /proc/net/dev; echo @@SEONTERM@@; \
+df -Pk /; echo @@SEONTERM@@; cat /proc/net/dev; echo @@SEONTERM@@; \
 cat /proc/uptime; echo @@SEONTERM@@; cat /proc/loadavg";
 
 /// /proc/stat의 cpu 줄 (user, nice, system, idle, iowait, irq, softirq, steal).
@@ -262,8 +263,10 @@ async fn run_monitor(app_handle: &tauri::AppHandle, sid: &str, opts: &crate::ssh
                     continue;
                 }
             };
+            // 구분 표시는 echo가 찍은 한 줄이라, 나누면 다음 부분 맨 앞에 그 줄바꿈이 남는다. 떼지 않으면 빈 줄이
+            // 첫 줄이 되어, 첫 줄로 읽는 가동 시간과 제목 한 줄을 건너뛰는 디스크 값을 읽지 못한다
             let mut parts = out.split(SECTION);
-            let mut next = || parts.next().unwrap_or("");
+            let mut next = || parts.next().unwrap_or("").trim_start_matches(['\r', '\n']);
             let (stat, meminfo, df, net_dev, uptime_raw, loadavg) = (next(), next(), next(), next(), next(), next());
 
             // Parse CPU — /proc/stat이 없으면 Linux가 아닌 서버(macOS, BSD, 네트워크 장비)이므로 멈춘다
