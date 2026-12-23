@@ -202,8 +202,9 @@ pub async fn spawn_pty(
     Ok(())
 }
 
+/// async로 두지 않는다: 비동기 명령은 여러 개가 동시에 실행되어, 빠르게 친 글자의 순서가 바뀔 수 있다
 #[tauri::command]
-pub async fn write_pty(app: AppHandle, session_id: String, data: Vec<u8>) -> Result<(), String> {
+pub fn write_pty(app: AppHandle, session_id: String, data: Vec<u8>) -> Result<(), String> {
     let state = app.state::<crate::AppState>();
     let ptys = state.pty_manager.ptys.lock().unwrap();
     let entry = ptys.get(&session_id).ok_or("PTY not found")?;
