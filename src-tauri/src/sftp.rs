@@ -458,21 +458,56 @@ async fn copy_down_to(
     Ok(n_total)
 }
 
-/// 로컬 파일 하나를 원격으로 (취소되면 올리다 만 파일 삭제)
-async fn copy_up(sftp: &SftpSession, local: &std::path::Path, remote: &str, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, String> {
+/// 원격 파일의 크기와 수정 시각 (없거나 알 수 없으면 None)
+async fn stamp(sftp: &SftpSession, remote: &str) -> Option<(Option<u64>, Option<u32>)> {
+    sftp.metadata(remote).await.ok().map(|m| (m.size, m.mtime))
+}
+
+/// 올리다 만(잘린) 원격 파일을 지운다 (연결이 끊겼으면 지우기도 실패하고 넘어간다).
+/// 덮어쓰던 파일이 올리기 전(before) 그대로면 지우지 않는다: 다 받은 뒤에야 기존 파일과 바꾸는 서버는
+/// (S3에 저장하는 SFTP 서비스 등) 올리기가 실패하면 기존 파일을 그대로 지켜 둔다
+async fn remove_partial(sftp: &SftpSession, remote: &str, before: Option<(Option<u64>, Option<u32>)>) {
+    if before.is_some() {
+        let now = stamp(sftp, remote).await;
+        // 링크를 지우면 링크만 없어지고 잘린 실제 파일은 남으므로 그대로 둔다 (다시 올리면 제자리에 저장된다).
+        // 지금 알 수 없으면(응답이 늦음) 지우기를 보내 둔다: 서버가 다시 답하기 시작하면 처리된다
+        if now == before || (now.is_some() && sftp.symlink_metadata(remote).await.is_ok_and(|m| m.is_symlink())) {
+            return;
+        }
+    }
+    let _ = sftp.remove_file(remote).await;
+}
+
+/// 로컬 파일 하나를 원격으로. 취소되거나 실패하면 올리다 만 파일이 정상 이름으로 남지 않게 지운다
+async fn copy_up(
+    sftp: &SftpSession,
+    local: &std::path::Path,
+    remote: &str,
+    overwrite: bool,
+    t: &mut Tracker<'_>,
+    transfer_id: &str,
+) -> Result<u64, String> {
     let mut src = tokio::fs::File::open(local).await.map_err(|e| format!("Failed to read {}: {}", local.display(), e))?;
-    let mut dst = sftp.create(remote).await.map_err(|e| err(&format!("Failed to create {}", remote), e))?;
+    let before = if overwrite { stamp(sftp, remote).await } else { None };
     let mut buf = vec![0u8; CHUNK];
+    // 올리기를 시작하면 서버의 기존 파일이 비워진다 → 그 전에 첫 조각을 읽어, 읽을 수 없는 파일(다른 프로그램이 잠근 것 등)이면 여기서 멈춘다
+    let mut first = Some(src.read(&mut buf).await.map_err(|e| format!("Failed to read {}: {}", local.display(), e))?);
+    // 앞 파일을 마무리하는 동안 취소했을 때도 마찬가지다
+    if is_cancelled(transfer_id) {
+        return Err(CANCELLED.into());
+    }
+    let mut dst = sftp.create(remote).await.map_err(|e| err(&format!("Failed to create {}", remote), e))?;
     let mut n_total = 0u64;
     loop {
-        if is_cancelled(transfer_id) {
-            let _ = dst.shutdown().await;
-            let _ = sftp.remove_file(remote).await;
-            return Err(CANCELLED.into());
-        }
-        // 읽기·쓰기가 중간에 실패하면 올리다 만(잘린) 파일이 정상 이름으로 남지 않게 지운다 (연결이 끊겼으면 지우기도 실패하고 넘어간다)
-        let step = match src.read(&mut buf).await {
+        let read = match first.take() {
+            Some(n) => Ok(n),
+            None => src.read(&mut buf).await,
+        };
+        let step = match read {
             Ok(0) => break,
+            // 취소는 첫 조각을 보낸 뒤부터 본다: 한 조각짜리 작은 파일은 시작했으면 끝까지 올린다
+            // (여기서 멈추면 한 바이트도 못 올린 채 서버의 기존 파일만 없어진다)
+            Ok(_) if n_total > 0 && is_cancelled(transfer_id) => Err(CANCELLED.into()),
             Ok(n) => dst.write_all(&buf[..n]).await.map(|_| n).map_err(|e| err("Upload failed", e)),
             Err(e) => Err(format!("Failed to read {}: {}", local.display(), e)),
         };
@@ -480,7 +515,10 @@ async fn copy_up(sftp: &SftpSession, local: &std::path::Path, remote: &str, t: &
             Ok(n) => n,
             Err(e) => {
                 let _ = dst.shutdown().await;
-                let _ = sftp.remove_file(remote).await;
+                // 지우기 전에 dst를 버린다: 밀린 쓰기가 또 실패하면 shutdown이 닫지 못하고 끝나는데, 버리면 닫기 요청이 나간다
+                // (열린 파일은 지우지 못하는 서버가 있다)
+                drop(dst);
+                remove_partial(sftp, remote, before).await;
                 return Err(e);
             }
         };
@@ -488,7 +526,15 @@ async fn copy_up(sftp: &SftpSession, local: &std::path::Path, remote: &str, t: &
         t.p.done += n as u64;
         t.emit(false);
     }
-    dst.shutdown().await.map_err(|e| err("Failed to close remote file", e))?;
+    // 쓰기는 응답을 기다리지 않고 보내므로, 마지막 조각들의 실패(디스크 가득 참, 용량 제한 등)는 닫을 때 나온다
+    if let Err(e) = dst.shutdown().await {
+        drop(dst);
+        // 응답이 늦은 것뿐이면(시간 초과) 서버에는 다 저장됐을 수 있으므로 지우지 않는다
+        if e.kind() != std::io::ErrorKind::TimedOut {
+            remove_partial(sftp, remote, before).await;
+        }
+        return Err(err("Failed to close remote file", e));
+    }
     Ok(n_total)
 }
 
@@ -737,7 +783,7 @@ async fn upload_inner(
     for (local, remote, _) in &jobs {
         t.p.name = local.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         t.emit(true);
-        let r = copy_up(&sftp, local, remote, &mut t, transfer_id).await;
+        let r = copy_up(&sftp, local, remote, overwrite, &mut t, transfer_id).await;
         log_result(state, session_id, format!("UPLOAD {} -> {}", local.display(), remote), r.clone()).await.ok();
         if let Err(e) = r {
             result = Err(e);

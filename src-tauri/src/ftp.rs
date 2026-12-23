@@ -76,8 +76,10 @@ pub(crate) struct Client {
     mlsd: bool,
     /// LIST -a를 쓰는지 (거절하면 그냥 LIST)
     list_a: bool,
-    /// 전송을 ABOR로 중단한 적이 있는지. 서버가 이미 226을 보낸 뒤에 중단하면 ABOR의 응답이
-    /// 읽히지 않고 남아서 이후 명령과 응답이 하나씩 어긋날 수 있다 → 이 연결은 다시 열어야 한다
+    /// 파일의 수정 시각을 알려 주는지 (FEAT에 MDTM이 있을 때)
+    mdtm: bool,
+    /// 읽지 않은 응답이 남아 이후 명령과 응답이 하나씩 어긋날 수 있는지 → 이 연결은 다시 열어야 한다.
+    /// 전송을 ABOR로 중단했거나(서버가 이미 226을 보낸 뒤면 ABOR의 응답이 남는다) 물음의 답을 제때 받지 못한 경우
     tainted: bool,
 }
 
@@ -433,7 +435,8 @@ fn open(o: &FtpConnectOpts, epsv: bool) -> Result<Client, OpErr> {
     if has("UTF8") {
         let _ = ftp.opts("UTF8", Some("ON"));
     }
-    Ok(Client { ftp, epsv: !o.active && epsv, mlsd, list_a: true, tainted: false })
+    let mdtm = has("MDTM");
+    Ok(Client { ftp, epsv: !o.active && epsv, mlsd, list_a: true, mdtm, tainted: false })
 }
 
 /// 서버가 EPSV를 거절했는지 (그러면 PASV로 다시 시도)
@@ -920,42 +923,111 @@ fn copy_down_to(c: &mut Client, remote: &str, mut dst: std::fs::File, local: &Pa
     Ok(n_total)
 }
 
-/// 로컬 파일 하나를 원격으로 (취소되면 올리다 만 파일 삭제)
-fn copy_up(c: &mut Client, local: &Path, remote: &str, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, OpErr> {
+/// 서버에 파일 정보를 묻는다. 답은 했지만 알려 주지 않으면(없는 파일, 지원하지 않는 명령) None, 응답을 받지 못하면 오류.
+/// 전송을 중단한(abort) 뒤에는 읽지 않은 응답이 하나 남아 있을 수 있으므로, 답이 맞지 않으면 같은 것을 한 번 더 묻는다
+/// (하나 밀려 있어도 두 번째에는 첫 물음의 답을 읽는다)
+fn ask<T>(c: &mut Client, q: impl Fn(&mut Ftp) -> FtpResult<T>) -> FtpResult<Option<T>> {
+    for _ in 0..if c.tainted { 2 } else { 1 } {
+        match q(&mut c.ftp) {
+            Ok(v) => return Ok(Some(v)),
+            Err(e @ FtpError::ConnectionError(_)) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+/// 원격 파일이 바뀌었는지 견줄 값: 수정 시각. 시각을 알려 주지 않는 서버면 크기
+fn stamp(c: &mut Client, remote: &str) -> FtpResult<Option<String>> {
+    if c.mdtm {
+        Ok(ask(c, |f| f.mdtm(remote))?.map(|t| t.to_string()))
+    } else {
+        Ok(ask(c, |f| f.size(remote))?.map(|n| n.to_string()))
+    }
+}
+
+/// 올리다 만(잘린) 원격 파일을 지운다. 덮어쓰던 파일이 올리기 전(before) 그대로면 지우지 않는다:
+/// 다 받은 뒤에야 기존 파일과 바꾸는 서버는 올리기가 실패하면 기존 파일을 그대로 지켜 둔다
+fn remove_partial(c: &mut Client, remote: &str, before: Option<String>) -> FtpResult<()> {
+    if before.is_some() && stamp(c, remote)? == before {
+        return Ok(());
+    }
+    c.ftp.rm(remote)
+}
+
+/// 로컬 파일 하나를 원격으로 (취소되거나 실패하면 올리다 만 파일 삭제)
+fn copy_up(c: &mut Client, local: &Path, remote: &str, overwrite: bool, t: &mut Tracker<'_>, transfer_id: &str) -> Result<u64, OpErr> {
     let mut src = std::fs::File::open(local).map_err(|e| format!("Failed to read {}: {}", local.display(), e))?;
+    let before = if overwrite {
+        stamp(c, remote).map_err(|e| {
+            // 늦게 올 응답이 남으면 이후 명령과 응답이 하나씩 어긋난다 → 올리지 않고, 이 연결은 더 쓰지 않는다
+            c.tainted = true;
+            fe(&format!("Failed to create {}", remote), e)
+        })?
+    } else {
+        None
+    };
+    let mut buf = vec![0u8; CHUNK];
+    // 올리기를 시작하면 서버의 기존 파일이 비워진다 → 그 전에 첫 조각을 읽어, 읽을 수 없는 파일(다른 프로그램이 잠근 것 등)이면 여기서 멈춘다
+    let mut first = Some(src.read(&mut buf).map_err(|e| format!("Failed to read {}: {}", local.display(), e))?);
+    // 앞 파일을 마무리하는 동안 취소했을 때도 마찬가지다
+    if is_cancelled(transfer_id) {
+        return Err(CANCELLED.into());
+    }
     let mut dst = c.data(|f| f.put_with_stream(remote)).map_err(|e| fe(&format!("Failed to create {}", remote), e))?;
     stream_timeouts(&dst);
-    let mut buf = vec![0u8; CHUNK];
     let mut n_total = 0u64;
     loop {
-        if is_cancelled(transfer_id) {
-            c.abort(dst);
-            let _ = c.ftp.rm(remote);
-            return Err(CANCELLED.into());
-        }
-        let n = match src.read(&mut buf) {
+        let read = match first.take() {
+            Some(n) => Ok(n),
+            None => src.read(&mut buf),
+        };
+        let r = match read {
+            Ok(0) => break,
+            // 취소는 첫 조각을 보낸 뒤부터 본다: 한 조각짜리 작은 파일은 시작했으면 끝까지 올린다
+            // (여기서 멈추면 한 바이트도 못 올린 채 서버의 기존 파일만 없어진다)
+            Ok(_) if n_total > 0 && is_cancelled(transfer_id) => Err(CANCELLED.into()),
+            Ok(n) => dst.write_all(&buf[..n]).map(|_| n).map_err(|e| OpErr { msg: format!("Upload failed: {}", e), net: true }),
+            Err(e) => Err(format!("Failed to read {}: {}", local.display(), e).into()),
+        };
+        let n = match r {
             Ok(n) => n,
             Err(e) => {
-                // 올리다 만(잘린) 파일이 정상 이름으로 남지 않게 지운다
                 c.abort(dst);
-                let _ = c.ftp.rm(remote);
-                return Err(format!("Failed to read {}: {}", local.display(), e).into());
+                let _ = remove_partial(c, remote, before);
+                return Err(e);
             }
         };
-        if n == 0 {
-            break;
-        }
-        if let Err(e) = dst.write_all(&buf[..n]) {
-            c.abort(dst);
-            let _ = c.ftp.rm(remote);
-            return Err(OpErr { msg: format!("Upload failed: {}", e), net: true });
-        }
         n_total += n as u64;
         t.p.done += n as u64;
         t.emit(false);
     }
-    dst.flush().map_err(|e| OpErr { msg: format!("Upload failed: {}", e), net: true })?;
-    dst.finish().map_err(|e| fe("Upload failed", e))?;
+    if let Err(e) = dst.flush() {
+        c.abort(dst);
+        let _ = remove_partial(c, remote, before);
+        return Err(OpErr { msg: format!("Upload failed: {}", e), net: true });
+    }
+    // 서버는 데이터를 다 받은 뒤에야 저장에 실패했다고(디스크 가득 참, 용량 제한 등) 알려 주기도 한다
+    if let Err(e) = dst.finish() {
+        // 451 처리 중 오류, 452 공간 부족, 552 용량 제한 초과
+        let save_failed = matches!(&e, FtpError::UnexpectedResponse(r) if matches!(reply_code(r), 451 | 452 | 552));
+        let e = fe("Upload failed", e);
+        // 연결 문제(net)면 서버에 어떻게 저장됐는지 알 수 없으므로 건드리지 않는다
+        if !e.net {
+            // 보낸 크기와 같으면 다 저장된 것이다 (연결을 닫는 과정만 실패로 답하는 서버가 있다).
+            // 크기를 알 수 없으면 저장하지 못했다고 답했을 때만 지운다
+            let r = ask(c, |f| f.size(remote)).and_then(|n| {
+                if n.map_or(save_failed, |n| n as u64 != n_total) {
+                    remove_partial(c, remote, before)
+                } else {
+                    Ok(())
+                }
+            });
+            // 응답을 받지 못했으면 이후 명령과 응답이 어긋날 수 있으므로 이 연결은 더 쓰지 않는다
+            c.tainted |= r.is_err_and(|e| is_net(&e));
+        }
+        return Err(e);
+    }
     Ok(n_total)
 }
 
@@ -1110,7 +1182,7 @@ fn upload_blocking(
     for (local, remote, _) in &jobs {
         t.p.name = local.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         t.emit(true);
-        let r = copy_up(c, local, remote, &mut t, transfer_id);
+        let r = copy_up(c, local, remote, overwrite, &mut t, transfer_id);
         let what = format!("UPLOAD {} -> {}", local.display(), remote);
         match &r {
             Ok(_) => log_blocking(app, session_id, &format!("{} - OK", what)),
