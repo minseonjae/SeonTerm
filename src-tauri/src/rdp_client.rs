@@ -178,7 +178,6 @@ async fn handle_frontend(
     let fwd = tokio::spawn(async move {
         while let Some(frame) = frame_rx.recv().await {
             if &frame == b"__CLOSED__" {
-                let _ = ws_tx.send(Message::Close(None)).await;
                 break;
             }
             let msg = if frame.starts_with(b"{") {
@@ -192,6 +191,8 @@ async fn handle_frontend(
                 break;
             }
         }
+        // RDP 스레드가 비정상 종료하면 "__CLOSED__" 없이 채널만 닫힌다. 그때도 화면이 "연결 중"에 멈추지 않게 닫는다
+        let _ = ws_tx.send(Message::Close(None)).await;
     });
 
     // Async pump: receive input events from WebSocket → blocking RDP thread  ──
@@ -329,11 +330,8 @@ fn rdp_blocking_thread(
 
     // NOW set a 10ms read timeout so the input polling loop is non-blocking
     // (must be set AFTER all handshakes; connect_finalize needs blocking reads)
-    {
-        let tls_stream = tls_framed.into_inner_no_leftover();
-        tls_stream.get_ref().set_read_timeout(Some(std::time::Duration::from_millis(10))).ok();
-        tls_framed = ironrdp_blocking::Framed::new(tls_stream);
-    }
+    // tls_framed를 새로 만들지 않는다: 서버가 접속 마무리에 이어 바로 보낸 데이터가 이미 버퍼에 들어 있을 수 있다
+    tls_framed.get_inner().0.get_ref().set_read_timeout(Some(std::time::Duration::from_millis(10))).ok();
 
     rdp_log!(
         "[RDP] Ready! Desktop {}x{}",

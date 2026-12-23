@@ -390,7 +390,10 @@
       disposed = true;
       const s = ws;
       ws = null;
-      s?.close();
+      // 맺는 중에 닫으면 WebKit(macOS)이 로컬 연결을 놓지 않아, Rust가 탭이 닫힌 줄 모르고 RDP 접속을 계속 붙든다
+      // → 맺어진 뒤에 닫는다
+      if (s?.readyState === WebSocket.CONNECTING) s.onopen = () => s.close();
+      else s?.close();
     };
   });
 
