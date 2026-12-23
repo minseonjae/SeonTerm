@@ -52,7 +52,8 @@
               class="icon-btn"
               class:bc-on={!tab.excluded}
               title={tab.excluded ? t('term.include') : t('term.exclude')}
-              onclick={() => (tab.excluded = !tab.excluded)}
+              onpointerdown={(e) => e.stopPropagation()}
+              onclick={() => app.toggleExcluded(tab)}
             >
               <i class="ti {tab.excluded ? 'ti-broadcast-off' : 'ti-broadcast'}"></i>
             </button>

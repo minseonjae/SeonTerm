@@ -10,7 +10,7 @@
   import { resolveTheme, TERMINAL_THEMES } from '../../lib/theme';
   import { IS_MAC } from '../../lib/shortcuts';
   import type { UnlistenFn } from '@tauri-apps/api/event';
-  import { app } from '../../lib/state.svelte';
+  import { app, LINE_END, MOUSE_REPORT, TEXT_INPUT, typedLength, type CursorState } from '../../lib/state.svelte';
   import { canTakeFocus } from '../Modal.svelte';
   import { t } from '../../lib/i18n';
   import * as api from '../../lib/api';
@@ -49,6 +49,25 @@
   let connNo = 0;
   /** 서버가 비밀번호를 바꾸라고 했는가 (만료된 계정은 로그인한 뒤 셸 대신 새 비밀번호를 묻는다) */
   let mustChange = false;
+  /** 지금 묻고 있는 줄과, 답(Enter)을 보냈는지. 그 뒤에 무엇이 찍혀도(친 글자, '*') 줄이 바뀔 때까지는 같은 질문이다 */
+  let question: { line: string; answered: boolean } | null = null;
+  /** 이미 셸 안인가 ("Last login"이 나왔거나, 로그인 질문이 아닌 줄에서 Enter를 침). 여기서 묻는 것은 sudo 등 이 탭만의 것이다 */
+  let inShell = false;
+  /** 이번 접속에서 "Last login"이 나왔는가 */
+  let lastLogin = false;
+  /** "Last login" 뒤에 묻는 키 암호·인증 코드에 답했다. 그다음에 무언가 나오면 로그인이 끝났는지 다시 본다 (비밀번호는 틀리면 다시 묻기까지 오래 걸려 프롬프트를 기다린다) */
+  let recheck = false;
+  /** 줄을 치기 시작할 때 커서 앞에 있던 글자(프롬프트). 최근 것 몇 개. 대체 화면(tmux, vim)의 것은 따로 둔다 */
+  let starts: { normal: string[]; alternate: string[] } = { normal: [], alternate: [] };
+  /** 치는 줄. open: 치기 시작했고 아직 Enter를 치지 않았는가. len: 남은 글자 수(0이면 다시 빈 줄, 모르면 Infinity), text: 친 글자
+   *  from: 치기 시작한 때의 상태, prompt: 그때 커서 앞에 있던 글자, feeds: 그때의 줄바꿈 횟수 */
+  let line = { open: false, len: 0, text: '', from: 'wait' as CursorState, prompt: '', feeds: 0 };
+  /** 마지막으로 Enter(또는 Ctrl+C)를 친 때와 그때의 화면. 서버가 멀면 그 뒤로도 잠시 화면이 그대로다 */
+  let sent = { at: 0, row: 0, feeds: 0, text: '' };
+  /** 화면에서 줄이 바뀐 횟수 */
+  let feeds = 0;
+  /** 마지막으로 키를 치거나 출력을 받은 때 */
+  let activeAt = 0;
   let unlisten: UnlistenFn[] = [];
   let disposed = false;
   const decoder = new TextDecoder();
@@ -152,6 +171,7 @@
   // ── 출력 ──────────────────────────────────────────
   function onOutput(bytes: Uint8Array) {
     if (disposed) return;
+    activeAt = Date.now();
     const text = decoder.decode(bytes, { stream: true });
     term.write(app.settings.highlight_keywords ? highlight(text) : text);
     // 아래는 로그인 단계에서만 필요하다 (비밀번호 자동 입력, 로그인 완료 판정).
@@ -170,16 +190,19 @@
     const lines = raw.split(/\r?\n/);
     if (lines.length > 1) {
       typing = null; // 앞에서 친 글자는 지난 줄의 것이다
+      if (question?.answered && !/password|암호|비밀/i.test(question.line)) recheck = lastLogin;
+      question = null;
       lineNo++;
     }
     tailRaw = lines[lines.length - 1].slice(-1024);
     tailLine = tailRaw.replace(ESCAPES, '');
     const loggedIn = /Last login:/.test(raw);
-    if (loggedIn) passwordSent = true; // 이 뒤에 나오는 "Password:"는 로그인 질문이 아니다 (프로필에서 실행한 su 등)
+    if (loggedIn) passwordSent = inShell = true; // 이 뒤에 나오는 "Password:"는 로그인 질문이 아니다 (프로필에서 실행한 su 등)
     // 저장된 비밀번호는 로그인 단계의 대상 서버 프롬프트에 한 번만 자동 입력
     // (다른 계정으로 접속했거나 로그인이 끝난 뒤에는 보내지 않음)
     const pw = user === tab.session?.username ? tab.session?.password : '';
-    if (pw && !passwordSent && isLoginPrompt()) {
+    const autoAnswer = pw && !passwordSent && isLoginPrompt();
+    if (autoAnswer) {
       passwordSent = true;
       api.writePty(id, pw + '\r').catch(() => {});
     }
@@ -192,9 +215,14 @@
     // 대체 화면(tmux, vim 등)은 로그인한 뒤에만 켜진다 (ssh는 배너와 질문에 든 제어 문자를 글자로 바꿔 찍는다)
     if (/\x1b\[\?(?:1049|1047|47)h/.test(raw)) enableLog();
     if (loggedIn) {
+      lastLogin = true;
       api.enableLogWriting(id).catch(() => {});
-      // 비밀번호가 만료된 계정은 바로 이어서 새 비밀번호를 묻는다 → 잠시 기다려 보고, 묻는 중이면 로그인 전으로 둔다
-      settle(300, () => !mustChange && !/(?:password|암호|비밀 ?번호)[^:]*:\s*$/i.test(tailLine));
+    }
+    // 비밀번호가 만료된 계정은 바로 이어서 새 비밀번호를 묻는다 → 잠시 기다려 보고, 묻는 중이면 로그인 전으로 둔다.
+    // 셸 시작 스크립트가 키 암호 등을 물었으면, 답한 뒤에 무언가 나왔을 때 다시 본다
+    if (loggedIn || (recheck && tailLine.trim())) {
+      recheck = false;
+      settle(300, () => !mustChange && !SECRET.test(tailLine));
     }
     // 내가 친 글자가 찍힌 것이 아니라 서버가 보낸 것일 때만 프롬프트로 본다
     const echo = typing !== null && bare(typing.text).includes(bare(text));
@@ -206,11 +234,19 @@
       // 잠시 기다려도 서버가 더 보낸 것이 없을 때만 프롬프트로 본다 (그사이 친 글자나 미리 친 글자가 뒤에 찍힌 것은 괜찮다)
       const at = lineNo;
       const prompt = tailLine;
+      starts.normal = [prompt];
       // 뒤에 로그인 질문이 이어졌으면 프롬프트가 아니라 줄바꿈 없이 끝난 배너였다 (ssh는 질문 앞에 '\r'을 보낸다)
       const asks = (line: string) => LOGIN_QUESTION.test((line.startsWith(prompt) ? line.slice(prompt.length) : line).split('\r').pop()!);
       const typed = () => (early || typing?.before === prompt) && !asks(tailLine) && !(typing && asks(typing.before));
       settle(150, () => lineNo === at && (tailLine === prompt || typed()));
     }
+    // 무엇을 묻는지 알린다: 동시 입력은 같은 것을 묻는 탭끼리 함께 친다
+    if (logEnabled) return;
+    const what = questionKind(tailLine);
+    if (question && tailLine.startsWith(question.line) && (!what || typing || question.answered)) return;
+    question = what ? { line: tailLine, answered: !!autoAnswer } : null;
+    if (what) line.open = false; // 질문이 나오면 ssh가 그 전에 친 글자를 버린다
+    if (what || tab.asking) app.setAsking(id, !what || autoAnswer ? '' : inShell ? `${what} ${id}` : what);
   }
 
   /** ms 뒤에도 같은 접속이고 ok이면 로그인이 끝난 것으로 본다 */
@@ -226,6 +262,35 @@
    *  "new password>"는 MikroTik이 첫 로그인 때 새 비밀번호를 묻는 말이다 */
   const LOGIN_QUESTION =
     /(?:password|passphrase|passcode|code|otp|token|pin|factor\b|yubikey|암호|비밀 ?번호)[^:]*:\s*$|password\s*>\s*$|^\s*(?:login|user ?name|user)\s*:\s*$|enter (?:passphrase|pin) for .*:\s*$|\(yes\/no[^)]*\)\s*[?:]\s*$|please type 'yes'[^:]*:\s*$|^\s*\([^\s()]+@[^\s()]+\) /i;
+  /** 셸 안에서 비밀번호·키 암호·인증 코드를 묻는 줄 (sudo, ssh-add, 만료된 비밀번호 바꾸기 등).
+   *  "Password for 'https://…': "처럼 따옴표로 묶은 이름에는 ':'이 들어 있을 수 있다.
+   *  그냥 "code"는 아니다 (openssl의 "Country Name (2 letter code) []:" 등) */
+  const SECRET =
+    /(?:password|pass ?phrase|passcode|암호|비밀 ?번호|패스워드)(?: for (?:key )?'[^']*')?[^:]*:\s*$|\b(?:(?:verification|authenticat\w+|one[- ]?time|security|login|access|[2m]fa) code|otp|token|pin)\b(?: for \S+| \([^)]*\))?[^:()[\]]*:\s*$/i;
+
+  /** 무엇을 묻는 줄인지. 묻는 줄이 아니면 빈 문자열.
+   *  로그인 비밀번호와 ID는 서버마다 말이 조금씩 달라도 같은 것으로 보고, 그 밖의 것(인증 코드, 키 암호, 새 비밀번호 등)은 말이 같을 때만 같은 것으로 본다 */
+  function questionKind(line: string): string {
+    let q = line.split('\r').pop()!; // ssh는 질문 앞에 '\r'을 보낸다 (줄바꿈 없이 끝난 배너 뒤에 이어질 때)
+    const target = tab.session?.host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+    const who = q.match(/^\s*\(([^\s()]+)@([^\s()]+)\) (.*)$/); // ssh가 서버의 질문 앞에 붙이는 "(사용자@호스트) "
+    if (who) q = who[3];
+    if (!LOGIN_QUESTION.test(q) && !(inShell && SECRET.test(q))) {
+      // 모르는 말이면 이 세션의 이름이 붙은 것만 질문으로 본다. 다른 이름이면 "(web@prod) ~ ❯ " 같은 셸 프롬프트일 수 있다
+      return who && who[1] === user && who[2].toLowerCase() === target ? q.trim().toLowerCase() : '';
+    }
+    if (/\(yes\/no|'yes'/i.test(q)) return 'yes/no';
+    // 점프 서버를 거칠 때는, 점프 서버가 묻는 비밀번호와 대상 서버가 묻는 비밀번호가 다르다
+    const name = who ?? q.match(/([^\s@]+)@([^\s']+)'s /);
+    const via = tab.session?.jump_host?.trim() && name && name[2].toLowerCase() !== target ? ` ${name[1]}@${name[2]}` : '';
+    const text = q.replace(/^.*[^\s@]+@[^\s']+'s /, '').replace(/[\s:>]+$/, '').trim().toLowerCase();
+    if (/^(?:login|user ?name|user)$/.test(text)) return 'id';
+    // 비밀번호라는 말이 있어도 로그인 비밀번호가 아닌 것: 새 비밀번호, 일회용 비밀번호, "Change now? [Y/N]" 등
+    const other = /[?/]|\b(?:passphrase|pin|one[- ]?time|otp|token|code|new|again|retype|repeat|confirm|verify|current|old)\b|새|다시|현재|이전|확인|일회용/;
+    // "Password for 사용자@호스트:"처럼 뒤에 이름이 붙기도 한다
+    return /password|암호|비밀 ?번호/.test(text) && !other.test(text.replace(/ for \S+$/, '')) ? 'password' + via : text;
+  }
+
   /** 셸 프롬프트 모양: $ # > % 한두 개로 끝난 줄 ("####" 같은 테두리는 아님) */
   const PROMPT_END = /(?:^|[^$#>%])[$#>%]{1,2}[ \t]{0,2}$/;
   /** 이스케이프 시퀀스: 색·커서(CSI), 창 제목 등 문자열(OSC·DCS…), 문자 집합, 그 밖의 두 글자짜리(ESC = 등) */
@@ -235,6 +300,95 @@
   /** 터미널(xterm.js)이 서버의 물음(단말 종류·커서 위치·색 등)에 스스로 보낸 답. 내가 친 글자가 아니다.
    *  ESC[1;2R ~ ESC[1;16R은 Shift·Ctrl 등과 함께 누른 F3과 모양이 같으므로 친 것으로 본다 */
   const TERM_REPLY = /^\x1b(?:\[(?!1;(?:[2-9]|1[0-6])R)[?>=]?[\d;]*(?:[cnRtIO]|\$y)|[\]P].)/;
+
+  // ── 커서가 있는 줄 (동시 입력이 치던 줄이 남았는지 볼 때 쓴다) ──
+  /** 커서 앞의 글자. 칸이 좁아 여러 줄로 이어진 것도 합친다 (줄바꿈 없는 긴 출력 뒤일 수 있어 몇 줄까지만) */
+  function cursorText(): string {
+    const b = term.buffer.active;
+    let y = b.baseY + b.cursorY;
+    let s = b.getLine(y)?.translateToString(false, 0, b.cursorX) ?? '';
+    for (let n = 0; n < 50 && y > 0 && b.getLine(y)?.isWrapped; n++) s = (b.getLine(--y)?.translateToString(false) ?? '') + s;
+    return s;
+  }
+
+  /** 명령이 아직 이어지는 줄의 프롬프트: bash "> ", zsh "for> "·"heredoc> ", PowerShell ">> " */
+  const MORE_PROMPT =
+    /^(?:[a-z]+ )*(?:[db]?quote|for|while|until|if|then|else|case|do|function|heredoc\w*|cmdsubst|pipe|cmdand|cmdor|subsh|array)?>{1,2} $/;
+  /** 이어지는 줄: mysql "    -> ", sqlite "   ...> ", python "... ", psql "db-# " */
+  const MORE_SQL = /^\s*(?:->|['"`]>|\/\*>|\.\.\.>?) $|^\w+[-('"*$][>#] $/;
+  /** 예/아니요 등을 묻는 줄: "계속할까요? ", "[Y/n] " */
+  const YES_NO = /\?\s*$|[[(]\s*y(?:es)?\s*\/\s*n[^\])]*[\])]\s*[:?]?\s*$/i;
+
+  /** 쪽 넘김 화면의 맨 아랫줄: less ":"·"(END)"·"lines 1-23", more와 네트워크 장비 "--More--", man */
+  const PAGER = /^\s*(?::|\(END\))\s*$|--\s*more\s*--|\blines? \d+(?:-\d+)?|\(press h for help/i;
+
+  const cursorRow = () => term.buffer.active.baseY + term.buffer.active.cursorY;
+
+  /** settled: 미리 친 글자가 곧 찍힐 수 있다는 것까지는 따지지 않는다 */
+  function cursorState(settled = false): CursorState {
+    const b = term.buffer.active;
+    const alt = b.type === 'alternate';
+    const text = cursorText();
+    const now = Date.now();
+    // Enter를 친 줄에 아직 그대로 있는가
+    const same = sent.text.trim() && text.startsWith(sent.text) && sent.feeds === feeds && sent.row === cursorRow();
+    if (!text.trim() || (same && now - sent.at < 1000)) return 'wait';
+    const known = alt ? [...starts.alternate, ...starts.normal] : starts.normal;
+    // 빈 프롬프트에서 치기 시작한 그 줄에 아직 있는가 (Tab 목록 등이 나와 아래에 다시 그려도 같은 프롬프트로 시작한다).
+    // 그러면 무엇이 보이든 치거나 이력에서 불러온 명령이고, 질문이 나올 수 없다
+    const mine = line.open && line.from === 'empty' && (line.feeds === feeds || (line.prompt.trim() !== '' && text.startsWith(line.prompt)));
+    // 다만 1초가 지나도 빈 프롬프트 그대로면 친 글자는 이미 쓰인 것이다 (프롬프트처럼 보이는 화면에서 친 q 등)
+    if (mine && line.len < Infinity && !(known.includes(text) && now - activeAt >= 1000)) return 'busy';
+    if (PAGER.test(text)) return 'busy';
+    const after = b.getLine(cursorRow())?.getCell(b.cursorX)?.getChars().trim(); // 치던 줄에서 커서만 앞으로 옮겼거나 vim 등
+    // 명령이 실행되는 동안 미리 친 글자는 프롬프트가 나온 뒤에 셸이 다시 찍는다. 막 나왔으면 잠시 기다려 본다
+    const ahead = line.open && line.from === 'wait' && now - activeAt < 200;
+    const empty = after ? 'busy' : ahead && !settled ? 'wait' : 'empty';
+    if (known.includes(text)) return empty;
+    // 친 글자가 커서 앞에 보이면 치던 명령이다. Ctrl+R의 검색 줄도
+    const typed = line.text.trim().slice(-3);
+    if (mine || (line.open && typed && text.trimEnd().endsWith(typed)) || /i-search\b/.test(text)) return 'busy';
+    if (secretText(text) && !(alt && after)) return 'secret';
+    if (MORE_PROMPT.test(text) || MORE_SQL.test(text) || YES_NO.test(text)) return 'asks';
+    if (after) return 'busy';
+    // 아는 프롬프트가 없으면, 로그인하고 아직 아무것도 치지 않았을 때만 비어 있다
+    if (!known.length) return line.open ? 'busy' : 'empty';
+    // 처음 보는 프롬프트: 아는 프롬프트에 무언가 붙었거나(git 표시 등), 모양이 프롬프트다(폴더나 시각이 바뀜).
+    // 대체 화면(tmux, vim)에서는 아는 프롬프트와 닮았을 때만 (맨 앞의 이름과 끝 글자가 같음)
+    const parts = (s: string) => s.match(/^([^:/~\s]+).*?(\S)\s*$/)?.slice(1).join();
+    if (known.some((p) => (/\S.*\S|[$#>%]|[^\x00-\x7f]/.test(p) && text.startsWith(p)) || (alt && parts(p) === parts(text)))) return empty;
+    if (!alt && /^[^$#>%]*[$#>%]{1,2}[ \t]{0,2}$/.test(text)) return empty;
+    return /:\s*$/.test(text) ? 'asks' : 'busy';
+  }
+
+  /** 커서 앞의 글자가 비밀번호 등을 묻는 말이면 그 말, 아니면 빈 문자열. 비밀번호를 치면 '*'를 찍는 sudo도 있어 '*'는 뗀다.
+   *  대체 화면에서는 vim으로 연 설정 파일의 "  password: "일 수 있어, 들여 썼거나 "이름:" 꼴이거나 설명 줄이면 뺀다 (tmux는 칸을 '│'로 나눈다) */
+  function secretText(text = cursorText()): string {
+    let ask = text.replace(/[*•●]+$/, '');
+    if (term.buffer.active.type === 'alternate') {
+      ask = ask.split('│').pop()!;
+      if (/^\s|^["'#;/]|^[a-z][\w.-]*\s*:/.test(ask)) return '';
+    }
+    // 내가 친 "password:"는 묻는 말이 아니다
+    return SECRET.test(ask) && !(line.open && line.text.includes(ask.trimEnd().slice(-8))) ? ask : '';
+  }
+
+  /** 셸 안에서 무엇을 묻는지. 함께 실행한 명령이라도 서버마다 다른 것을 물을 수 있다 (sudo 비밀번호와 새 비밀번호 등).
+   *  같은 것을 묻는 말도 서버마다 조금씩 다르므로("New password:", "Enter new UNIX password:") 뜻으로 나눈다 */
+  function secretKind(): string {
+    const ask = secretText().toLowerCase();
+    const has = (re: RegExp, name: string) => (re.test(ask) ? name : '');
+    const what =
+      has(/pass ?phrase/, 'passphrase') ||
+      (!/one[- ]?time|일회용/.test(ask) && has(/password|암호|비밀 ?번호|패스워드/, 'password')) ||
+      ask.replace(/ for .*$|[\s:]+$/g, '');
+    return (
+      has(/\S+@\S+'s |\(\S+@\S+\) /, 'ssh ') +
+      has(/again|retype|re-?enter|repeat|confirm|verify|다시|재입력|확인/, 'again ') +
+      (has(/\bnew\b|새/, 'new ') || has(/\b(?:current|old)\b|현재|이전/, 'current ')) +
+      what
+    );
+  }
 
   /** 지금 줄에서 누른 Enter가 셸에 친 것일 수 있는가: 빈 줄(접속을 기다리는 중)이나 로그인 질문에 답한 것이면 아니다 */
   function maybeShellLine(): boolean {
@@ -267,7 +421,7 @@
 
   // ── 입력 (동시 입력이면 다른 탭에서도 이 함수가 호출됨) ──
   function handleInput(data: string, fromSelf: boolean) {
-    // 동시 입력은 "연결됨" 탭끼리만 오간다(state.sendInput). 끊김 상태는 한 번 더 막아 둔다
+    // 동시 입력은 같은 처지인 탭끼리만 오간다(state.sendInput). 끊김 상태는 한 번 더 막아 둔다
     // (동시 붙여넣기 pasteTo가 고른 뒤 끊긴 탭에 Enter가 들어가 전부 재연결되는 일 방지)
     if (mode === 'ended' && !fromSelf) return;
     // 다른 탭에서 온 붙여넣기는 붙여넣기 표시(ESC[200~ … ESC[201~)를 뗀다.
@@ -298,7 +452,7 @@
       if (data === '\r') {
         term.write('\r\n');
         if (loginBuf.trim()) startSsh(loginBuf.trim());
-        else term.write(t('term.loginAs'));
+        else askId();
         loginBuf = '';
       } else if (data === '\x7f' || data === '\b') {
         if (loginBuf) {
@@ -320,14 +474,44 @@
       enterCount += n;
       // 셸에서 Enter를 두 번 쳤으면 로그인이 끝난 것으로 본다 (프롬프트 모양이 달라 못 알아본 경우 대비).
       // 비밀번호를 틀려 다시 입력하는 Enter까지 세면 로그인 전에 "연결됨"이 된다
-      if (maybeShellLine()) shellEnters += n;
+      if (maybeShellLine()) {
+        shellEnters += n;
+        inShell = true;
+      }
       typing = null;
       typedAhead = false;
+      if (question) question.answered = true;
+      if (tab.asking) app.setAsking(id, '');
       if (shellEnters >= 2) enableLog();
     } else if (tab.kind === 'ssh' && !logEnabled && !TERM_REPLY.test(data)) {
+      if (question && /[\x03\x04]/.test(data)) question.answered = true; // Ctrl+C, Ctrl+D로 건너뜀
       typing ??= { before: tailLine, text: '' };
       typing.text = (typing.text + data).slice(-1024);
       typedAhead = true;
+    }
+    const loggedIn = logEnabled || tab.kind === 'local';
+    const text = cursorText();
+    if (LINE_END.test(data)) {
+      line.open = false;
+      sent = { at: Date.now(), row: cursorRow(), feeds, text };
+    } else if (!MOUSE_REPORT.test(data) && !TERM_REPLY.test(data)) {
+      // 글자가 아닌 키(방향키 등)는 프롬프트가 떠 있을 때만 줄을 시작한 것으로 본다
+      const isText = TEXT_INPUT.test(data);
+      const state = cursorState(true);
+      // 빈 프롬프트로 돌아왔으면 새 줄이다 (less를 q로 끝낸 뒤 등)
+      if ((!line.open || state === 'empty') && (isText || (loggedIn && text.trim()))) {
+        // 프롬프트를 적어 둔다. 로그인 직후에는 아직 "연결됨"이 되기 전에 떠 있을 수 있다
+        if (/empty|busy/.test(state) && (loggedIn || !questionKind(text))) {
+          const { type } = term.buffer.active;
+          starts[type] = [text, ...starts[type].filter((s) => s !== text)].slice(0, 4);
+        }
+        line = { open: true, len: 0, text: '', from: state, prompt: text, feeds };
+      }
+      line.len = typedLength(line.len, data);
+      if (line.len === 0) line.open = false;
+      if (/[\r\n]/.test(data)) line.from = 'wait'; // 여러 줄을 붙여넣으면 앞줄이 실행된다
+      activeAt = Date.now();
+      line.text = (isText ? line.text + data : /^[\x7f\b]$/.test(data) ? line.text.slice(0, -1) : line.text).slice(-200);
     }
     api.writePty(id, data).catch(() => {});
   }
@@ -378,13 +562,18 @@
       await api.checkTcp(host, port);
       if (disposed) return;
       mode = 'login';
-      term.write(t('term.loginAs'));
+      askId();
     } catch (e) {
       if (disposed) return;
       mode = 'ended';
       app.setStatus(id, 'error', String(e));
       term.write(`\x1b[31m${t('term.unreachable', { target })}: ${e}\x1b[0m\r\n${t('term.disconnected')}\r\n`);
     }
+  }
+
+  function askId() {
+    term.write(t('term.loginAs'));
+    app.setAsking(id, 'id');
   }
 
   async function startSsh(username: string) {
@@ -401,6 +590,12 @@
     typing = null;
     typedAhead = false;
     mustChange = false;
+    question = null;
+    inShell = false;
+    lastLogin = false;
+    recheck = false;
+    starts = { normal: [], alternate: [] };
+    line.open = false;
     connNo++;
     app.setStatus(id, 'connecting');
     // '-'로 시작하는 값은 ssh가 옵션(-oProxyCommand=… 등)으로 읽어 로컬 명령이 실행될 수 있으므로 거부한다.
@@ -571,7 +766,8 @@
     // 터미널이 스스로 보내는 답은 물어본 서버에만 보낸다 (동시 입력으로 퍼지면 다른 탭의 명령 줄에 글자로 찍힌다)
     term.onData((d) => (TERM_REPLY.test(d) ? handleInput(d, true) : app.sendInput(id, d.normalize('NFC'))));
     term.onResize(({ rows, cols }) => api.resizePty(id, rows, cols).catch(() => {}));
-    app.registerInput(id, handleInput);
+    term.onLineFeed(() => feeds++);
+    app.registerInput(id, handleInput, { text: cursorText, state: () => cursorState(), secret: secretKind });
     app.registerFocus(id, () => term.focus());
 
     const ro = new ResizeObserver(() => refit());
@@ -658,7 +854,7 @@
       if (disposed) return;
       refit();
       term.refresh(0, term.rows - 1);
-      if (active && !findOpen) term.focus();
+      if (active && (!findOpen || document.activeElement !== findInput)) term.focus();
     });
   });
 </script>

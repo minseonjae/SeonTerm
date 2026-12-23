@@ -9,8 +9,8 @@
 
   const terms = app.terminalTabs.filter((x) => x.status === 'connected');
   let text = $state('');
-  // 기본 대상: 지금 동시 입력을 받는 탭 (칸에서 뺐거나 분할 화면에서 뺀 탭은 체크 해제)
-  let checked = $state<Record<string, boolean>>(Object.fromEntries(terms.map((x) => [x.id, app.receivesBroadcast(x)])));
+  // 기본 대상: 동시 입력에 들어 있는 탭 (칸에서 뺐거나 분할 화면에서 뺀 탭은 체크 해제)
+  let checked = $state<Record<string, boolean>>(Object.fromEntries(terms.map((x) => [x.id, app.inBroadcast(x)])));
   let pressEnter = $state(false);
   let error = $state('');
 

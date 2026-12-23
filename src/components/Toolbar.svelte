@@ -39,10 +39,10 @@
       items: [
         ...app.splitPool.map((tab) => ({
           label: tab.title,
-          // 뺀 탭이라도 지금 보고 있으면 화면에 있으므로 체크로 보인다
-          icon: hidden.includes(tab.id) && tab.id !== app.activeId ? 'ti-square' : 'ti-square-check',
+          // 뺀 탭이라도 지금 화면에 있으면 체크로 보인다 (보고 있는 탭 등)
+          icon: hidden.includes(tab.id) && !app.visibleIds.includes(tab.id) ? 'ti-square' : 'ti-square-check',
           action: () => {
-            if (hidden.includes(tab.id) && tab.id !== app.activeId) {
+            if (hidden.includes(tab.id) && !app.visibleIds.includes(tab.id)) {
               app.splitHidden = hidden.filter((id) => id !== tab.id);
             } else {
               // 보고 있는 탭을 빼면 남은 탭 중 첫 번째로 옮겨 간다 (남는 탭이 없으면 뺄 수 없음)
@@ -52,7 +52,7 @@
                 openSplitTabsMenu(x, y);
                 return;
               }
-              if (!hidden.includes(tab.id)) app.splitHidden = [...hidden, tab.id];
+              app.splitHidden = [...hidden.filter((id) => id !== tab.id), tab.id];
               if (app.activeId === tab.id) app.activeId = next.id;
             }
             // 단일 화면이었다면 고른 탭이 보이게 격자로 나눈다

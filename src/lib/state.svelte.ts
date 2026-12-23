@@ -1,4 +1,5 @@
 // 앱 전체 상태 (Svelte 5 runes). 컴포넌트는 `app`을 import해서 읽고 메서드로 바꾼다.
+import { SvelteMap } from 'svelte/reactivity';
 import { open as openFile, save as saveFile } from '@tauri-apps/plugin-dialog';
 import * as api from './api';
 import { t } from './i18n';
@@ -60,6 +61,33 @@ interface AskState {
 /** fromSelf: 이 탭에서 직접 친 입력인지 (false면 동시입력으로 다른 탭에서 온 것) */
 type InputHandler = (data: string, fromSelf: boolean) => void;
 
+/** 로그인한 터미널에서 커서가 있는 줄의 상태:
+ *  empty 빈 프롬프트 · wait 프롬프트를 기다리는 중(명령이 실행 중이거나, Enter를 쳤는데 서버가 멀어 화면이 아직 그대로)
+ *  secret sudo 등이 비밀번호를 물음 · asks 답이나 이어지는 줄을 기다림("[Y/n] ", "> ") · busy 그 밖(치던 글자가 있거나 프로그램을 쓰는 중) */
+export type CursorState = 'empty' | 'wait' | 'secret' | 'asks' | 'busy';
+interface CursorLine {
+  /** 커서 앞의 글자 */
+  text: () => string;
+  state: () => CursorState;
+  /** 무엇을 묻는지 ('password', 'new password' 등). state가 secret일 때만 쓴다 */
+  secret: () => string;
+}
+
+/** 마우스를 쓰는 화면(tmux, htop 등)에서 누르거나 휠을 굴린 것. 친 글자가 아니다 */
+export const MOUSE_REPORT = /^\x1b\[</;
+/** 글자로 시작하는 입력 (Enter·방향키·Ctrl 조합 등이 아님). 붙여넣은 것은 맨 앞에 표시(ESC[200~)나 줄바꿈이 있을 수 있다 */
+export const TEXT_INPUT = /^(?:\x1b\[200~)?[\r\t]*[^\x00-\x1f\x7f]/;
+/** 지난 명령을 불러오는 키: 위·아래 화살표, Ctrl+P·N·R */
+const HISTORY_KEY = /^(?:\x1b[[O][AB]|[\x10\x0e\x12])$/;
+/** 줄을 끝내는 키: Enter, Ctrl+J, Ctrl+C */
+export const LINE_END = /[\r\n\x03]$/;
+const ERASE = /^[\x7f\b]$/;
+/** 치던 줄에 남은 글자 수. 지난 명령을 불러오거나 자동 완성을 한 뒤에는 알 수 없으므로 Infinity */
+export function typedLength(len: number, data: string): number {
+  if (ERASE.test(data)) return Math.max(0, len - 1);
+  return TEXT_INPUT.test(data) ? len + data.length : Infinity;
+}
+
 /** localStorage 래퍼 (막혀 있어도 앱이 멈추지 않게) */
 export const localStore = {
   get(key: string): string | null {
@@ -106,10 +134,34 @@ class AppStore {
   settings = $state<AppSettings>({ ...DEFAULT_SETTINGS });
 
   tabs = $state<Tab[]>([]);
-  activeId = $state<string | null>(null);
+  private active = $state<string | null>(null);
+  /** 사용자가 직접 누른(고른) 탭. 비밀번호를 묻는 탭이 있는데도 로그인한 탭을 눌렀으면, 동시 입력은 로그인한 탭들에 친다 */
+  private picked = $state<string | null>(null);
+  /** 탭을 누른 뒤에 새로 묻기 시작한 탭이 있는가 */
+  private askedAfterPick = $state(false);
+  /** 보고 있는 탭. 여기에 바로 넣는 것은 앱이 옮긴 것이고, 사용자가 누른 것은 activate()로 넣는다 */
+  get activeId(): string | null {
+    return this.active;
+  }
+  set activeId(id: string | null) {
+    this.active = id;
+    this.picked = this.peek = null;
+    this.leaveExcluded();
+  }
   layout = $state<Layout>('single');
+  private hidden = $state<string[]>([]);
+  /** 뺀 탭이지만 보고 있던 것이라, 앱이 포커스를 다른 탭으로 옮긴 뒤에도 사용자가 다른 탭을 누를 때까지 보여 두는 탭 */
+  private peek = $state<string | null>(null);
   /** 분할 화면에서 뺀 탭 (분할 버튼 오른쪽 클릭으로 고름). 뺀 탭을 탭 줄에서 고르면 다시 보이게 된다 */
-  splitHidden = $state<string[]>([]);
+  get splitHidden(): string[] {
+    return this.hidden;
+  }
+  set splitHidden(ids: string[]) {
+    const back = this.tabs.filter((t) => this.hidden.includes(t.id) && !ids.includes(t.id));
+    this.hidden = ids;
+    this.peek = null;
+    for (const t of back) this.rejoin(t);
+  }
   broadcast = $state(false);
   /** 늘리면 지금 보고 있는 터미널이 키보드 포커스를 다시 가져간다 (도구 막대 버튼을 누른 뒤 등) */
   focusTick = $state(0);
@@ -122,21 +174,29 @@ class AppStore {
   monitor = $state<Record<string, MonitorData>>({});
 
   private inputHandlers = new Map<string, InputHandler>();
+  private cursorLines = new Map<string, CursorLine>();
 
   // 아래 값들은 $derived라서 탭·배치가 바뀔 때만 다시 계산한다 (탭마다 여러 번 읽힘)
   readonly activeTab: Tab | undefined = $derived(this.tabs.find((t) => t.id === this.activeId));
 
   readonly terminalTabs: Tab[] = $derived(this.tabs.filter((t) => t.kind === 'ssh' || t.kind === 'local'));
 
-  /** 이 탭이 지금 동시입력을 받는지 (빼지 않았고, 분할 화면에 보이고, 연결된 터미널) */
+  /** 동시 입력에 들어 있는 터미널인지 (칸에서 빼지 않았고, 분할 화면에 보임) */
+  inBroadcast(tab: Tab): boolean {
+    return this.broadcast && (tab.kind === 'ssh' || tab.kind === 'local') && !tab.excluded && this.visibleIds.includes(tab.id);
+  }
+
+  /** 지금 글자를 치면 받는 탭들. 시각과 화면에 따라서도 달라지므로 동시 입력을 켜 둔 동안 조금씩 다시 계산한다(tick) */
+  private readonly receivers: Set<string> = $derived.by(() => {
+    void this.tick;
+    const from = this.activeTab;
+    if (!from || !this.inBroadcast(from)) return new Set<string>();
+    return new Set(this.route(from, 'y').tabs.filter((t) => t.asking || t.status === 'connected').map((t) => t.id));
+  });
+
+  /** 지금 글자를 치면 이 탭에 들어가는지 (탭 줄의 동시 입력 표시) */
   receivesBroadcast(tab: Tab): boolean {
-    return (
-      this.broadcast &&
-      (tab.kind === 'ssh' || tab.kind === 'local') &&
-      !tab.excluded &&
-      tab.status === 'connected' &&
-      this.visibleIds.includes(tab.id)
-    );
+    return this.receivers.has(tab.id);
   }
 
   /** 분할 화면에 들어갈 수 있는 탭 (동시입력 중 터미널을 보고 있으면 터미널 탭만) */
@@ -158,7 +218,7 @@ class AppStore {
     const isTerm = active.kind === 'ssh' || active.kind === 'local';
     // 분할 화면에서 뺀 탭은 숨긴다 (보고 있는 탭은 항상 보임)
     if ((this.broadcast && isTerm) || (this.layout !== 'single' && !this.broadcast)) {
-      return this.splitPool.filter((t) => t.id === active.id || !this.splitHidden.includes(t.id)).map((t) => t.id);
+      return this.splitPool.filter((t) => t.id === active.id || t.id === this.peek || !this.splitHidden.includes(t.id)).map((t) => t.id);
     }
     return [active.id];
   });
@@ -171,11 +231,14 @@ class AppStore {
 
   toggleBroadcast() {
     this.broadcast = !this.broadcast;
+    this.picked = this.peek = null; // 켜기 전에 눌러 둔 탭은 받을 탭을 고른 것이 아니다
+    clearInterval(this.ticker);
+    if (this.broadcast) this.ticker = window.setInterval(() => this.tick++, 500);
     // 켤 때 터미널이 아닌 탭을 보고 있었다면 첫 터미널 탭으로 전환
     if (this.broadcast && this.activeTab && !this.terminalTabs.includes(this.activeTab)) {
       const first = this.terminalTabs[0];
       if (first) this.activeId = first.id;
-    }
+    } else this.leaveExcluded();
     // Windows(WebView2)는 누른 버튼에 포커스가 남아, 이어서 치는 키가 터미널 대신 버튼으로 간다
     // (스페이스·Enter는 동시입력을 다시 끔) → 터미널로 포커스를 돌려준다
     this.focusTick++;
@@ -425,7 +488,7 @@ class AppStore {
   /** 고른 터미널들에 같은 내용을 보낸다 (연결된 터미널만 받음) */
   pasteTo(tabIds: string[], text: string) {
     const data = text.replace(/\r?\n/g, '\r');
-    for (const id of tabIds) this.inputHandlers.get(id)?.(data, false);
+    this.deliver(this.tabs.filter((t) => tabIds.includes(t.id)), data);
   }
 
   async reloadSessions() {
@@ -467,6 +530,9 @@ class AppStore {
       shell,
       status: kind === 'local' ? 'connected' : 'connecting',
       excluded: false,
+      asking: '',
+      asked: false,
+      joinedNo: ++this.lineSeq,
     };
     this.tabs.push(tab);
     this.activeId = tab.id;
@@ -523,14 +589,50 @@ class AppStore {
 
   setStatus(tabId: string, status: Tab['status'], error?: string) {
     const tab = this.tabs.find((t) => t.id === tabId);
-    if (tab) {
-      tab.status = status;
-      tab.error = error;
+    if (!tab) return;
+    const before = tab.status;
+    tab.status = status;
+    tab.error = error;
+    tab.asking = '';
+    if (status === 'connected' || (status === 'connecting' && before !== 'connecting')) tab.asked = false;
+    if (status === 'connecting') {
+      for (const seen of [this.lines, this.commands, this.quit]) seen.delete(tabId);
     }
+    if (status === 'connected') this.quit.delete(tabId);
+    if (status === 'connected' && before !== status) tab.joinedNo = ++this.lineSeq;
+    // Ctrl+C로 그만둔 탭에는 비밀번호를 다시 치려는 것이 아니므로 기다리지 않는다
+    tab.endedAt = status === 'disconnected' || status === 'error' ? (this.quit.has(tabId) ? 1 : Date.now()) : undefined;
+    // 로그인됐거나 끊겼으면 누른 까닭이 끝났다. 다시 접속하는 동안과, 셸에서 친 Enter로 "연결됨"이 된 것(프롬프트를 못 알아본 장비)이면 그대로 둔다
+    if (before !== status && status !== 'connecting' && !(status === 'connected' && this.delivering)) this.unpick(tab);
   }
 
+  /** 터미널이 로그인하면서 무엇을 묻는지 알린다. 물을 때마다 부르고, 답했으면 빈 문자열 */
+  setAsking(tabId: string, what: string) {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    tab.asking = what;
+    tab.asked = true;
+    if (this.picked !== tabId) this.askedAfterPick ||= !!what && this.inBroadcast(tab);
+    else if (!what) this.unpick(tab); // 누른 탭의 질문에 답했다 → 누른 까닭이 끝났다
+    // 질문이 나오면 ssh가 그 전에 친 글자를 버린다. 다만 묻는 순간까지 치고 있었으면 이 칸에는 뒷부분만 들어가므로,
+    // 이어서 치는 동안은 치던 줄로 남겨 다른 탭에는 가지 않게 한다
+    const line = this.lines.get(tabId);
+    if (line && Date.now() - line.at < 1000) this.lines.set(tabId, { ...line, early: true });
+    else this.lines.delete(tabId);
+  }
+
+  /** 누른 까닭이 끝난 탭. 동시 입력에서 뺀 탭을 눌렀으면 거기서 따로 일하는 것이므로 그대로 둔다 */
+  private unpick(tab: Tab) {
+    if (this.picked === tab.id && !tab.excluded) this.picked = null;
+  }
+
+  /** 사용자가 탭을 누르거나 단축키로 골랐다 */
   activate(tabId: string) {
-    this.activeId = tabId;
+    this.active = tabId;
+    this.peek = null;
+    this.picked = tabId;
+    this.pickedNo = ++this.lineSeq;
+    this.askedAfterPick = false;
   }
 
   closeTab(tabId: string) {
@@ -574,16 +676,21 @@ class AppStore {
   cycleTab(dir: 1 | -1) {
     if (this.tabs.length < 2) return;
     const idx = this.tabs.findIndex((t) => t.id === this.activeId);
-    this.activeId = this.tabs[(idx + dir + this.tabs.length) % this.tabs.length].id;
+    this.activate(this.tabs[(idx + dir + this.tabs.length) % this.tabs.length].id);
   }
 
   // ── 터미널 입력 (동시 입력 지원) ───────────────
-  registerInput(tabId: string, handler: InputHandler) {
+  registerInput(tabId: string, handler: InputHandler, cursorLine: CursorLine) {
     this.inputHandlers.set(tabId, handler);
+    this.cursorLines.set(tabId, cursorLine);
   }
 
   unregisterInput(tabId: string) {
     this.inputHandlers.delete(tabId);
+    this.cursorLines.delete(tabId);
+    this.lines.delete(tabId);
+    this.commands.delete(tabId);
+    this.quit.delete(tabId);
   }
 
   // ── 키보드 포커스 되돌리기 (창의 다른 곳을 누른 뒤 친 글자를 지금 보는 탭으로) ──
@@ -603,20 +710,216 @@ class AppStore {
     return tab;
   }
 
-  /** 동시 입력은 "연결됨" 상태인 탭끼리만 주고받는다.
-   *  끊김·연결 확인·ID/비밀번호 입력(로그인 전) 중인 탭은 다른 탭 입력을 받지도, 자기 키를 퍼뜨리지도 않는다
-   *  (다시 연결하려고 누른 Enter가 다른 탭에서 실행되거나, 다른 탭 키가 비밀번호 칸에 들어가는 일 방지) */
-  sendInput(fromId: string, data: string) {
-    const from = this.tabs.find((t) => t.id === fromId);
-    if (this.broadcast && from && !from.excluded && from.status === 'connected') {
-      // 분할 화면에서 뺀(보이지 않는) 탭에는 보내지 않는다
-      const shown = new Set(this.visibleIds);
-      for (const t of this.terminalTabs) {
-        if (t.id === fromId || (!t.excluded && t.status === 'connected' && shown.has(t.id))) this.inputHandlers.get(t.id)?.(data, t.id === fromId);
-      }
-    } else {
-      this.inputHandlers.get(fromId)?.(data, true);
+  // ── 동시 입력 ──────────────────────────────────
+  // 처지가 같은 탭끼리만 주고받는다: 로그인 중이면 같은 것(ID·비밀번호·신원 확인 등)을 묻는 탭끼리, 로그인한 뒤에는 "연결됨" 탭끼리.
+  // 로그인한 탭들 중 일부만 sudo 비밀번호 등을 물으면 그 탭끼리. 그래서 비밀번호는 묻는 탭에 한 번에 들어가고, 셸에 찍히지 않는다.
+
+  /** 탭마다 치던 줄(아직 Enter를 치지 않은 줄). no: 치기 시작한 순서. 함께 치던 탭들은 번호가 같다. at: 마지막으로 친 시각
+   *  len: 남은 글자 수. 알 수 없으면 Infinity. early: 로그인 질문이 나오기 직전에 친 것
+   *  program: 셸의 빈 프롬프트가 아니라 vim·less·top 등을 쓰는 중에(또는 명령이 실행되는 동안) 치기 시작한 것
+   *  secret: 비밀번호를 치는 줄이면 무엇을 묻는지. 치는 동안 화면이 바뀌므로 줄을 시작할 때 정한다 */
+  private lines = new SvelteMap<string, { no: number; at: number; len: number; early?: boolean; program: boolean; secret: string }>();
+  private lineSeq = 0;
+  /** 탭마다 마지막으로 받은 명령의 번호(Enter를 친 때). 거기서 묻는 비밀번호는 함께 실행한 sudo 등이 묻는 것이다. 혼자 친 명령은 0 */
+  private commands = new Map<string, number>();
+  /** 탭을 누른 때의 번호 */
+  private pickedNo = 0;
+  /** 보고 있던 탭(from) 대신 다른 탭(to)으로 넘긴 줄. 키보드 포커스가 to로 옮겨 가기 전까지만 쓴다 */
+  private moved = { from: '', to: '' };
+  /** 로그인 질문에서 Ctrl+C·Ctrl+D를 친 탭 */
+  private quit = new Set<string>();
+  private typedAt = 0;
+  private delivering = false;
+  private tick = $state(0);
+  private ticker = 0;
+
+  private cursorState(tab: Tab): CursorState | undefined {
+    return tab.status === 'connected' ? this.cursorLines.get(tab.id)?.state() : undefined;
+  }
+
+  /** 로그인한 탭이 비밀번호를 묻고 있으면 무엇을 묻는지. 아니면 빈 문자열 */
+  private secretOf(tab: Tab): string {
+    return this.cursorState(tab) === 'secret' ? this.cursorLines.get(tab.id)!.secret() : '';
+  }
+
+  /** 이 탭에 치던 줄의 번호. 남은 것이 없으면 undefined
+   *  - 묻는 중: Enter를 칠 때까지. 질문이 나오기 직전에 치던 것은 1초 넘게 쉬면 끝난 것으로 본다
+   *  - 로그인한 뒤: 커서가 빈 프롬프트로 돌아오거나, sudo 등이 비밀번호를 물을 때까지 (물으면 그 전에 친 글자를 버린다)
+   *  - 접속 중이거나 끊김: 1초 넘게 쉬지 않고 치는 동안 */
+  private lineOf(tab: Tab): number | undefined {
+    const line = this.lines.get(tab.id);
+    if (!line) return undefined;
+    let open = Date.now() - line.at < 1000;
+    if (tab.asking) open ||= !line.early;
+    else if (tab.status === 'connected') {
+      const state = this.cursorState(tab);
+      open = state !== 'empty' && (state !== 'secret' || !!line.secret);
     }
+    return open ? line.no : undefined;
+  }
+
+  /** 누른 탭인데 이제 묻는 탭이 먼저인가: 누른 뒤에 새로 묻는 탭이 생겼고, 누른 탭은 빈 프롬프트에서 쉬고 있다 */
+  private pickExpired(tab: Tab): boolean {
+    return this.askedAfterPick && Date.now() - this.typedAt >= 1000 && this.cursorState(tab) === 'empty';
+  }
+
+  /** from을 보면서 글자(data)를 새로 치기 시작할 때 받을 탭. 묻는 탭이 있으면 그 탭이 먼저고, 없으면 from이다 */
+  private lead(from: Tab, data: string): Tab {
+    if (from.asking) return from;
+    const state = this.cursorState(from);
+    if (state === 'secret' || state === 'asks') return from; // 보고 있는 탭이 묻는 것의 답이나 명령의 다음 줄을 다른 서버로 보내지 않는다
+    const others = this.terminalTabs.filter((t) => t.id !== from.id && this.inBroadcast(t));
+    const picked = this.picked === from.id && !from.endedAt && !this.pickExpired(from);
+    // 함께 실행한 sudo 등이 다른 탭에서만 묻고 있다. 그 명령을 친 뒤에 이 탭을 눌렀으면 이 탭에 치려는 것이다
+    const after = picked ? this.pickedNo : 0;
+    const sudo = from.status !== 'connecting' && others.find((t) => (this.commands.get(t.id) ?? 0) > after && this.cursorState(t) === 'secret');
+    if (sudo) return sudo;
+    if (picked) return from;
+    // 접속 중인 탭이 알아보지 못한 말로 묻고 있을 수 있다 ("인증번호:" 등)
+    if (from.status === 'connecting' && /[:?]\s*$/.test(this.cursorLines.get(from.id)?.text() ?? '')) return from;
+
+    // 접속 중이거나, 끊긴 지 얼마 안 된 탭에서는 비밀번호를 치려던 것일 수 있다 (로그인하다 끊겼으면 더 오래)
+    const ended = Date.now() - (from.endedAt ?? 0);
+    const maybeSecret = from.status === 'connecting' || ended < (from.asked ? 10000 : 3000);
+    const asking = others.filter((t) => t.asking);
+    if (asking.length) {
+      const hidden = asking.filter((t) => t.asking !== 'id' && t.asking !== 'yes/no');
+      const passwords = hidden.filter((t) => t.asking === 'password');
+      // 비밀번호를 치려던 것일 수 있는데 비밀번호를 묻는 탭이 없으면 넘기지 않는다 (ID 칸 등에서는 화면에 찍힌다).
+      // 다만 y나 n으로 시작하면 신원 확인(yes/no)의 답으로 본다 (마지막에 연 탭이 아직 접속 중이어도 yes를 한 번만 치게)
+      if (maybeSecret && !hidden.some((t) => /pass|암호|비밀/.test(t.asking))) {
+        return (/^[yn]/i.test(data) && asking.find((t) => t.asking === 'yes/no')) || from;
+      }
+      const first = passwords.length ? passwords : hidden.length ? hidden : asking;
+      return first.find((t) => this.lineOf(t) === undefined) ?? first[0];
+    }
+    // 보고 있는 탭이 끊겨 있으면 로그인한 탭에 친다. 곧 비밀번호를 물을 탭이 있을 때도 잠시 동안은 넘기지 않는다
+    if (!from.endedAt || maybeSecret || (ended < 10000 && others.some((t) => t.status === 'connecting'))) return from;
+    return others.find((t) => t.status === 'connected') ?? from;
+  }
+
+  /** from을 보면서 치면 들어가는 곳: 대표 탭(to), 이어서 치는 줄의 번호(no), 함께 받는 탭들(tabs) */
+  private route(from: Tab, data: string) {
+    const isText = TEXT_INPUT.test(data);
+    const stop = /^[\x03\x1a\x1c]$/.test(data); // Ctrl+C, Ctrl+Z, Ctrl+\
+    let to = from;
+    const line = this.lineOf(from);
+    const typing = this.lines.get(from.id);
+    // 함께 치던 줄이 이 탭에서만 끝났다 (끊겼거나 비밀번호를 물음). 쉬지 않고 치는 중이면 나머지 탭에 마저 친다 (반쪽 명령이 남지 않게)
+    const cut = !stop && typing && (from.endedAt || (line === undefined && this.cursorState(from) === 'secret'));
+    const mates = cut ? this.terminalTabs.filter((t) => t.id !== from.id && !t.endedAt && this.inBroadcast(t) && this.lines.get(t.id)?.no === typing.no) : [];
+    const mate = mates.find((t) => this.lineOf(t) !== undefined);
+    if (mate && Date.now() - typing!.at < 500) to = mate;
+    else if (isText && (line === undefined || mates.length)) to = this.lead(from, data);
+    const no = to === from && mates.length ? undefined : this.lineOf(to);
+    const secret = no === undefined ? this.secretOf(to) : this.lines.get(to.id)!.secret;
+    const tabs = this.terminalTabs.filter((t) => {
+      if (t.id === to.id) return true;
+      if (!this.inBroadcast(t)) return false;
+      // 치는 도중에 묻기 시작했거나 로그인한 탭은 다음 줄부터 받는다 (비밀번호나 명령의 뒷부분만 들어가지 않게)
+      if (to.asking) return t.asking === to.asking && this.lineOf(t) === no;
+      if (to.status !== 'connected' || t.status !== 'connected') return false;
+      if (stop || (no !== undefined && this.lineOf(t) === no)) return true; // 멈추는 키는 무엇을 하던 중이든 모두 받는다
+      if (this.secretOf(t) !== secret) return false;
+      if (no === undefined) return true;
+      if (secret) return false;
+      // 함께 vim 등을 쓰는 중이면 도중에 다시 넣은 탭도 받는다 (":wq"나 "q"를 못 받고 남지 않게)
+      const inProgram = this.lines.get(to.id)!.program && this.commands.has(t.id) && this.cursorState(t) !== 'empty';
+      return inProgram || Math.max(t.joinedNo, to.joinedNo) < no;
+    });
+    return { to, no, tabs };
+  }
+
+  sendInput(fromId: string, data: string) {
+    let from = this.tabs.find((t) => t.id === fromId);
+    if (!from) return;
+    if (!this.broadcast || from.excluded) {
+      this.deliver([from], data, fromId, this.lineOf(from));
+      if (data.includes('\r')) this.commands.set(from.id, 0); // 혼자 친 명령이다
+      return;
+    }
+    const isText = TEXT_INPUT.test(data);
+    // 다른 탭으로 넘겼는데 키보드 포커스가 아직 따라가지 못했으면, 넘긴 탭에 친 것이다 (ESC로 시작하는 것은 휠일 수 있어 뺀다)
+    const { moved } = this;
+    if (fromId === moved.to) moved.from = '';
+    else if (fromId === moved.from && moved.to === this.activeId && this.lines.has(moved.to) && (isText || !data.startsWith('\x1b'))) {
+      from = this.activeTab ?? from;
+    }
+    if (this.picked === from.id && this.pickExpired(from)) this.picked = null;
+    const { to, no, tabs } = this.route(from, data);
+    // 끊긴 탭에 치는 동안에는 갓 끊긴 것과 같다 (치던 것의 뒷부분이 넘어가지 않게)
+    if (isText && to.id === from.id && from.endedAt) from.endedAt = Date.now();
+    if (to.id !== from.id) {
+      this.moved = { from: fromId, to: to.id };
+      const peek = this.hidden.includes(from.id) ? from.id : this.peek;
+      this.activeId = to.id; // 치는 곳이 보이게 포커스도 옮긴다
+      this.peek = peek;
+    }
+    this.deliver(tabs, data, fromId, no);
+    if (!MOUSE_REPORT.test(data)) this.typedAt = Date.now();
+  }
+
+  /** 탭들에 같은 입력을 넣는다. no: 이어서 치는 줄의 번호 (새 줄이면 없음) */
+  private deliver(tabs: Tab[], data: string, fromId?: string, no?: number) {
+    const typed = !MOUSE_REPORT.test(data);
+    if (typed && no === undefined) {
+      no = ++this.lineSeq;
+      // 줄을 시작할 때 받지 않은 탭은 도중에 끼지 않는다
+      for (const t of this.terminalTabs) if (!tabs.includes(t) && this.inBroadcast(t)) t.joinedNo = no;
+    }
+    const enter = ++this.lineSeq;
+    for (const t of tabs) {
+      if (typed) this.track(t, data, no!, enter);
+      this.delivering = true;
+      this.inputHandlers.get(t.id)?.(data, t.id === fromId);
+      this.delivering = false;
+    }
+  }
+
+  /** 이 탭에 치던 줄이 남았는지, 함께 받은 명령이 무엇인지 적어 둔다 */
+  private track(tab: Tab, data: string, no: number, enter: number) {
+    if (tab.asking && /^[\x03\x04]$/.test(data)) this.quit.add(tab.id);
+    const prev = this.lines.get(tab.id);
+    const line = prev?.no === no ? prev : undefined; // 이어서 치는 줄
+    const secret = line ? line.secret : this.secretOf(tab);
+    const shell = tab.status === 'connected' && !secret;
+    // 질문에 답한 것이 아니라 명령을 친 것이다 (여러 줄을 붙여넣으면 앞줄이 실행된다)
+    if (data.includes('\r') && !tab.asking && !secret) this.commands.set(tab.id, enter);
+    // 남은 글자 수. 셸에서는 빈 줄에서 시작했을 때만 안다. 모두 지웠으면(0) 치던 줄이 없는 것이다
+    const state = this.cursorState(tab);
+    const start = shell ? (state === 'empty' || state === 'wait' ? 0 : Infinity) : (prev?.len ?? 0);
+    const len = typedLength(line?.len ?? start, data);
+    const program = line ? line.program : shell && state !== 'empty';
+    const typing = TEXT_INPUT.test(data) || tab.asking || line || (shell && HISTORY_KEY.test(data));
+    if (LINE_END.test(data) || len === 0 || (!shell && data === '\x15')) this.lines.delete(tab.id);
+    else if (typing) this.lines.set(tab.id, { no, at: Date.now(), len, program, secret });
+    else if (this.lineOf(tab) === undefined) this.lines.delete(tab.id); // 지난 줄은 이미 끝났다
+  }
+
+  /** 칸의 동시 입력 단추: 이 탭을 빼거나 다시 넣는다 */
+  toggleExcluded(tab: Tab) {
+    tab.excluded = !tab.excluded;
+    if (this.picked === tab.id) this.picked = null; // 이 탭을 누른 까닭이 끝났다
+    if (!tab.excluded) this.rejoin(tab);
+    if (this.picked !== this.activeId) this.leaveExcluded();
+    this.focusTick++; // 누른 단추에 남은 포커스를 터미널로 돌려준다
+  }
+
+  /** 동시 입력에 다시 들어온 탭: 다른 탭에 치던 줄은 받지 않고 다음 줄부터 받는다. 묻고 있으면 그 탭에 치려는 것이므로, 전에 누른 탭은 이제 상관없다 */
+  private rejoin(tab: Tab) {
+    tab.joinedNo = ++this.lineSeq;
+    if (tab.asking) this.picked = null;
+  }
+
+  /** 보고 있는 탭이 동시 입력에서 뺀 탭이면 들어 있는 탭으로 옮긴다 (그대로 두면 치는 글자가 뺀 탭에만 들어간다). 사용자가 누른 탭은 옮기지 않는다 */
+  private leaveExcluded() {
+    const from = this.activeTab;
+    if (!this.broadcast || !from?.excluded) return;
+    const rest = this.terminalTabs.filter((t) => this.inBroadcast(t));
+    const no = this.lineOf(from);
+    const mate = no === undefined ? undefined : rest.find((t) => this.lineOf(t) === no); // 함께 치던 줄이 남아 있으면 그 탭
+    const next = mate ?? rest.find((t) => t.asking || t.status === 'connected') ?? rest[0];
+    if (next) this.active = next.id;
   }
 
   // ── 세션 저장소 ────────────────────────────────

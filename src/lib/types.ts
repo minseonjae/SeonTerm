@@ -187,6 +187,14 @@ export interface Tab {
   error?: string;
   /** 동시 입력(Multi)에서 제외 */
   excluded: boolean;
+  /** 로그인하면서 지금 묻고 있는 것 ('password', 'id', 'yes/no' 등). 묻고 있지 않으면 빈 문자열 */
+  asking: string;
+  /** 이번 접속에서 로그인 질문이 나왔고 아직 로그인을 마치지 못했는가 */
+  asked: boolean;
+  /** 접속이 끊긴 시각. 끊긴 상태가 아니면 없음 */
+  endedAt?: number;
+  /** 동시 입력에 들어온 때(로그인, 📡로 다시 넣기 등)의 줄 번호. 그 번호까지의 줄은 받지 않는다 (명령의 뒷부분만 실행되지 않게) */
+  joinedNo: number;
   /** 로컬 셸 탭이 실행하는 셸 id (빈 문자열·없음이면 OS 기본 셸) */
   shell?: string;
 }
