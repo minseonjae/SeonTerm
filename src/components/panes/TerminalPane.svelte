@@ -62,12 +62,19 @@
   /** 치는 줄. open: 치기 시작했고 아직 Enter를 치지 않았는가. len: 남은 글자 수(0이면 다시 빈 줄, 모르면 Infinity), text: 친 글자
    *  from: 치기 시작한 때의 상태, prompt: 그때 커서 앞에 있던 글자, feeds: 그때의 줄바꿈 횟수 */
   let line = { open: false, len: 0, text: '', from: 'wait' as CursorState, prompt: '', feeds: 0 };
-  /** 마지막으로 Enter(또는 Ctrl+C)를 친 때와 그때의 화면. 서버가 멀면 그 뒤로도 잠시 화면이 그대로다 */
-  let sent = { at: 0, row: 0, feeds: 0, text: '' };
+  /** 마지막으로 Enter(또는 Ctrl+C)를 친 때와 그때의 화면. 서버가 멀면 그 뒤로도 잠시 화면이 그대로다. until: 묻는 것에 답한 Enter이면, 이어서 또 묻는지 이때까지 기다려 본다 */
+  let sent = { at: 0, row: 0, feeds: 0, text: '', until: 0 };
+  /** 묻는 것에 답을 치는 중인가 (Enter를 칠 때까지). wait: 답한 뒤 다음 질문을 기다려 볼 시간(ms). 다음 질문이 나오기 전에 미리 치는 것이면 0.
+   *  row: 한 글자만 받고 넘어가는 질문도 있으므로, 이 값이 있으면 줄이 바뀔 때까지만 */
+  let reply: { wait: number; row?: number } | null = null;
+  /** 화면 전체를 쓰는 프로그램이나 쪽 넘김에 마지막으로 키를 친 때 */
+  let usedAt = 0;
   /** 화면에서 줄이 바뀐 횟수 */
   let feeds = 0;
   /** 마지막으로 키를 치거나 출력을 받은 때 */
   let activeAt = 0;
+  /** tmux 등의 안인가. 셸이 쉬고 있어도 늘 대체 화면이고, 맨 아랫줄은 tmux의 상태 줄이다 */
+  let inTmux = false;
   let unlisten: UnlistenFn[] = [];
   let disposed = false;
   const decoder = new TextDecoder();
@@ -313,21 +320,22 @@
 
   /** 명령이 아직 이어지는 줄의 프롬프트: bash "> ", zsh "for> "·"heredoc> ", PowerShell ">> " */
   const MORE_PROMPT =
-    /^(?:[a-z]+ )*(?:[db]?quote|for|while|until|if|then|else|case|do|function|heredoc\w*|cmdsubst|pipe|cmdand|cmdor|subsh|array)?>{1,2} $/;
+    /^(?:[a-z]+ )*(?:[db]?quote|for|while|until|if|then|else|case|do|function|heredoc\w*|cmdsubst|pipe|cmdand|cmdor|subsh|array)?>{1,2} +$/;
   /** 이어지는 줄: mysql "    -> ", sqlite "   ...> ", python "... ", psql "db-# " */
-  const MORE_SQL = /^\s*(?:->|['"`]>|\/\*>|\.\.\.>?) $|^\w+[-('"*$][>#] $/;
+  const MORE_SQL = /^\s*(?:->|['"`]>|\/\*>|\.\.\.>?) +$|^\w+[-('"*$][>#] +$/;
   /** 예/아니요 등을 묻는 줄: "계속할까요? ", "[Y/n] " */
   const YES_NO = /\?\s*$|[[(]\s*y(?:es)?\s*\/\s*n[^\])]*[\])]\s*[:?]?\s*$/i;
 
-  /** 쪽 넘김 화면의 맨 아랫줄: less ":"·"(END)"·"lines 1-23", more와 네트워크 장비 "--More--", man */
-  const PAGER = /^\s*(?::|\(END\))\s*$|--\s*more\s*--|\blines? \d+(?:-\d+)?|\(press h for help/i;
+  /** 쪽 넘김 화면의 맨 아랫줄: less ":"·"(END)"·"lines 1-23", more와 네트워크 장비 "--More--"·"---(more)---"·"[Q quit|D dump|down]", man */
+  const PAGER = /^\s*:\s*$|\(END\)\s*$|\(file \d+ of \d+\)|--\s*\(?more\b[^-]*--|\[q quit\||\blines? \d+(?:-\d+)?|\(press h for help/i;
 
   const cursorRow = () => term.buffer.active.baseY + term.buffer.active.cursorY;
+  /** 커서 자리에 있는 글자 (치던 줄에서 커서만 앞으로 옮겼거나 vim 등). 줄 끝이면 빈 문자열 */
+  const atCursor = () => term.buffer.active.getLine(cursorRow())?.getCell(term.buffer.active.cursorX)?.getChars().trim() ?? '';
 
   /** settled: 미리 친 글자가 곧 찍힐 수 있다는 것까지는 따지지 않는다 */
   function cursorState(settled = false): CursorState {
-    const b = term.buffer.active;
-    const alt = b.type === 'alternate';
+    const alt = term.buffer.active.type === 'alternate';
     const text = cursorText();
     const now = Date.now();
     // Enter를 친 줄에 아직 그대로 있는가
@@ -340,7 +348,7 @@
     // 다만 1초가 지나도 빈 프롬프트 그대로면 친 글자는 이미 쓰인 것이다 (프롬프트처럼 보이는 화면에서 친 q 등)
     if (mine && line.len < Infinity && !(known.includes(text) && now - activeAt >= 1000)) return 'busy';
     if (PAGER.test(text)) return 'busy';
-    const after = b.getLine(cursorRow())?.getCell(b.cursorX)?.getChars().trim(); // 치던 줄에서 커서만 앞으로 옮겼거나 vim 등
+    const after = atCursor();
     // 명령이 실행되는 동안 미리 친 글자는 프롬프트가 나온 뒤에 셸이 다시 찍는다. 막 나왔으면 잠시 기다려 본다
     const ahead = line.open && line.from === 'wait' && now - activeAt < 200;
     const empty = after ? 'busy' : ahead && !settled ? 'wait' : 'empty';
@@ -360,6 +368,57 @@
     if (!alt && /^[^$#>%]*[$#>%]{1,2}[ \t]{0,2}$/.test(text)) return empty;
     return /:\s*$/.test(text) ? 'asks' : 'busy';
   }
+
+  // ── 동시 입력에서 뺀 칸을 보면서 친 것이 이 칸에 치려는 것인지 가릴 때 쓴다. 틀리면 비밀번호나 파일 내용이 다른 서버로 가므로, 확실하지 않으면 이 칸의 것으로 본다 ──
+  /** 묻는 것에 답했고, 이어서 또 물을 수 있는가 (비밀번호가 틀렸으면 2초쯤 뒤에 다시 묻는다) */
+  const checking = (state: CursorState) => state === 'wait' && Date.now() < sent.until && feeds - sent.feeds < 2;
+
+  /** 마지막 Enter 뒤에 비밀번호나 예/아니요를 물었는데 커서가 그 아랫줄로 내려가 있는가 (묻는 말 뒤에 로그가 찍혔거나, 묻는 말을 한 줄로 찍는 스크립트) */
+  function askedAbove(): boolean {
+    const b = term.buffer.active;
+    let text = '';
+    for (let y = cursorRow() - 1, n = feeds - sent.feeds - 1; y >= b.baseY && n > 0; y--) {
+      const row = b.getLine(y);
+      text = (row?.translateToString(!text) ?? '') + text;
+      if (row?.isWrapped) continue; // 칸이 좁아 여러 줄로 이어진 것은 합친다
+      if (secretText(text) || secretText(text.slice(0, text.indexOf(':') + 1)) || /[[(]\s*y(?:es)?\s*\/\s*n[^\])]*[\])]\W*$/i.test(text)) return true;
+      text = '';
+      n--;
+    }
+    return false;
+  }
+
+  /** 셸 프롬프트가 틀림없는 줄: "이름@서버:~$ " 꼴이거나, '➜'로 시작하거나 '❯'로 끝나는 줄. vim으로 연 파일에도 "# "처럼 프롬프트와 닮은 줄이 있어 좁게 본다 */
+  const SHELL_PROMPT = /(?:^|[\s│([])[\w.-]+@[\w.-]+[^<>="]*[$#>%]\s*$|^➜|❯\s*$/;
+
+  /** 화면 전체를 쓰는 프로그램(vim, less, htop 등)이나 쪽 넘김을 쓰는 중인가 */
+  function inProgram(): boolean {
+    const text = cursorText().trim();
+    // less를 막 열었으면 맨 아랫줄에 파일 이름이 나온다
+    if (PAGER.test(text) || /\bpress (?:enter|return|any key)\b/i.test(text) || (/^\S+$/.test(text) && sent.text.trimEnd().endsWith(' ' + text))) return true;
+    // 대개 커서 아래에도 글자가 있다 (Windows 10은 대체 화면이 켜진 것을 알려 주지 않아 이것으로만 안다). tmux의 상태 줄과 apt의 진행 막대는 뺀다
+    const b = term.buffer.active;
+    for (let y = cursorRow() + 1; y < b.baseY + term.rows - (inTmux ? 1 : 0); y++) {
+      const row = b.getLine(y)?.translateToString(true).trim();
+      if (row && !/^Progress: \[ *\d+%\]/.test(row)) return true;
+    }
+    // 대체 화면이라도 tmux 안에서 쉬고 있는 셸은 아니다
+    return b.type === 'alternate' && !(inTmux && !atCursor() && SHELL_PROMPT.test(text));
+  }
+
+  /** 프로그램에 친 뒤 아직 셸로 돌아오지 않았는가 (less에 "/찾을 말"을 치는 중에는 맨 아랫줄의 모양이 바뀐다) */
+  const using = (state: CursorState) => state !== 'empty' && Date.now() - usedAt < 10000 && !SHELL_PROMPT.test(cursorText());
+
+  /** 이 터미널에서 하던 것이 있는가: 묻는 것에 답하는 중이거나 프로그램을 쓰는 중. 셸에 명령을 치는 것은 아니다 */
+  function engaged(): boolean {
+    const state = cursorState();
+    if (state === 'secret' || state === 'asks' || checking(state) || (state === 'wait' && askedAbove())) return true;
+    if (state !== 'empty' && reply && (reply.row ?? feeds) === feeds) return true;
+    return inProgram() || using(state);
+  }
+
+  /** 프롬프트에서 쉬고 있는 것이 틀림없는가. "45%"처럼 프롬프트와 닮은 진행률도 있으므로, 전에 명령을 친 프롬프트와 똑같거나 셸 프롬프트가 틀림없을 때만 */
+  const idle = () => !atCursor() && (starts.normal.includes(cursorText()) || starts.alternate.includes(cursorText()) || SHELL_PROMPT.test(cursorText()));
 
   /** 커서 앞의 글자가 비밀번호 등을 묻는 말이면 그 말, 아니면 빈 문자열. 비밀번호를 치면 '*'를 찍는 sudo도 있어 '*'는 뗀다.
    *  대체 화면에서는 vim으로 연 설정 파일의 "  password: "일 수 있어, 들여 썼거나 "이름:" 꼴이거나 설명 줄이면 뺀다 (tmux는 칸을 '│'로 나눈다) */
@@ -415,7 +474,8 @@
     term.write(reset, () => {
       if (disposed) return;
       const alt = term.buffer.active.type === 'alternate';
-      term.write(`${alt ? '\x1b[?1049l' : ''}\r\n\x1b[31m${t('term.disconnected')}\x1b[0m\r\n`);
+      // 커서 아래에 남은 화면도 지운다 (남아 있으면 다시 연결한 뒤에 아직 프로그램을 쓰는 것처럼 보인다)
+      term.write(`${alt ? '\x1b[?1049l' : ''}\x1b[J\r\n\x1b[31m${t('term.disconnected')}\x1b[0m\r\n`);
     });
   }
 
@@ -426,7 +486,7 @@
     if (mode === 'ended' && !fromSelf) return;
     // 다른 탭에서 온 붙여넣기는 붙여넣기 표시(ESC[200~ … ESC[201~)를 뗀다.
     // 원래 탭의 셸이 켠 모드라서, 그 모드가 아닌 셸(네트워크 장비 등)에는 "200~"가 글자로 찍힌다
-    if (!fromSelf) data = data.replace(/\x1b\[20[01]~/g, '');
+    if (!fromSelf || !term.modes.bracketedPasteMode) data = data.replace(/\x1b\[20[01]~/g, '');
     if (mode === 'checking') return;
     if (mode === 'ended') {
       if (data === '\r') {
@@ -491,13 +551,24 @@
     }
     const loggedIn = logEnabled || tab.kind === 'local';
     const text = cursorText();
+    const typed = !MOUSE_REPORT.test(data) && !TERM_REPLY.test(data);
+    const state = cursorState(true);
+    if (typed) {
+      if (reply?.row !== undefined && reply.row !== feeds) reply = null;
+      if (state === 'asks') reply = { wait: 1000, row: /[\r\n]/.test(data) ? undefined : feeds }; // 여러 줄을 붙여넣으면 줄이 바뀐다
+      else if (state === 'secret' || !loggedIn || (state === 'wait' && askedAbove())) reply = { wait: 3000 };
+      else if (checking(state)) reply ??= { wait: 0 };
+      if (fromSelf && (inProgram() || using(state))) usedAt = Date.now();
+      else if (state === 'empty') usedAt = 0;
+    }
     if (LINE_END.test(data)) {
+      const at = Date.now();
+      sent = { at, row: cursorRow(), feeds, text, until: reply ? (reply.wait ? at + reply.wait : sent.until) : 0 };
       line.open = false;
-      sent = { at: Date.now(), row: cursorRow(), feeds, text };
-    } else if (!MOUSE_REPORT.test(data) && !TERM_REPLY.test(data)) {
+      reply = null;
+    } else if (typed) {
       // 글자가 아닌 키(방향키 등)는 프롬프트가 떠 있을 때만 줄을 시작한 것으로 본다
       const isText = TEXT_INPUT.test(data);
-      const state = cursorState(true);
       // 빈 프롬프트로 돌아왔으면 새 줄이다 (less를 q로 끝낸 뒤 등)
       if ((!line.open || state === 'empty') && (isText || (loggedIn && text.trim()))) {
         // 프롬프트를 적어 둔다. 로그인 직후에는 아직 "연결됨"이 되기 전에 떠 있을 수 있다
@@ -596,6 +667,9 @@
     recheck = false;
     starts = { normal: [], alternate: [] };
     line.open = false;
+    reply = null;
+    usedAt = 0;
+    inTmux = !!s.tmux;
     connNo++;
     app.setStatus(id, 'connecting');
     // '-'로 시작하는 값은 ssh가 옵션(-oProxyCommand=… 등)으로 읽어 로컬 명령이 실행될 수 있으므로 거부한다.
@@ -764,10 +838,16 @@
       if (term.hasSelection() && !findOpen) copySelection();
     });
     // 터미널이 스스로 보내는 답은 물어본 서버에만 보낸다 (동시 입력으로 퍼지면 다른 탭의 명령 줄에 글자로 찍힌다)
-    term.onData((d) => (TERM_REPLY.test(d) ? handleInput(d, true) : app.sendInput(id, d.normalize('NFC'))));
+    // 대체 화면(vim, less 등)에서 휠을 굴리면 xterm이 화살표 키로 바꿔 보내므로, 마우스로 생긴 것인지 함께 알린다
+    const byMouse = () => /^(?:wheel|mouse|pointer|click)/.test(window.event?.type ?? '');
+    term.onData((d) => (TERM_REPLY.test(d) ? handleInput(d, true) : app.sendInput(id, d.normalize('NFC'), byMouse())));
     term.onResize(({ rows, cols }) => api.resizePty(id, rows, cols).catch(() => {}));
     term.onLineFeed(() => feeds++);
-    app.registerInput(id, handleInput, { text: cursorText, state: () => cursorState(), secret: secretKind });
+    term.buffer.onBufferChange(({ type }) => {
+      // 아무것도 치지 않았는데 대체 화면이 켜졌으면 로그인할 때 저절로 붙은 tmux다
+      inTmux = !!tab.session?.tmux || (type === 'alternate' && (!starts.normal.length || /\b(?:tmux|screen|byobu|zellij)\b/.test(sent.text)));
+    });
+    app.registerInput(id, handleInput, { text: cursorText, state: () => cursorState(), secret: secretKind, engaged, idle });
     app.registerFocus(id, () => term.focus());
 
     const ro = new ResizeObserver(() => refit());
