@@ -215,9 +215,10 @@
     if (tab.status !== 'connected' || syncing) return;
     syncing = true;
     try {
-      const files = await api.clipboardFiles().catch(() => [] as string[]);
+      const { serial, files } = await api.clipboardFiles().catch(() => ({ serial: 0, files: [] as string[] }));
       if (files.length) {
-        const key = 'F:' + files.join('\n');
+        // 일련번호까지 본다: 받은 파일을 고쳐 다시 복사하면 경로는 같지만 새로 알려야 한다
+        const key = `F:${serial}:${files.join('\n')}`;
         if (key !== lastClip) {
           lastClip = key;
           send({ type: 'clipboard_files' });
@@ -240,7 +241,7 @@
   type ClipState =
     | { kind: 'offer'; count: number; total: number; unknown: boolean; names: string[] }
     | { kind: 'progress'; done: number; total: number; filesDone: number; filesTotal: number }
-    | { kind: 'done'; count: number; kept: boolean }
+    | { kind: 'done'; count: number; pasteable: boolean; missed: string }
     | { kind: 'error'; message: string };
   let clip = $state<ClipState | null>(null);
   /** 받는 중에 원격이 새로 복사한 목록 → 받기가 끝나면 보여 준다 */
@@ -263,8 +264,8 @@
         return t('rdpclip.badSize');
       case 'RDP_CLIP_TOO_LARGE':
         return t('rdpclip.tooLarge');
-      case 'RDP_CLIP_SET_FAILED':
-        return t('rdpclip.setFailed', { e: arg });
+      case 'RDP_CLIP_NO_FOLDER':
+        return t(IS_MAC ? 'rdpclip.noFolderMac' : 'rdpclip.noFolder', { e: arg });
       default:
         return t('rdpclip.failed', { e: code });
     }
@@ -276,7 +277,10 @@
         const offer: ClipState = { kind: 'offer', count: msg.count, total: msg.total, unknown: !!msg.unknown, names: msg.names ?? [] };
         // 받는 중이면 진행 표시를 그대로 두고, 끝난 뒤에 보여 준다 (받기는 복사했던 때의 목록으로 계속됨)
         if (clip?.kind === 'progress') pendingOffer = offer;
-        else clip = offer;
+        else {
+          clip = offer;
+          pendingOffer = null;
+        }
         break;
       }
       case 'clip_files_gone':
@@ -286,24 +290,32 @@
       case 'clip_progress':
         clip = { kind: 'progress', done: msg.done, total: msg.total, filesDone: msg.files_done, filesTotal: msg.files_total };
         break;
-      case 'clip_done':
-        // 내 PC 클립보드가 받은 파일로 바뀌었다 → 다시 원격으로 되돌려 알리지 않게 기억
-        // kept: 받는 중에 새로 복사한 내용이 있어 클립보드는 그대로 둠 (폴더로만 안내)
-        if (!msg.kept) lastClip = 'F:' + (msg.paths ?? []).join('\n');
-        clip = pendingOffer ?? { kind: 'done', count: msg.count, kept: !!msg.kept };
-        pendingOffer = null;
+      case 'clip_done': {
+        const more = msg.missed > msg.missed_names.length ? ' …' : '';
+        const missed = msg.missed ? t('rdpclip.missed', { n: msg.missed, names: msg.missed_names.join(', ') + more }) : '';
+        // serial이 없으면 클립보드에는 올리지 않은 것 (받는 중에 새로 복사한 내용이 있음 등). 파일은 다운로드 폴더에 있다.
+        // 올렸으면 내 PC 클립보드의 글자가 받은 파일로 바뀐 것이므로, 그 글자를 다시 복사했을 때 새로 알리게 잊는다
+        if (msg.serial != null) lastClip = '';
+        // 받는 중에 원격이 새로 복사한 목록이 있으면 그것을 보여 준다. 저장하지 못한 것이 있으면 그 안내가 먼저다
+        if (pendingOffer && !missed) closeClip();
+        else if (msg.count) clip = { kind: 'done', count: msg.count, pasteable: msg.serial != null, missed };
+        else clip = { kind: 'error', message: missed };
         break;
+      }
       case 'clip_failed':
         clip = { kind: 'error', message: clipError(msg.message) };
         break;
       case 'clip_cancelled':
         // 취소 직전에 이미 끝났거나 실패했으면 그 안내를 남긴다
-        if (clip?.kind === 'progress') {
-          clip = pendingOffer;
-          pendingOffer = null;
-        }
+        if (clip?.kind === 'progress') closeClip();
         break;
     }
+  }
+
+  /** 안내를 닫는다. 받는 중에 원격이 새로 복사한 목록이 있으면 이어서 보여 준다 */
+  function closeClip() {
+    clip = pendingOffer;
+    pendingOffer = null;
   }
 
   function fetchClipFiles() {
@@ -483,7 +495,7 @@
             size: formatSize(clip.total) + (clip.unknown ? `, ${t('rdpclip.sizeUnknown')}` : ''),
           })}</span
         >
-        <button class="btn primary" onclick={fetchClipFiles}><i class="ti ti-download"></i>{t('rdpclip.fetch')}</button>
+        <button class="btn primary" title={t('rdpclip.fetchTip')} onclick={fetchClipFiles}><i class="ti ti-download"></i>{t('rdpclip.fetch')}</button>
         <button class="icon-btn" aria-label={t('dlg.cancel')} title={t('dlg.cancel')} onclick={() => (clip = null)}><i class="ti ti-x"></i></button>
       {:else if clip.kind === 'progress'}
         <i class="ti ti-download"></i>
@@ -498,25 +510,16 @@
       {:else if clip.kind === 'done'}
         <i class="ti ti-circle-check"></i>
         <span class="msg"
-          >{clip.kept ? t('rdpclip.doneKept', { count: clip.count }) : t('rdpclip.done', { count: clip.count, app: IS_MAC ? 'Finder' : t('rdpclip.explorer') })}</span
+          >{t('rdpclip.done', { count: clip.count })}{clip.pasteable ? ` ${t('rdpclip.pasteable', { app: IS_MAC ? 'Finder' : t('rdpclip.explorer') })}` : ''}{#if clip.missed}<br />{clip.missed}{/if}</span
         >
         <button class="btn" onclick={() => api.openRdpClipFolder().catch((e) => app.toast(String(e), 'error'))}
           ><i class="ti ti-folder-open"></i>{t('rdpclip.openFolder')}</button
         >
-        <button class="icon-btn" aria-label={t('ok')} title={t('ok')} onclick={() => (clip = null)}><i class="ti ti-x"></i></button>
+        <button class="icon-btn" aria-label={t('ok')} title={t('ok')} onclick={closeClip}><i class="ti ti-x"></i></button>
       {:else}
         <i class="ti ti-alert-triangle"></i>
         <span class="msg">{clip.message}</span>
-        <button
-          class="icon-btn"
-          aria-label={t('ok')}
-          title={t('ok')}
-          onclick={() => {
-            // 받는 중에 원격이 새로 복사한 목록이 있으면 이어서 보여 준다
-            clip = pendingOffer;
-            pendingOffer = null;
-          }}><i class="ti ti-x"></i></button
-        >
+        <button class="icon-btn" aria-label={t('ok')} title={t('ok')} onclick={closeClip}><i class="ti ti-x"></i></button>
       {/if}
     </div>
   {/if}

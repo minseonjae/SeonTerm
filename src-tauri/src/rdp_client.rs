@@ -21,6 +21,7 @@ use ironrdp_cliprdr::pdu::{
 use ironrdp_cliprdr::CliprdrClient;
 
 use crate::rdp_clipfile::{self as clipfile, Download, LocalLists, RemoteList, Served, Step};
+use crate::system::clipboard_serial;
 
 use crate::session::RdpOptions;
 use tokio::net::TcpListener;
@@ -372,17 +373,15 @@ fn rdp_blocking_thread(
     let frame_interval = Duration::from_millis(1000 / u64::from(fps.clamp(30, 60)));
     // 내 PC 쪽 클립보드 텍스트 (프런트가 보내 줌) — 서버가 요청하면 이 값을 준다
     let mut local_clip = String::new();
-    // 파일 복사: 원격에서 복사한 파일 목록(받기 전), 진행 중인 받기, 원격에서 받아 내 PC 클립보드에 올린 파일
+    // 파일 복사: 원격에서 복사한 파일 목록(받기 전), 진행 중인 받기
     let mut remote_files: Option<Arc<RemoteList>> = None;
     let mut download: Option<Download> = None;
-    let mut placed: Vec<std::path::PathBuf> = Vec::new();
+    // 받은 파일을 내 PC 클립보드에 올린 직후의 일련번호. 이 값 그대로면 사용자가 복사한 것이 아니므로 원격에 되돌려 알리지 않는다
+    let mut placed: Option<i64> = None;
     // 내 PC 파일 알림을 미뤄 둠 (채널 준비 전이거나 받는 중이라서)
     let mut offer_pending = false;
-    // 내 PC 클립보드가 바뀐 횟수, 받기를 시작할 때의 값 (받는 중에 사용자가 새로 복사했으면 다 받아도 클립보드를 덮어쓰지 않는다)
-    let mut clip_gen: u64 = 0;
-    let mut dl_gen: u64 = 0;
-    // 이 탭이 클립보드에 올려 둔 받기 폴더 (다른 탭의 정리에서 보호)
-    let mut placed_dir: Option<std::path::PathBuf> = None;
+    // 받기를 시작할 때의 클립보드 일련번호 (받는 중에 무엇이든 새로 복사했으면 다 받아도 클립보드를 덮어쓰지 않는다)
+    let mut dl_serial: i64 = 0;
     let mut last_progress = std::time::Instant::now();
     let mut last_clip_timeouts = std::time::Instant::now();
 
@@ -397,7 +396,6 @@ fn rdp_blocking_thread(
                         local_clip = val["text"].as_str().unwrap_or_default().to_string();
                         // 텍스트를 새로 복사했으므로 미뤄 둔 파일 알림은 버린다
                         offer_pending = false;
-                        clip_gen += 1;
                         // 원격 클립보드가 내 텍스트로 바뀌므로 받기 전인 원격 파일 목록은 내린다
                         if remote_files.take().is_some() {
                             send_json(&frame_tx, serde_json::json!({ "type": "clip_files_gone" }));
@@ -416,13 +414,12 @@ fn rdp_blocking_thread(
                     }
                     // 내 PC 클립보드에 파일이 있음 → 파일 목록을 원격에 알린다 (내용은 원격이 붙여넣을 때 요청)
                     if val["type"] == "clipboard_files" {
-                        clip_gen += 1;
                         // 받는 중에 알리면 원격 클립보드가 바뀌어 받던 파일의 잠금이 풀린다 → 받기가 끝날 때까지 미룬다
                         if download.is_some() {
                             offer_pending = true;
                             continue;
                         }
-                        match offer_local_files(&mut active_stage, &mut tls_framed, &frame_tx, &placed) {
+                        match offer_local_files(&mut active_stage, &mut tls_framed, &frame_tx, placed) {
                             Offer::Lost => break 'main,
                             Offer::Sent => drop_remote_list(&mut remote_files, &frame_tx),
                             Offer::NotReady => offer_pending = true,
@@ -444,13 +441,13 @@ fn rdp_blocking_thread(
                                     .unwrap_or_default();
                                 match Download::start(list, stamp) {
                                     Ok(mut dl) => {
-                                        dl_gen = clip_gen;
+                                        dl_serial = clipboard_serial();
                                         let step = dl.next();
                                         download = Some(dl);
-                                        if !handle_step(step, &mut download, &mut placed, &mut placed_dir, clip_gen == dl_gen, &mut active_stage, &mut tls_framed, &frame_tx) {
+                                        if !handle_step(step, &mut download, &mut placed, dl_serial, &mut active_stage, &mut tls_framed, &frame_tx) {
                                             break 'main;
                                         }
-                                        if !flush_pending_offer(&mut offer_pending, &download, &mut active_stage, &mut tls_framed, &frame_tx, &placed, &mut remote_files) {
+                                        if !flush_pending_offer(&mut offer_pending, &download, &mut active_stage, &mut tls_framed, &frame_tx, placed, &mut remote_files) {
                                             break 'main;
                                         }
                                     }
@@ -466,7 +463,7 @@ fn rdp_blocking_thread(
                             dl.abort();
                         }
                         send_json(&frame_tx, serde_json::json!({ "type": "clip_cancelled" }));
-                        if !flush_pending_offer(&mut offer_pending, &download, &mut active_stage, &mut tls_framed, &frame_tx, &placed, &mut remote_files) {
+                        if !flush_pending_offer(&mut offer_pending, &download, &mut active_stage, &mut tls_framed, &frame_tx, placed, &mut remote_files) {
                             break 'main;
                         }
                         continue;
@@ -611,7 +608,7 @@ fn rdp_blocking_thread(
                 ClipEvent::Opened => {
                     if offer_pending && download.is_none() {
                         offer_pending = false;
-                        match offer_local_files(&mut active_stage, &mut tls_framed, &frame_tx, &placed) {
+                        match offer_local_files(&mut active_stage, &mut tls_framed, &frame_tx, placed) {
                             Offer::Lost => break 'main,
                             Offer::Sent => drop_remote_list(&mut remote_files, &frame_tx),
                             Offer::NotReady => offer_pending = true,
@@ -643,7 +640,17 @@ fn rdp_blocking_thread(
                             &frame_tx,
                             serde_json::json!({ "type": "clip_files", "names": names, "count": names.len(), "total": total, "unknown": unknown }),
                         );
+                        let mixed = download.as_ref().and_then(|dl| dl.replaced_by(&list));
                         remote_files = Some(Arc::new(list));
+                        if let Some(name) = mixed {
+                            let step = Err(format!("RDP_CLIP_REMOTE_FAILED|{name}"));
+                            if !handle_step(step, &mut download, &mut placed, dl_serial, &mut active_stage, &mut tls_framed, &frame_tx) {
+                                break 'main;
+                            }
+                            if !flush_pending_offer(&mut offer_pending, &download, &mut active_stage, &mut tls_framed, &frame_tx, placed, &mut remote_files) {
+                                break 'main;
+                            }
+                        }
                     }
                     None
                 }
@@ -670,10 +677,10 @@ fn rdp_blocking_thread(
                 ClipEvent::FileResponse { stream_id, data } => {
                     let step = download.as_mut().and_then(|dl| dl.on_response(stream_id, data.as_deref()));
                     if let Some(step) = step {
-                        if !handle_step(step, &mut download, &mut placed, &mut placed_dir, clip_gen == dl_gen, &mut active_stage, &mut tls_framed, &frame_tx) {
+                        if !handle_step(step, &mut download, &mut placed, dl_serial, &mut active_stage, &mut tls_framed, &frame_tx) {
                             break 'main;
                         }
-                        if !flush_pending_offer(&mut offer_pending, &download, &mut active_stage, &mut tls_framed, &frame_tx, &placed, &mut remote_files) {
+                        if !flush_pending_offer(&mut offer_pending, &download, &mut active_stage, &mut tls_framed, &frame_tx, placed, &mut remote_files) {
                             break 'main;
                         }
                         if let Some(dl) = &download {
@@ -798,7 +805,7 @@ fn flush_pending_offer(
     stage: &mut ironrdp_session::ActiveStage,
     framed: &mut TlsFramed,
     frame_tx: &mpsc::Sender<Vec<u8>>,
-    placed: &[std::path::PathBuf],
+    placed: Option<i64>,
     remote_files: &mut Option<Arc<RemoteList>>,
 ) -> bool {
     if !*pending || download.is_some() {
@@ -819,13 +826,16 @@ fn offer_local_files(
     stage: &mut ironrdp_session::ActiveStage,
     framed: &mut TlsFramed,
     frame_tx: &mpsc::Sender<Vec<u8>>,
-    placed: &[std::path::PathBuf],
+    placed: Option<i64>,
 ) -> Offer {
     if !stage.get_svc_processor_mut::<CliprdrClient>().is_some_and(|c| c.is_ready()) {
         return Offer::NotReady;
     }
+    if placed == Some(clipboard_serial()) {
+        return Offer::Skipped;
+    }
     let paths = arboard::Clipboard::new().and_then(|mut c| c.get().file_list()).unwrap_or_default();
-    if paths.is_empty() || clipfile::same_paths(&paths, placed) {
+    if paths.is_empty() {
         return Offer::Skipped;
     }
     let (descs, list) = match clipfile::build_local_list(&paths) {
@@ -860,52 +870,54 @@ fn offer_local_files(
     Offer::Sent
 }
 
-/// 받기 한 단계 처리: 다음 요청을 보내거나, 다 받았으면 내 PC 클립보드에 파일로 올린다
+/// 받기 한 단계 처리: 다음 요청을 보내거나, 다 받았으면 다운로드 폴더로 옮기고 내 PC 클립보드에도 올린다
 #[allow(clippy::too_many_arguments)]
 fn handle_step(
     step: Result<Step, String>,
     download: &mut Option<Download>,
-    placed: &mut Vec<std::path::PathBuf>,
-    placed_dir: &mut Option<std::path::PathBuf>,
-    // false면 받는 중에 사용자가 클립보드를 새로 채웠다 → 덮어쓰지 않고 폴더만 안내
-    overwrite: bool,
+    placed: &mut Option<i64>,
+    // 받기를 시작할 때의 클립보드 일련번호
+    dl_serial: i64,
     stage: &mut ironrdp_session::ActiveStage,
     framed: &mut TlsFramed,
     frame_tx: &mpsc::Sender<Vec<u8>>,
 ) -> bool {
     match step {
         Ok(Step::Request(req)) => clip_send(stage, framed, |c| c.request_file_contents(req)),
-        Ok(Step::Finished(tops)) => {
+        Ok(Step::Finished) => {
             let Some(dl) = download.take() else { return true };
-            // "올려 둠"에 먼저 넣고 "받는 중"에서 뺀다 (그 사이에 다른 탭의 정리가 이 폴더를 지우지 못하게)
-            dl.finish(placed_dir.as_deref());
-            *placed_dir = Some(dl.dir.clone());
-            if !overwrite {
-                send_json(frame_tx, serde_json::json!({ "type": "clip_done", "count": tops.len(), "paths": [], "kept": true }));
-                return true;
-            }
-            // 올리기 전에 다 있는지 본다 (Windows는 먼저 비우므로, 실패하면 원래 내용까지 사라짐)
-            if !tops.iter().all(|p| p.exists()) {
-                send_json(frame_tx, serde_json::json!({ "type": "clip_failed", "message": "RDP_CLIP_SET_FAILED|missing" }));
-                return true;
-            }
-            // Windows는 비우지 않으면 예전 형식(이전에 복사한 다른 내용)이 함께 남는다
-            let set = arboard::Clipboard::new().and_then(|mut c| {
-                #[cfg(windows)]
-                c.clear()?;
-                c.set().file_list(&tops)
-            });
-            match set {
-                Ok(()) => {
-                    *placed = tops.clone();
-                    let paths: Vec<String> = tops.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                    send_json(
-                        frame_tx,
-                        serde_json::json!({ "type": "clip_done", "count": tops.len(), "paths": paths }),
-                    );
+            let (files, missed) = match dl.finish() {
+                Ok(r) => r,
+                Err(e) => {
+                    send_json(frame_tx, serde_json::json!({ "type": "clip_failed", "message": e }));
+                    return true;
                 }
-                Err(e) => send_json(frame_tx, serde_json::json!({ "type": "clip_failed", "message": format!("RDP_CLIP_SET_FAILED|{e}") })),
+            };
+            // 받는 중에 새로 복사한 것이 있으면 클립보드는 그대로 둔다. 파일은 이미 다운로드 폴더에 있다
+            let mut serial = None;
+            if !files.is_empty() && clipboard_serial() == dl_serial {
+                let set = arboard::Clipboard::new().and_then(|mut c| {
+                    // Windows는 비우지 않으면 예전 형식(이전에 복사한 다른 내용)이 함께 남는다
+                    #[cfg(windows)]
+                    c.clear()?;
+                    c.set().file_list(&files)
+                });
+                match set {
+                    Ok(()) => serial = Some(clipboard_serial()),
+                    Err(e) => rdp_log!("[RDP] clipboard set failed: {e}"),
+                }
             }
+            if serial.is_some() {
+                *placed = serial;
+            }
+            send_json(
+                frame_tx,
+                serde_json::json!({
+                    "type": "clip_done", "count": files.len(), "serial": serial,
+                    // 저장하지 못한 항목 수와 그 가운데 몇 개의 이름
+                    "missed": missed.len(), "missed_names": missed.iter().take(3).collect::<Vec<_>>(),
+                }),
+            );
             true
         }
         Err(e) => {

@@ -208,6 +208,7 @@ pub fn run() {
                         manager.stop_all();
                     }
                 });
+                rdp_clipfile::discard_all();
             }
         });
 }

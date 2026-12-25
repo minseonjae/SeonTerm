@@ -57,24 +57,68 @@ pub fn clipboard_read() -> Result<String, String> {
         .map_err(|e| format!("Clipboard read failed: {}", e))
 }
 
-/// 클립보드의 파일·폴더 목록 (Finder·탐색기에서 복사한 것). 파일이 아니면 빈 목록
-#[tauri::command]
-pub fn clipboard_files() -> Vec<String> {
-    arboard::Clipboard::new()
-        .and_then(|mut c| c.get().file_list())
-        .map(|v| v.into_iter().map(|p| p.to_string_lossy().into_owned()).collect())
-        .unwrap_or_default()
+/// 클립보드 일련번호: 무엇이든 새로 복사할 때마다 바뀐다.
+/// 받은 파일을 고친 뒤 다시 복사하면 경로가 같아서, 새로 복사한 것인지는 이 값으로만 알 수 있다
+pub fn clipboard_serial() -> i64 {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void};
+        #[link(name = "AppKit", kind = "framework")]
+        extern "C" {}
+        #[link(name = "objc")]
+        extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        // SAFETY: [[NSPasteboard generalPasteboard] changeCount]. 둘 다 인자가 없고, 앞은 객체, 뒤는 NSInteger를 돌려준다
+        unsafe {
+            let send = objc_msgSend as unsafe extern "C" fn();
+            let get: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(send);
+            let count: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize = std::mem::transmute(send);
+            let board = get(objc_getClass(c"NSPasteboard".as_ptr()), sel_registerName(c"generalPasteboard".as_ptr()));
+            count(board, sel_registerName(c"changeCount".as_ptr())) as i64
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetClipboardSequenceNumber() -> u32;
+        }
+        // SAFETY: 인자 없이 번호만 돌려준다
+        i64::from(unsafe { GetClipboardSequenceNumber() })
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    0
 }
 
-/// RDP 원격에서 받은 파일이 있는 폴더를 연다 (경로는 프런트에서 받지 않음)
+/// 클립보드의 파일·폴더 (Finder·탐색기에서 복사한 것)
+#[derive(Serialize)]
+pub struct ClipFiles {
+    serial: i64,
+    /// 파일이 아니면 빈 목록
+    files: Vec<String>,
+}
+
+#[tauri::command]
+pub fn clipboard_files() -> ClipFiles {
+    let serial = clipboard_serial();
+    let files = arboard::Clipboard::new()
+        .and_then(|mut c| c.get().file_list())
+        .map(|v| v.into_iter().map(|p| p.to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    ClipFiles { serial, files }
+}
+
+/// RDP 원격에서 받은 항목을 고른 채로 다운로드 폴더를 연다. 그사이 옮기거나 지웠으면 폴더만 연다 (경로는 프런트에서 받지 않음)
 #[tauri::command]
 pub fn open_rdp_clip_folder(app: tauri::AppHandle) -> Result<(), String> {
-    let root = crate::rdp_clipfile::clip_root();
-    // 가장 최근에 받은 폴더 (폴더 이름이 받은 시각)
-    let dir = std::fs::read_dir(&root)
-        .ok()
-        .and_then(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).max())
-        .unwrap_or(root);
+    let files = crate::rdp_clipfile::last_received();
+    if !files.is_empty() && app.opener().reveal_items_in_dir(files.iter().take(100)).is_ok() {
+        return Ok(());
+    }
+    let dir = crate::rdp_clipfile::download_dir().ok_or("No Downloads folder")?;
     app.opener()
         .open_path(dir.to_string_lossy(), None::<&str>)
         .map_err(|e| e.to_string())

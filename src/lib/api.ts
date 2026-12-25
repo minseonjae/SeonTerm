@@ -281,9 +281,9 @@ export function parseRdpCertError(e: unknown): { changed: boolean; host: string;
 // ── 클립보드 (웹뷰 권한 창 없이 Rust에서 직접) ──────
 export const clipboardRead = () => invoke<string>('clipboard_read');
 export const clipboardWrite = (text: string) => invoke<void>('clipboard_write', { text });
-/** 클립보드의 파일·폴더 경로 (파일을 복사한 게 아니면 빈 목록) */
-export const clipboardFiles = () => invoke<string[]>('clipboard_files');
-/** RDP 원격에서 받은 파일이 있는 폴더 열기 */
+/** 클립보드의 파일·폴더 경로 (파일을 복사한 게 아니면 빈 목록)와 클립보드 일련번호(새로 복사할 때마다 바뀜) */
+export const clipboardFiles = () => invoke<{ serial: number; files: string[] }>('clipboard_files');
+/** 다운로드 폴더를 RDP 원격에서 받은 항목을 고른 채로 열기 */
 export const openRdpClipFolder = () => invoke<void>('open_rdp_clip_folder');
 
 // ── 접속 전 확인 ──────────────────────────────────

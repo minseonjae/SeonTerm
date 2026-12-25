@@ -60,6 +60,6 @@ cd src-tauri && cargo clean && cd ..
 | 세션·폴더·설정 (`sessions.json`) | `%APPDATA%\seonterm\` | `~/Library/Application Support/seonterm/` |
 | 기본 로그 폴더 | `%USERPROFILE%\seonterm-logs\` | `~/seonterm-logs/` |
 | RDP 디버그 로그 | `%TEMP%\seonterm_rdp.log` | `$TMPDIR/seonterm_rdp.log` |
-| RDP에서 받은 파일 (클립보드 파일 복사) | `%TEMP%\SeonTerm-clipboard\` | `$TMPDIR/SeonTerm-clipboard/` |
+| RDP에서 받은 파일 | 사용자의 다운로드 폴더 | `~/Downloads/` |
 
 예전 이름(`sunjterm`) 폴더가 있으면 첫 실행 때 `seonterm` 폴더로 자동 복사됩니다(원본은 그대로 둠).
