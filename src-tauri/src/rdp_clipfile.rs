@@ -413,7 +413,7 @@ impl Download {
         if list.files.iter().any(|d| d.file_size.is_some_and(|n| n > MAX_FILE)) {
             return Err("RDP_CLIP_TOO_LARGE".into());
         }
-        let out = download_dir().ok_or("RDP_CLIP_NO_FOLDER|")?;
+        let out = download_dir().ok_or("RDP_CLIP_NO_FOLDER|No Downloads folder")?;
         let no_folder = |e: std::io::Error| format!("RDP_CLIP_NO_FOLDER|{e}");
         let root = out.join(RECEIVING);
         // 같은 밀리초에 다른 탭이 시작해도 겹치지 않는 새 폴더

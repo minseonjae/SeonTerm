@@ -111,6 +111,9 @@
     search.clearDecorations();
     term.focus();
   }
+  /** 찾기 막대의 버튼을 마우스로 눌러도 포커스를 입력칸에 남긴다.
+   *  macOS는 누른 버튼에 포커스를 주지 않아서, 이어서 누른 Enter가 셸로 가 치다 만 명령이 실행됐다 */
+  const keepFocus = (e: MouseEvent) => e.preventDefault();
 
   /** incremental: 글자를 칠 때는 지금 결과에 머물고(다음으로 넘어가지 않음) Enter·버튼일 때만 다음으로 */
   function find(prev = false, incremental = false) {
@@ -956,10 +959,10 @@
         }}
       />
       <span class="count">{findInfo}</span>
-      <button class="opt" class:on={findCase} title={t('find.case')} onclick={() => ((findCase = !findCase), find())}>Aa</button>
-      <button class="opt" class:on={findRegex} title={t('find.regex')} onclick={() => ((findRegex = !findRegex), find())}>.*</button>
-      <button class="icon-btn" title={t('find.prev')} onclick={() => find(true)}><i class="ti ti-arrow-up"></i></button>
-      <button class="icon-btn" title={t('find.next')} onclick={() => find()}><i class="ti ti-arrow-down"></i></button>
+      <button class="opt" class:on={findCase} title={t('find.case')} onmousedown={keepFocus} onclick={() => ((findCase = !findCase), find())}>Aa</button>
+      <button class="opt" class:on={findRegex} title={t('find.regex')} onmousedown={keepFocus} onclick={() => ((findRegex = !findRegex), find())}>.*</button>
+      <button class="icon-btn" title={t('find.prev')} onmousedown={keepFocus} onclick={() => find(true)}><i class="ti ti-arrow-up"></i></button>
+      <button class="icon-btn" title={t('find.next')} onmousedown={keepFocus} onclick={() => find()}><i class="ti ti-arrow-down"></i></button>
       <button class="icon-btn" title={t('menu.close')} onclick={closeFind}><i class="ti ti-x"></i></button>
     </div>
   {/if}

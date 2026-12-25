@@ -322,7 +322,7 @@ const ko = {
   'prompt.folderName': '폴더 이름',
   'ok': '확인',
 
-  'welcome.sub': 'SSH · SFTP · RDP · VNC 원격 접속',
+  'welcome.sub': 'SSH · SFTP · FTP · S3 · RDP · VNC 원격 접속',
   'welcome.new': '새 세션',
   'welcome.local': '로컬 터미널',
   'welcome.recent': '최근 접속',
@@ -731,7 +731,7 @@ const en: Record<Key, string> = {
   'prompt.folderName': 'Folder name',
   'ok': 'OK',
 
-  'welcome.sub': 'SSH · SFTP · RDP · VNC remote access',
+  'welcome.sub': 'SSH · SFTP · FTP · S3 · RDP · VNC remote access',
   'welcome.new': 'New session',
   'welcome.local': 'Local terminal',
   'welcome.recent': 'Recent',

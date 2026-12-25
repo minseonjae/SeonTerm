@@ -194,7 +194,7 @@ fn decode_wsl_output(bytes: &[u8]) -> String {
 #[cfg(not(windows))]
 pub(crate) fn login_args(name: &str) -> Vec<String> {
     match name {
-        "sh" | "bash" | "zsh" | "ksh" | "mksh" | "dash" | "fish" | "tcsh" | "csh" | "nu" => vec!["-l".to_string()],
+        "sh" | "bash" | "zsh" | "ksh" | "mksh" | "dash" | "fish" | "tcsh" | "csh" | "nu" | "pwsh" | "xonsh" => vec!["-l".to_string()],
         _ => Vec::new(),
     }
 }

@@ -614,6 +614,8 @@
       if (s) {
         e.preventDefault();
         app.openSession(s);
+        // 포커스를 검색창에 남겨 두면, 연결된 뒤에 친 글자(비밀번호 등)가 원격 화면이 아니라 검색창에 들어간다
+        if (s.session_type === 'RDP' || s.session_type === 'VNC') (e.currentTarget as HTMLElement).blur();
       }
     } else if (e.key === 'Escape' && query) {
       e.preventDefault();

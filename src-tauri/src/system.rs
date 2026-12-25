@@ -141,12 +141,17 @@ pub fn open_notices(app: tauri::AppHandle) -> Result<(), String> {
         .map(|d| d.join("THIRD_PARTY_NOTICES.txt"))
         .ok()
         .filter(|p| p.is_file());
-    // 개발 실행 중에는 프로젝트 폴더의 파일을 쓴다
-    let path = installed
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../THIRD_PARTY_NOTICES.txt"));
-    if !path.is_file() {
-        return Err(format!("Notices file not found: {}", path.display()));
-    }
+    // 개발 실행 중에는 프로젝트 폴더의 파일을 쓴다 (배포한 앱에는 만든 PC의 폴더 이름이 들어가지 않게 뺀다)
+    #[cfg(debug_assertions)]
+    let installed = installed
+        .or_else(|| Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../THIRD_PARTY_NOTICES.txt")).filter(|p| p.is_file()));
+    // 설치하지 않고 쓰는 Windows 실행 파일(portable)에는 고지 파일이 따로 없다 → 안에 넣어 둔 것을 임시 폴더에 꺼내 연다
+    #[cfg(all(windows, not(debug_assertions)))]
+    let installed = installed.or_else(|| {
+        let p = std::env::temp_dir().join("SeonTerm-THIRD_PARTY_NOTICES.txt");
+        std::fs::write(&p, include_bytes!("../../THIRD_PARTY_NOTICES.txt")).ok().map(|_| p)
+    });
+    let path = installed.ok_or("Notices file not found")?;
     app.opener()
         .open_path(path.to_string_lossy(), None::<&str>)
         .map_err(|e| format!("Failed to open notices: {}", e))
