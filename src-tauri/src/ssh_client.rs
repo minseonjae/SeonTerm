@@ -216,7 +216,7 @@ fn parse_jump(s: &str, default_user: &str) -> anyhow::Result<(String, String, u1
 
 /// "~/..." 경로를 홈 폴더 기준으로 바꾼다. 시스템 ssh는 알아서 하지만 russh는 하지 않아서
 /// 같은 키 경로가 터미널에서는 되고 SFTP·모니터링에서는 안 되던 문제를 막는다.
-fn expand_home(path: &str) -> std::path::PathBuf {
+pub(crate) fn expand_home(path: &str) -> std::path::PathBuf {
     let rest = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"));
     match (rest, dirs::home_dir()) {
         (Some(rest), Some(home)) => home.join(rest),

@@ -3,11 +3,11 @@
   import { IS_MAC } from '../lib/shortcuts';
   import { app, localStore, type MenuItem } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { sessionAddr, type Folder, type Session } from '../lib/types';
+  import { baseName, folded, kindOf, lookOf, sessionAddr, type Folder, type Session } from '../lib/types';
 
   let query = $state('');
   /** 검색어 (앞뒤 공백 제거, 소문자) — 비어 있으면 검색 안 함 */
-  const q = $derived(query.trim().toLowerCase());
+  const q = $derived(folded(query.trim()));
   // 닫아 둔 폴더 (앱을 다시 켜도 유지)
   let collapsed = $state<Record<string, boolean>>(Object.fromEntries(localStore.getList('collapsed').map((id) => [id, true])));
 
@@ -31,7 +31,8 @@
   let view = $state<View>((['all', 'fav', 'recent'] as const).find((v) => v === localStore.get('sbView')) ?? 'all');
   $effect(() => localStore.set('sbView', view));
 
-  /** 검색: 세션 이름·호스트, 또는 세션이 들어 있는 폴더(상위 폴더 포함)의 이름 */
+  /** 검색: 세션 이름·호스트, 또는 세션이 들어 있는 폴더(상위 폴더 포함)의 이름.
+   *  AI 세션은 경로 전체가 아니라 마지막 폴더 이름만 본다 (앞부분은 모두 같아서 `user`로 서버를 찾을 때 섞여 나온다) */
   function matcher(q: string): (s: Session) => boolean {
     const byId = new Map(app.folders.map((f) => [f.id, f]));
     const hit = new Map<string, boolean>();
@@ -39,11 +40,12 @@
       if (!id || depth > 50) return false;
       if (hit.has(id)) return hit.get(id)!;
       const f = byId.get(id);
-      const r = !!f && (f.name.toLowerCase().includes(q) || folderHit(f.parent ?? '', depth + 1));
+      const r = !!f && (folded(f.name).includes(q) || folderHit(f.parent ?? '', depth + 1));
       hit.set(id, r);
       return r;
     };
-    return (s) => s.name.toLowerCase().includes(q) || s.host.toLowerCase().includes(q) || folderHit(s.folder ?? '');
+    const place = (s: Session) => (s.session_type === 'AI' ? baseName(s.host) : s.host);
+    return (s) => folded(s.name).includes(q) || folded(place(s)).includes(q) || folderHit(s.folder ?? '');
   }
 
   // 트리 구조: 상위 폴더가 없어진 폴더·세션은 최상위로 본다
@@ -196,7 +198,10 @@
   });
 
   function openPicked() {
-    for (const s of pickedSessions()) app.openSession(s);
+    const list = pickedSessions();
+    const isAi = (s: Session) => s.session_type === 'AI';
+    // AI를 먼저 연다: 마지막에 연 탭이 앞에 오므로, 여러 서버에 한 번에 로그인하려고 친 비밀번호가 AI에게 가지 않게
+    for (const s of [...list.filter(isAi), ...list.filter((s) => !isAi(s))]) app.openSession(s);
   }
 
   function pickedMenu(e: MouseEvent) {
@@ -221,7 +226,12 @@
     picked = new Set([s.id]);
     pickAnchor = s.id;
     const items: MenuItem[] = [
-      { label: t('menu.connect'), icon: 'ti-plug-connected', action: () => app.openSession(s) },
+      ...(s.session_type === 'AI'
+        ? [
+            { label: t('ai.runNew'), icon: 'ti-message-plus', action: () => app.openSession({ ...s, ai_start: '' }) },
+            { label: t('ai.runPick'), icon: 'ti-history', action: () => app.openSession({ ...s, ai_start: 'pick' }) },
+          ]
+        : [{ label: t('menu.connect'), icon: 'ti-plug-connected', action: () => app.openSession(s) }]),
       { label: t('menu.edit'), icon: 'ti-edit', action: () => (app.dialog = { mode: 'edit', session: { ...s } }) },
       {
         label: t('menu.duplicate'),
@@ -243,7 +253,8 @@
   function folderMenu(e: MouseEvent, f: Folder) {
     const blocked = descendants(f.id);
     const items: MenuItem[] = [
-      { label: t('menu.newHere'), icon: 'ti-plus', action: () => (app.dialog = { mode: 'new', type: 'SSH', folder: f.id }) },
+      // 이어서 같은 자리에 종류를 고르는 메뉴가 뜬다
+      { label: t('menu.newHere'), icon: 'ti-plus', action: () => (app.menu = { x: e.clientX, y: e.clientY, items: app.newSessionItems(f.id) }) },
       { label: t('menu.newSubfolder'), icon: 'ti-folder-plus', action: () => app.createFolder(f.id) },
       { label: t('bulk.menu'), icon: 'ti-list-numbers', action: () => (app.bulkOpen = { folder: f.id }) },
       { label: t('menu.rename'), icon: 'ti-edit', action: () => app.renameFolder(f) },
@@ -255,19 +266,14 @@
   }
 
   function moreMenu(e: MouseEvent) {
-    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    app.menu = {
-      x: r.left,
-      y: r.bottom + 4,
-      items: [
-        { label: t('sb.newFolder'), icon: 'ti-folder-plus', action: () => app.createFolder('') },
-        { label: t('bulk.menu'), icon: 'ti-list-numbers', action: () => (app.bulkOpen = { folder: '' }) },
-        { divider: true },
-        { label: t('xfer.import'), icon: 'ti-file-import', action: () => app.importSessions() },
-        { label: t('xfer.export'), icon: 'ti-file-export', action: () => app.exportSessions(false) },
-        { label: t('xfer.exportPw'), icon: 'ti-lock-open', action: () => app.exportSessions(true) },
-      ],
-    };
+    app.dropMenu(e, 'sb-more', [
+      { label: t('sb.newFolder'), icon: 'ti-folder-plus', action: () => app.createFolder('') },
+      { label: t('bulk.menu'), icon: 'ti-list-numbers', action: () => (app.bulkOpen = { folder: '' }) },
+      { divider: true },
+      { label: t('xfer.import'), icon: 'ti-file-import', action: () => app.importSessions() },
+      { label: t('xfer.export'), icon: 'ti-file-export', action: () => app.exportSessions(false) },
+      { label: t('xfer.exportPw'), icon: 'ti-lock-open', action: () => app.exportSessions(true) },
+    ]);
   }
 
   // ── 끌어서 옮기기 (포인터 이벤트) ─────────────────────
@@ -646,6 +652,7 @@
 </script>
 
 {#snippet sessionRow(s: Session, depth: number, flat = false)}
+  {@const look = lookOf(kindOf(s.session_type), s)}
   <div
     class="row item"
     class:active={activeSid === s.id}
@@ -670,7 +677,7 @@
     {#if flat && s.folder && app.folderPaths.get(s.folder)}<span class="path">{app.folderPaths.get(s.folder)}</span>{/if}
     {#if s.favorite && !flat}<i class="ti ti-star fav"></i>{/if}
     {#if s.tmux && s.session_type === 'SSH'}<i class="ti ti-layout-board tmux" title="tmux"></i>{/if}
-    <span class="kind-tag k-{s.session_type.toLowerCase()}">{s.session_type}</span>
+    <span class="kind-tag k-{look.tone}">{look.tag}</span>
   </div>
 {/snippet}
 
@@ -719,10 +726,10 @@
         <button class="clear" aria-label={t('a11y.clear')} onclick={() => (query = '')}><i class="ti ti-x"></i></button>
       {/if}
     </div>
-    <button class="icon-btn" title={t('sb.newSession')} onclick={() => (app.dialog = { mode: 'new', type: 'SSH', folder: '' })}>
+    <button class="icon-btn" title={t('sb.newSession')} aria-haspopup="menu" onclick={(e) => app.dropMenu(e, 'sb-new', app.newSessionItems(''))}>
       <i class="ti ti-plus"></i>
     </button>
-    <button class="icon-btn" title={t('xfer.more')} onclick={moreMenu}><i class="ti ti-dots-vertical"></i></button>
+    <button class="icon-btn" title={t('xfer.more')} aria-haspopup="menu" onclick={moreMenu}><i class="ti ti-dots-vertical"></i></button>
   </div>
 
   <div class="views">

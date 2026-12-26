@@ -1,7 +1,8 @@
 <script lang="ts">
   import { app, type MenuItem } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { KIND_ICONS, sessionAddr, tabName, type Tab } from '../lib/types';
+  import { lookOf, sessionAddr, tabName, type Tab } from '../lib/types';
+  import ActivityMark from './ActivityMark.svelte';
   import { modalOpen } from './Modal.svelte';
   import TabList from './TabList.svelte';
 
@@ -18,7 +19,7 @@
     const next = app.tabs[idx + 1];
     const [back, ahead] = side ? (['Up', 'Down'] as const) : (['Left', 'Right'] as const);
     const items: MenuItem[] = [
-      { label: t('menu.reconnect'), icon: 'ti-refresh', action: () => app.reconnect(tab.id) },
+      { label: t(tab.kind === 'ai' ? 'ai.again' : 'menu.reconnect'), icon: tab.kind === 'ai' ? 'ti-message-plus' : 'ti-refresh', action: () => app.reconnect(tab.id) },
       ...(tab.kind === 'ssh'
         ? [{ label: t('menu.reconnectAs'), icon: 'ti-user-question', action: () => app.reconnectAs(tab.id) }]
         : []),
@@ -42,8 +43,8 @@
     }
   }
 
-  /** 풍선 도움말: 이름(잘려 보일 때가 있다), 이름을 바꾼 탭이면 원래 제목도, 접속 주소 */
-  const tip = (tab: Tab) => [tab.name, tab.title, tab.session && sessionAddr(tab.session)].filter(Boolean).join('\n');
+  /** 풍선 도움말: 이름(잘려 보일 때가 있다), 이름을 바꾼 탭이면 원래 제목도, 접속 주소, 프로그램이 알린 상태 */
+  const tip = (tab: Tab) => [tab.name, tab.title, tab.session && sessionAddr(tab.session), tab.activity && t(`act.${tab.activity}`), tab.aiOff === 'later' && t('ai.pending')].filter(Boolean).join('\n');
 
   /** 탭을 만진 뒤 키보드를 보고 있는 화면으로 돌려준다 (닫히는 메뉴가 옮기는 포커스보다 늦게).
    *  화면이 받지 못하면(연결 전의 RDP, SFTP 등) 보고 있는 탭에 둔다. 끈 탭에 남으면 이어서 친 스페이스가 그 탭을 고른다 */
@@ -250,7 +251,6 @@
   let strip = $state<HTMLDivElement>();
   let canLeft = $state(false);
   let canRight = $state(false);
-  let listPos = $state<{ x: number; y: number } | null>(null);
 
   function updateScroll() {
     if (!strip) return;
@@ -322,7 +322,7 @@
 
   function openList(e: MouseEvent) {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    listPos = listPos ? null : { x: side === 'left' ? r.left : r.right - 370, y: r.bottom + 4 };
+    app.tabList = app.tabList ? null : { x: side === 'left' ? r.left : r.right - 370, y: r.bottom + 4 };
   }
 </script>
 
@@ -337,7 +337,7 @@
     }}><i class="ti ti-plus"></i></button
   >
   {#if app.tabs.length > 1}
-    <button class="list icon-btn" class:on={!!listPos} title={t(side ? 'tabs.search' : 'tabs.all')} data-tablist-toggle onclick={openList}>
+    <button class="list icon-btn" class:on={!!app.tabList} title={t(side ? 'tabs.search' : 'tabs.all')} data-tablist-toggle onclick={openList}>
       <i class="ti {side ? 'ti-search' : 'ti-chevron-down'}"></i>{#if canLeft || canRight}<span class="n">{app.tabs.length}</span>{/if}
     </button>
   {/if}
@@ -356,6 +356,7 @@
   {#key !side}
     <div class="tabs" role="tablist" aria-label={t('tabs.all')} aria-orientation={side ? 'vertical' : 'horizontal'} bind:this={strip} onscroll={updateScroll} onwheel={onWheel}>
       {#each app.tabs as tab (tab.id)}
+        {@const look = lookOf(tab.kind, tab.session)}
         <div
           class="tab"
           data-tab={tab.id}
@@ -373,8 +374,10 @@
           onauxclick={(e) => onAux(e, tab)}
           oncontextmenu={(e) => menu(e, tab)}
         >
-          <span class="dot {tab.status}"></span>
-          <i class="ti {KIND_ICONS[tab.kind]} kc-{tab.kind}"></i>
+          <!-- 위쪽에서는 상태가 점 자리에 나온다 (탭이 좁아도 이름이 밀려나지 않게. 끊긴 것은 점으로). 옆 목록에서는 오른쪽에 -->
+          {#if tab.activity && !side && tab.status === 'connected'}<ActivityMark activity={tab.activity} />
+          {:else}<span class="dot {tab.aiOff === 'later' ? '' : tab.status}"></span>{/if}
+          <i class="ti {look.icon} kc-{look.tone}"></i>
           {#if tab.id === naming}
             <!-- data-shortcut-input: 치는 동안 앱 단축키(탭 닫기 등)가 듣지 않는다 (App.svelte)
                  blur: 다른 앱에 다녀오는 것이면(activeElement가 그대로) 열어 둔다 -->
@@ -391,12 +394,15 @@
             />
           {:else}
             <span class="title">{tabName(tab)}</span>
+            {#if tab.activity && side}<span class="mark"><ActivityMark activity={tab.activity} long={width >= 180} /></span>{/if}
             {#if app.receivesBroadcast(tab)}
               <i class="ti ti-broadcast bc" title={t('st.multiOn')}></i>
             {/if}
+            <!-- 다른 탭을 닫아도 보던 화면에 포커스가 남게 -->
             <button
               class="close"
               aria-label={t('menu.close')}
+              onmousedown={(e) => e.preventDefault()}
               onclick={(e) => {
                 e.stopPropagation();
                 app.closeTab(tab.id);
@@ -413,8 +419,8 @@
     {/if}
     {@render buttons()}
   {/if}
-  {#if listPos}
-    <TabList x={listPos.x} y={listPos.y} onclose={() => (listPos = null)} />
+  {#if app.tabList}
+    <TabList x={app.tabList.x} y={app.tabList.y} onclose={() => (app.tabList = null)} />
   {/if}
   <!-- 선택한 탭 전용 도구 버튼 (예: RDP의 Ctrl+Alt+Del · Win · 전체 화면) -->
   {#if app.activeId && app.paneActions[app.activeId]?.length}
@@ -665,6 +671,10 @@
   .tab:hover .close,
   .top .active .close {
     display: flex;
+  }
+  /* 옆 목록에서는 ✕가 상태 자리에 나온다 */
+  .side .tab:hover .mark {
+    display: none;
   }
   .close:hover {
     background: var(--bg-hover);

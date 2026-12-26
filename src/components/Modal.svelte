@@ -19,18 +19,33 @@
 
 <script lang="ts">
   import { onMount, type Snippet } from 'svelte';
+  import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
 
   let {
     title,
+    icon,
+    onpick,
     width = 460,
     onclose,
     children,
     footer,
-  }: { title: string; width?: number; onclose: () => void; children: Snippet; footer?: Snippet } = $props();
+  }: {
+    title: string;
+    /** 제목 앞 아이콘의 클래스 ("ti-terminal-2 kc-ssh") */
+    icon?: string;
+    /** 있으면 제목이 드롭다운 단추가 된다 */
+    onpick?: (e: MouseEvent) => void;
+    width?: number;
+    onclose: () => void;
+    children: Snippet;
+    footer?: Snippet;
+  } = $props();
 
-  // 바깥을 눌렀다 뗐을 때만 닫기 (입력창에서 드래그하다 바깥에서 놓는 경우 방지)
+  // 바깥을 눌렀다 뗐을 때만 닫기 (입력창에서 드래그하다 바깥에서 놓는 경우 방지).
+  // 창 안에서 연 드롭다운을 닫으려고 바깥을 누른 것이면 창은 그대로 둔다 (적던 내용이 사라지지 않게). mousedown 때는 이미 닫혀 있어 pointerdown에 본다
   let downOnBackdrop = false;
+  let menuOpen = false;
 
   const me = Symbol();
   let dialog: HTMLDivElement;
@@ -42,6 +57,7 @@
     // 창을 열기 전 포커스(터미널 등)를 기억했다가 닫을 때 돌려준다.
     // 창이 떠 있는 동안 키 입력이 뒤의 터미널로 들어가지 않게 포커스를 창 안으로 옮긴다
     const before = document.activeElement as HTMLElement | null;
+    const viewed = app.activeId;
     const timer = setTimeout(() => {
       if (dialog.contains(document.activeElement)) return;
       // 입력칸이 있으면 첫 입력칸, 없으면 확인 버튼(맨 오른쪽 버튼)
@@ -53,15 +69,23 @@
       clearTimeout(timer);
       const i = stack.indexOf(me);
       if (i >= 0) stack.splice(i, 1);
-      // 다른 창이 이어서 뜨지 않았을 때만 포커스를 돌려준다
-      if (!stack.length && before?.isConnected) setTimeout(() => before.focus(), 0);
+      setTimeout(() => {
+        if (stack.length) {
+          // 아래에 창이 남아 있으면 그 창에서 치던 칸으로 (그 위에 스스로 뜬 확인창에 답한 뒤)
+          if (before?.closest('.modal')) before.focus();
+          return;
+        }
+        // 이 창에서 새 탭을 열었으면 앞의 곳으로 돌려주지 않는다: 이어서 친 ID나 비밀번호가 새 탭 대신 앞의 터미널이나 검색창에 들어간다
+        app.returnFocus(app.activeId === viewed ? before : null);
+      }, 0);
     };
   });
 
   function onKeydown(e: KeyboardEvent) {
-    if (stack[stack.length - 1] !== me) return;
+    if (stack[stack.length - 1] !== me || app.menu) return; // 드롭다운이 떠 있으면 키는 드롭다운의 것이다
     // 겹친 창(설정 위의 확인창 등)에서는 맨 위 창만 닫고, 한글 조합 중 Esc는 무시한다
     if (e.key === 'Escape' && !e.isComposing) {
+      if ((e.target as HTMLElement)?.dataset?.shortcutInput) return; // 단축키를 받는 칸의 Esc는 그 칸을 그만두는 것이다
       // 같은 Esc가 뒤의 터미널로 가서 탭이 닫히는 일이 없게 여기서 끝낸다
       e.preventDefault();
       e.stopPropagation();
@@ -93,7 +117,8 @@
    * 창 안쪽의 처리기가 먼저 돌도록 버블링 단계에서 받고, 안쪽에서 preventDefault 했으면 건드리지 않는다
    */
   function onEnter(e: KeyboardEvent) {
-    if (e.key !== 'Enter' || e.isComposing || e.defaultPrevented) return;
+    // 누르고 있는 Enter는 받지 않는다 (위에 뜬 확인창에 답한 Enter가 이어져 이 창까지 저장되지 않게)
+    if (e.key !== 'Enter' || e.repeat || e.isComposing || e.defaultPrevented) return;
     if (e.altKey || e.shiftKey || e.ctrlKey || e.metaKey) return;
     if (stack[stack.length - 1] !== me) return;
     const el = e.target as HTMLElement | null;
@@ -114,12 +139,24 @@
 <div
   class="backdrop"
   role="presentation"
-  onmousedown={(e) => (downOnBackdrop = e.target === e.currentTarget)}
+  onpointerdown={() => (menuOpen = !!app.menu)}
+  onmousedown={(e) => {
+    // 더블클릭의 두 번째는 바깥을 누른 것으로 치지 않는다 (단추를 더블클릭하면 첫 누름에 뜬 이 창의 바탕을 두 번째가 누른다)
+    const keep = menuOpen || e.detail > 1;
+    downOnBackdrop = e.target === e.currentTarget && !keep;
+    if (keep && e.target === e.currentTarget) e.preventDefault(); // 치던 칸에 포커스를 남긴다
+  }}
   onclick={(e) => downOnBackdrop && e.target === e.currentTarget && onclose()}
 >
   <div class="modal" role="dialog" aria-modal="true" aria-label={title} style:width="{width}px" tabindex="-1" bind:this={dialog} onkeydown={onEnter}>
     <header>
-      <h3>{title}</h3>
+      <h3>
+        {#if icon}<i class="ti {icon}"></i>{/if}
+        {#if onpick}
+          <!-- 포커스를 치던 칸에 남긴다 -->
+          <button class="pick" type="button" aria-haspopup="menu" onmousedown={(e) => e.preventDefault()} onclick={onpick}>{title}<i class="ti ti-chevron-down"></i></button>
+        {:else}{title}{/if}
+      </h3>
       <button class="icon-btn" aria-label={t('a11y.close')} onclick={onclose}><i class="ti ti-x"></i></button>
     </header>
     <div class="body">{@render children()}</div>
@@ -156,11 +193,42 @@
     justify-content: space-between;
     padding: 14px 14px 10px 18px;
   }
+  header > .icon-btn {
+    flex: none;
+  }
   h3 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    overflow-wrap: anywhere; /* 띄어쓰기 없는 긴 파일 이름이 ✕를 창 밖으로 밀어내지 않게 */
     margin: 0;
     font-size: 15px;
     font-weight: 600;
     color: var(--text-strong);
+  }
+  h3 > i {
+    font-size: 19px;
+  }
+  .pick {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin: -3px 0 -3px -6px;
+    padding: 3px 6px;
+    border-radius: 5px;
+    font: inherit;
+    color: inherit;
+  }
+  .pick:hover {
+    background: var(--bg-hover);
+  }
+  .pick:focus-visible {
+    outline: 2px solid var(--accent);
+  }
+  .pick i {
+    font-size: 12px;
+    color: var(--text-dim);
   }
   .body {
     padding: 4px 18px 16px;

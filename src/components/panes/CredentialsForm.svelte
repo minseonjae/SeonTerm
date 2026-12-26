@@ -4,7 +4,7 @@
   // passwordOnly: VNC처럼 비밀번호만 묻는 경우
   import { t } from '../../lib/i18n';
   import { sessionAddr, type Session } from '../../lib/types';
-  import { namingTab } from '../Modal.svelte';
+  import { modalOpen, namingTab } from '../Modal.svelte';
 
   let {
     session,
@@ -26,7 +26,7 @@
   }
 
   function focus(el: HTMLInputElement) {
-    setTimeout(() => namingTab() || el.focus(), 30);
+    setTimeout(() => namingTab() || modalOpen() || el.focus(), 30);
   }
 </script>
 

@@ -7,6 +7,7 @@ macro_rules! dlog {
     };
 }
 
+mod ai;
 mod cert_pin;
 mod ftp;
 mod local_fs;
@@ -182,6 +183,8 @@ pub fn run() {
             system::default_shell,
             shells::list_shells,
             shells::resolve_shell,
+            ai::ai_command,
+            ai::check_project_dir,
             system::open_log_directory,
             system::open_notices,
             system::clipboard_read,

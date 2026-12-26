@@ -2,7 +2,8 @@
   // 전체 탭 목록 (탭이 많을 때 검색해서 바로 이동)
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { KIND_ICONS, sessionAddr, tabName, type Tab } from '../lib/types';
+  import { folded, lookOf, sessionAddr, tabName, type Tab } from '../lib/types';
+  import ActivityMark from './ActivityMark.svelte';
 
   let { x, y, onclose }: { x: number; y: number; onclose: () => void } = $props();
 
@@ -12,10 +13,10 @@
   let listEl = $state<HTMLDivElement>();
 
   const filtered = $derived.by(() => {
-    const q = query.trim().toLowerCase();
+    const q = folded(query.trim());
     if (!q) return app.tabs;
     return app.tabs.filter((tab) =>
-      [tab.name, tab.title, tab.session?.host, tab.session?.username, tab.kind].some((v) => v?.toLowerCase().includes(q)),
+      [tab.name, tab.title, tab.session?.host, tab.session?.username, lookOf(tab.kind, tab.session).tag].some((v) => v && folded(v).includes(q)),
     );
   });
 
@@ -64,6 +65,8 @@
   function focus(node: HTMLInputElement) {
     setTimeout(() => node.focus(), 10);
   }
+  // 닫히면 보는 화면으로 돌려준다
+  $effect(() => () => void setTimeout(() => app.returnFocus(null), 0));
 
   // 화면 오른쪽 밖으로 나가지 않게
   const left = $derived(Math.max(8, Math.min(x, window.innerWidth - 380)));
@@ -71,7 +74,17 @@
 
 <svelte:window onmousedowncapture={onWindowDown} onblur={onclose} />
 
-<div class="tablist" bind:this={el} style:left="{left}px" style:top="{y}px" role="dialog" aria-label={t('tabs.all')}>
+<!-- 입력칸 밖을 눌러도 포커스가 입력칸에 남게 한다 (빠지면 Esc·Enter가 뒤의 터미널로 간다) -->
+<div
+  class="tablist"
+  bind:this={el}
+  style:left="{left}px"
+  style:top="{y}px"
+  role="dialog"
+  aria-label={t('tabs.all')}
+  tabindex="-1"
+  onmousedown={(e) => !(e.target instanceof HTMLInputElement) && e.preventDefault()}
+>
   <div class="search">
     <i class="ti ti-search"></i>
     <input bind:value={query} placeholder={t('tabs.search')} spellcheck="false" use:focus onkeydown={onKey} />
@@ -79,6 +92,7 @@
   </div>
   <div class="list" bind:this={listEl} role="listbox">
     {#each filtered as tab, i (tab.id)}
+      {@const look = lookOf(tab.kind, tab.session)}
       <div
         class="item"
         class:cur={i === cursor}
@@ -94,10 +108,11 @@
         }}
         onmousemove={() => (cursor = i)}
       >
-        <span class="dot {tab.status}"></span>
-        <i class="ti {KIND_ICONS[tab.kind]} kc-{tab.kind}"></i>
+        <span class="dot {tab.aiOff === 'later' ? '' : tab.status}"></span>
+        <i class="ti {look.icon} kc-{look.tone}"></i>
         <span class="title">{tabName(tab)}</span>
-        {#if tab.session}<span class="host">{sessionAddr(tab.session, false)}</span>{/if}
+        {#if tab.activity}<ActivityMark activity={tab.activity} long />
+        {:else if tab.session}<span class="host">{sessionAddr(tab.session, false)}</span>{/if}
         <button
           class="close"
           aria-label={t('menu.close')}

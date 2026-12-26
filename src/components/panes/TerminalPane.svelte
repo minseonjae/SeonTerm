@@ -1,6 +1,6 @@
 <script lang="ts">
-  // SSH(시스템 ssh 명령)와 로컬 셸을 xterm.js로 보여주는 터미널
-  import { onMount } from 'svelte';
+  // SSH(시스템 ssh 명령)와 로컬 셸, AI 코딩 도구(Claude Code 등)를 xterm.js로 보여주는 터미널
+  import { onMount, untrack } from 'svelte';
   import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
   import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -10,11 +10,12 @@
   import { resolveTheme, TERMINAL_THEMES } from '../../lib/theme';
   import { IS_MAC } from '../../lib/shortcuts';
   import type { UnlistenFn } from '@tauri-apps/api/event';
-  import { app, LINE_END, MOUSE_REPORT, TEXT_INPUT, typedLength, type CursorState } from '../../lib/state.svelte';
-  import { canTakeFocus, namingTab } from '../Modal.svelte';
+  import { app, LINE_END, MOUSE_REPORT, SOFT_ENTER, TEXT_INPUT, typedLength, type CursorState } from '../../lib/state.svelte';
+  import { canTakeFocus, modalOpen, namingTab } from '../Modal.svelte';
   import { t } from '../../lib/i18n';
   import * as api from '../../lib/api';
-  import type { Tab } from '../../lib/types';
+  import { isStatusQuery, ProgramStatus, STATUS_REPLY } from '../../lib/progstatus';
+  import { AI_TOOLS, type Tab } from '../../lib/types';
   import { cleanHost, describeForward, forwardArgs, isSafeHost, isSafeUser, validForwards } from '../../lib/forward';
 
   let { tab, visible }: { tab: Tab; visible: boolean } = $props();
@@ -24,6 +25,8 @@
   let fit: FitAddon;
   // svelte-ignore state_referenced_locally
   const id = tab.id; // 탭 id는 바뀌지 않음
+  // svelte-ignore state_referenced_locally
+  const isAi = tab.kind === 'ai';
 
   // 입력 처리 모드: 서버 연결 확인 중 / 사용자명 입력 대기 / 정상 / 연결 끊김(Enter·Tab·Esc 대기)
   let mode: 'checking' | 'login' | 'live' | 'ended' = 'live';
@@ -183,7 +186,8 @@
     if (disposed) return;
     activeAt = Date.now();
     const text = decoder.decode(bytes, { stream: true });
-    term.write(app.settings.highlight_keywords ? highlight(text) : text);
+    // AI 도구의 글은 스스로 색을 입힌 것이고 조금씩 고쳐 그린다. 키워드 색을 넣으면 낱말 중간에서 색이 갈린다
+    term.write(app.settings.highlight_keywords && !isAi ? highlight(text) : text);
     // 아래는 로그인 단계에서만 필요하다 (비밀번호 자동 입력, 로그인 완료 판정).
     // 로그인 뒤에는 tailLine을 쓰는 곳이 없으므로 출력 조각마다 하는 치환·분리를 건너뛴다
     if (tab.kind !== 'ssh' || logEnabled) return;
@@ -460,10 +464,16 @@
 
   function onExit() {
     if (disposed) return;
-    if (tab.kind === 'local') {
+    if (isAi && !launched) {
+      failAi(t('ai.early'));
+      return;
+    }
+    if (tab.kind === 'local' || isAi) {
       app.closeTab(id);
       return;
     }
+    status.ended();
+    syncStatus();
     mode = 'ended';
     connNo++;
     app.setStatus(id, 'disconnected');
@@ -490,6 +500,20 @@
     // 다른 탭에서 온 붙여넣기는 붙여넣기 표시(ESC[200~ … ESC[201~)를 뗀다.
     // 원래 탭의 셸이 켠 모드라서, 그 모드가 아닌 셸(네트워크 장비 등)에는 "200~"가 글자로 찍힌다
     if (!fromSelf || !term.modes.bracketedPasteMode) data = data.replace(/\x1b\[20[01]~/g, '');
+    if (isAi) {
+      // 켜지 못했으면 Enter로 다시 켜고(그사이 고친 세션으로) Esc로 닫는다
+      if (tab.status === 'error') {
+        if (data === '\x1b') app.closeTab(id);
+        if (data !== '\r') return;
+        const once = tab.session!.ai_start; // 이번만 지난 대화에서 고르기로 연 것일 수 있다
+        app.refreshSession(id)!.ai_start = once;
+        app.setStatus(id, 'connected');
+        startAi();
+        return;
+      }
+      api.writePty(id, data).catch(() => {}); // 아래는 셸의 프롬프트와 로그인을 알아보는 일이다
+      return;
+    }
     if (mode === 'checking') return;
     if (mode === 'ended') {
       if (data === '\r') {
@@ -611,6 +635,51 @@
       app.setStatus(id, 'error', String(e));
     }
   }
+
+  /** 셸이 시작 파일을 다 읽고 도구를 켜는 데까지 왔는가 */
+  let launched = false;
+  /** 켠 도구가 한 번 끝나 셸이 남은 적이 있는가. 그 뒤로는 사용자가 셸에서 다시 켠 것이라 끝나도 표시(app=seonterm)가 없다 */
+  let left = false;
+  function failAi(why: string, help = '') {
+    const name = AI_TOOLS.find((x) => x.id === tab.session?.tool)?.name ?? tab.session?.tool ?? '';
+    term.write(`\r\n\x1b[31m${t('ai.failed', { name })}\r\n${why}\x1b[0m\r\n${help && help + '\r\n'}${t('ai.retry')}\r\n`);
+    app.setStatus(id, 'error', why);
+  }
+
+  /** 프로젝트 폴더에서 AI 도구를 켠다. 도구가 끝나면 그 폴더의 셸이 남는다 (Rust ai.rs) */
+  async function startAi() {
+    const s = tab.session!; // 연 때의 것을 쓴다 (이번만 지난 대화에서 고르기로 연 것일 수 있다)
+    app.setAiOff(id, undefined);
+    launched = left = false;
+    const tool = AI_TOOLS.find((x) => x.id === s.tool);
+    try {
+      if (!tool) throw t('ai.unknown');
+      const url = tool.setup.replace('{lang}', app.settings.language === 'en' ? 'en' : 'ko');
+      const missing = t('ai.missing', { name: tool.name, url, key: IS_MAC ? '⌘' : 'Ctrl' }).replace(/\n/g, '\r\n');
+      const { command, args } = await api.aiCommand({ tool: tool.id, dir: s.host, start: s.ai_start ?? '', remote: tool.remote && !!s.ai_remote, name: s.name, missing });
+      await api.spawnPty({ sessionId: id, command, args, rows: term.rows, cols: term.cols, cwd: s.host }, onOutput);
+      if (disposed) api.closePty(id).catch(() => {});
+    } catch (e) {
+      if (disposed) return;
+      const lost = String(e).startsWith('AI_NO_FOLDER');
+      const saved = app.sessions.some((x) => x.id === s.id);
+      failAi(lost ? t('ai.noFolder', { path: s.host }) : String(e), lost && saved ? t('ai.fixFolder') : '');
+    }
+  }
+
+  // ── 터미널 안의 프로그램이 스스로 알리는 상태 (OSC 7501). 로컬·SSH 터미널에서 직접 켠 Claude Code 등도 알린다 ──
+  const status = new ProgramStatus();
+  /** 탭에 보일 상태를 맞춘다. 지금 보고 있는 탭이면 끝남·실패는 이미 본 것이다 (분할 화면의 다른 칸은 아니다: 다른 칸에 치느라 못 봤을 수 있다) */
+  function syncStatus() {
+    if (app.activeId === id && document.hasFocus()) status.seen();
+    app.setActivity(id, status.activity);
+  }
+  let show = () => {};
+  const shown = new Promise<void>((r) => (show = r));
+  $effect(() => {
+    if (visible) show();
+    if (app.activeId === id) untrack(syncStatus);
+  });
 
   /** 접속할 서버 포트로 먼저 연결해 보고, 되면 ID 입력(login as:)을 띄운다.
    *  점프 호스트를 쓰면 대상 서버 대신 점프 호스트로 확인한다. */
@@ -770,6 +839,11 @@
     else term.clearSelection();
   }
 
+  /** 링크는 Ctrl(⌘)+클릭으로 기본 브라우저에서 연다 (그냥 클릭은 선택·복사와 겹침) */
+  function openLink(e: MouseEvent, uri: string) {
+    if (e.ctrlKey || e.metaKey) api.openUrl(uri).catch((err) => app.toast(String(err), 'error'));
+  }
+
   onMount(() => {
     term = new Terminal({
       fontFamily: app.settings.font_family,
@@ -784,17 +858,15 @@
       // macOS: 설정에서 켜면 Option을 Meta로 (Option+B/F 단어 이동 등)
       macOptionIsMeta: IS_MAC && app.settings.mac_option_meta,
       theme: TERMINAL_THEMES[resolveTheme(app.settings.theme)],
+      // 글자 뒤에 숨은 링크(OSC 8. Claude Code 등이 쓴다)도 보이는 주소와 똑같이 연다. 정하지 않으면 xterm이 그냥 클릭에도 확인창을 띄운다.
+      // 글자와 다른 곳으로 갈 수 있으므로 가리키면 진짜 주소를 보여 준다
+      linkHandler: { activate: openLink, hover: (_e, uri) => (host.title = uri), leave: () => (host.title = '') },
     });
     fit = new FitAddon();
     search = new SearchAddon();
     term.loadAddon(fit);
     term.loadAddon(search);
-    // 링크는 Ctrl(⌘)+클릭으로 기본 브라우저에서 연다 (그냥 클릭은 선택·복사와 겹침)
-    term.loadAddon(
-      new WebLinksAddon((e, uri) => {
-        if (e.ctrlKey || e.metaKey) api.openUrl(uri).catch((err) => app.toast(String(err), 'error'));
-      }),
-    );
+    term.loadAddon(new WebLinksAddon(openLink));
     term.open(host);
     // GPU(WebGL)로 그리기 — 출력이 많을 때 훨씬 부드럽다. 안 되는 PC면 기본 방식으로 자동 전환
     try {
@@ -821,8 +893,57 @@
     };
     host.addEventListener('wheel', onWheel, { passive: false, capture: true });
 
+    // 한글을 조합하는 중에 다른 곳을 누르면 마지막 글자가 사라지지 않게 먼저 보낸다.
+    // xterm은 조합이 끝난 글자를 조금 뒤에 입력칸에서 읽는데, 포커스를 잃으면 그 칸을 바로 비운다 (빈 것을 읽으므로 두 번 들어가지는 않는다)
+    let composed = '';
+    host.addEventListener('compositionend', (e) => {
+      composed = e.data;
+      setTimeout(() => (composed = ''), 0);
+    }, true);
+    host.addEventListener('blur', () => {
+      // 동시 입력에서 뺀 칸이면 그 칸에 바로 넣는다. 다른 칸을 누른 것이면 보는 탭이 먼저 바뀌어 있어, sendInput은 새로 누른 칸으로 보낸다
+      if (composed && app.broadcast && tab.excluded) handleInput(composed.normalize('NFC'), true);
+      else if (composed) app.sendInput(id, composed.normalize('NFC'));
+      composed = '';
+    }, true);
+
+    term.parser.registerOscHandler(7501, (data) => {
+      // app=seonterm은 Rust ai.rs가 도구를 켜기 바로 앞과 끝난 뒤에 남기는 표시다. 끝난 뒤 그 셸에서 도구를 다시 켜면 물음이 온다
+      launched = true;
+      if (data === 'state=clear:app=seonterm') left = true;
+      if (isAi) app.setAiOff(id, left && data.startsWith('state=clear') && !data.includes('id=') ? 'over' : undefined);
+      if (isStatusQuery(data)) api.writePty(id, STATUS_REPLY).catch(() => {}); // 물어본 프로그램에만 답한다
+      else {
+        status.apply(data);
+        syncStatus();
+      }
+      return true;
+    });
+    term.onTitleChange((title) => {
+      status.applyTitle(title);
+      syncStatus();
+    });
+    // 터미널 초기화(reset 명령)는 모든 상태를 지운다
+    term.parser.registerEscHandler({ final: 'c' }, () => {
+      status.clear();
+      syncStatus();
+      return false;
+    });
+    // 셸 프롬프트가 새로 나왔다: 갑자기 끝난 프로그램의 "일하는 중"이 남지 않게
+    term.parser.registerOscHandler(133, (data) => {
+      if (data.startsWith('A')) {
+        status.ended();
+        syncStatus();
+      }
+      return false;
+    });
+
+    // AI 도구에서는 Shift+Enter가 줄바꿈이다 (Enter와 똑같이 보내면 쓰던 글이 바로 제출된다).
+    // 여기서 직접 보내면 조합 중이던 한글 글자가 줄바꿈 뒤로 밀리므로, xterm이 처리하게 두고 나온 '\r'만 바꾼다 (onData)
+    let softEnter = false;
     // Ctrl+Shift+C / Ctrl+Shift+V 복사·붙여넣기
     term.attachCustomKeyEventHandler((e) => {
+      if (e.type !== 'keyup') softEnter = isAi && tab.aiOff !== 'over' && e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;
       if (e.type !== 'keydown') return true;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyC') {
         e.preventDefault();
@@ -843,14 +964,21 @@
     // 터미널이 스스로 보내는 답은 물어본 서버에만 보낸다 (동시 입력으로 퍼지면 다른 탭의 명령 줄에 글자로 찍힌다)
     // 대체 화면(vim, less 등)에서 휠을 굴리면 xterm이 화살표 키로 바꿔 보내므로, 마우스로 생긴 것인지 함께 알린다
     const byMouse = () => /^(?:wheel|mouse|pointer|click)/.test(window.event?.type ?? '');
-    term.onData((d) => (TERM_REPLY.test(d) ? handleInput(d, true) : app.sendInput(id, d.normalize('NFC'), byMouse())));
+    term.onData((d) => {
+      if (TERM_REPLY.test(d)) return handleInput(d, true);
+      if (softEnter && d === '\r') {
+        softEnter = false;
+        d = SOFT_ENTER;
+      }
+      app.sendInput(id, d.normalize('NFC'), byMouse());
+    });
     term.onResize(({ rows, cols }) => api.resizePty(id, rows, cols).catch(() => {}));
     term.onLineFeed(() => feeds++);
     term.buffer.onBufferChange(({ type }) => {
       // 아무것도 치지 않았는데 대체 화면이 켜졌으면 로그인할 때 저절로 붙은 tmux다
       inTmux = !!tab.session?.tmux || (type === 'alternate' && (!starts.normal.length || /\b(?:tmux|screen|byobu|zellij)\b/.test(sent.text)));
     });
-    app.registerInput(id, handleInput, { text: cursorText, state: () => cursorState(), secret: secretKind, engaged, idle });
+    app.registerInput(id, handleInput, { text: cursorText, state: () => (!isAi ? cursorState() : secretText() ? 'secret' : 'busy'), secret: secretKind, engaged, idle });
     app.registerFocus(id, () => term.focus());
 
     const ro = new ResizeObserver(() => refit());
@@ -865,7 +993,12 @@
         return;
       }
       unlisten.push(off);
-      if (tab.kind === 'local') {
+      if (isAi) {
+        if (tab.aiOff === 'later') await shown;
+        if (disposed) return;
+        refit();
+        await startAi();
+      } else if (tab.kind === 'local') {
         await startLocal();
       } else if (tab.session?.username) {
         await startSsh(tab.session.username);
@@ -937,10 +1070,13 @@
       if (disposed) return;
       refit();
       term.refresh(0, term.rows - 1);
-      if (active && !namingTab() && (!findOpen || document.activeElement !== findInput)) term.focus();
+      // 창에 치는 중에 보던 탭이 스스로 닫혀 이 탭으로 넘어왔으면, 치던 비밀번호가 여기로 들어오지 않게 둔다
+      if (active && !modalOpen() && !namingTab() && (!findOpen || document.activeElement !== findInput)) term.focus();
     });
   });
 </script>
+
+<svelte:window onfocus={() => app.activeId === id && syncStatus()} />
 
 <div class="wrap" style:background={termTheme.background}>
   <div class="term" bind:this={host} oncontextmenu={onContext} role="presentation"></div>

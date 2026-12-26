@@ -3,6 +3,7 @@
   import { t } from '../lib/i18n';
   import { sessionAddr, tabName } from '../lib/types';
   import TerminalPane from './panes/TerminalPane.svelte';
+  import ActivityMark from './ActivityMark.svelte';
   import Toasts from './Toasts.svelte';
   import Welcome from './Welcome.svelte';
 
@@ -51,6 +52,7 @@
           <span class="dot {tab.status}"></span>
           <span class="title">{tabName(tab)}</span>
           <span class="host">{tab.session ? sessionAddr(tab.session, false) : ''}</span>
+          {#if tab.activity}<ActivityMark activity={tab.activity} long />{/if}
           {#if app.broadcast && (tab.kind === 'ssh' || tab.kind === 'local')}
             <button
               class="icon-btn"
@@ -62,11 +64,18 @@
               <i class="ti {tab.excluded ? 'ti-broadcast-off' : 'ti-broadcast'}"></i>
             </button>
           {/if}
-          <button class="icon-btn" title={t('menu.close')} onclick={() => app.closeTab(tab.id)}><i class="ti ti-x"></i></button>
+          <!-- 누른 칸으로 옮겨 가지 않게: 옮겨 갔다가 닫히면 치던 칸이 아니라 닫은 칸의 옆 칸이 이어서 친 글자를 받는다. 포커스도 치던 칸에 남긴다 -->
+          <button
+            class="icon-btn"
+            title={t('menu.close')}
+            onpointerdown={(e) => e.stopPropagation()}
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => app.closeTab(tab.id)}><i class="ti ti-x"></i></button
+          >
         </div>
       {/if}
       <div class="pane-body">
-        {#if tab.kind === 'ssh' || tab.kind === 'local'}
+        {#if tab.kind === 'ssh' || tab.kind === 'local' || tab.kind === 'ai'}
           <TerminalPane {tab} visible={idx !== -1} />
         {:else if tab.kind === 'sftp' || tab.kind === 'ftp' || tab.kind === 's3'}
           {#await SftpPane() then m}<m.default {tab} visible={idx !== -1} />{/await}

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app, type DialogState } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { DEFAULT_PORTS, DEFAULT_RDP, FTPS_IMPLICIT_PORT, SESSION_TYPES, type PortForward, type RdpOptions, type Session, type SessionType } from '../lib/types';
+  import { DEFAULT_PORTS, DEFAULT_RDP, FTPS_IMPLICIT_PORT, KIND_ICONS, SESSION_TYPES, kindOf, type PortForward, type RdpOptions, type Session, type SessionType } from '../lib/types';
   import Modal from './Modal.svelte';
   import { open as openFile } from '@tauri-apps/plugin-dialog';
   import { checkForward, cleanHost } from '../lib/forward';
@@ -129,7 +129,15 @@
   let showPw = $state(false);
   let error = $state('');
 
-  const title = dlg.mode === 'quick' ? t('dlg.quick') : dlg.mode === 'new' ? t('dlg.new') : t('dlg.edit');
+  // 창마다 한 종류의 항목만 보인다. 제목을 누르면 종류를 바꿀 수 있고, 적어 둔 값은 그대로 남는다 (같은 서버를 SSH와 SFTP로 둘 다 만들 때)
+  const title = $derived(t(dlg.mode === 'quick' ? 'tb.quickTip' : dlg.mode === 'new' ? 'dlg.newOf' : 'dlg.editOf', { type }));
+  function openTypes(e: MouseEvent) {
+    app.dropMenu(
+      e,
+      'type',
+      SESSION_TYPES.map((x) => ({ ...app.typeItem(x.type, () => pickType(x.type)), ...(x.type === type && { icon: 'ti-check' }) })),
+    );
+  }
 
   /** 종류별 기본 포트 (암묵적 FTPS는 990) */
   const defaultPort = (tp: SessionType, sec = ftpSecurity) => (tp === 'FTP' && sec === 'implicit' ? FTPS_IMPLICIT_PORT : DEFAULT_PORTS[tp]);
@@ -257,22 +265,14 @@
 </script>
 
 <!-- 포트 포워딩 줄이 있으면 한 줄에 들어가도록 조금 넓힌다 -->
-<Modal {title} width={type === 'SSH' && showFwd && forwards.length ? 580 : 480} onclose={() => (app.dialog = null)}>
+<Modal
+  {title}
+  icon="{KIND_ICONS[kindOf(type)]} kc-{type.toLowerCase()}"
+  onpick={openTypes}
+  width={type === 'SSH' && showFwd && forwards.length ? 580 : 480}
+  onclose={() => (app.dialog = null)}
+>
   <div class="form" role="presentation" onkeydown={onKeydown}>
-    <div class="types" role="radiogroup">
-      {#each SESSION_TYPES as tp}
-        <button
-          class="type"
-          class:on={type === tp.type}
-          role="radio"
-          aria-checked={type === tp.type}
-          onclick={() => pickType(tp.type)}
-        >
-          <i class="ti {tp.icon} kc-{tp.type.toLowerCase()}"></i>{tp.type}
-        </button>
-      {/each}
-    </div>
-
     {#if type !== 'S3'}
     <div class="row">
       <label class="grow">
@@ -546,7 +546,7 @@
 
   {#snippet footer()}
     <button class="btn" onclick={() => (app.dialog = null)}>{t('dlg.cancel')}</button>
-    {#if dlg.mode === 'quick'}
+    {#if !saveToList}
       <button class="btn primary" onclick={() => submit(true)}><i class="ti ti-plug-connected"></i>{t('dlg.connect')}</button>
     {:else}
       <button class="btn" onclick={() => submit(false)}>{t('dlg.save')}</button>
@@ -560,38 +560,6 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-  }
-  .types {
-    display: grid;
-    grid-template-columns: repeat(6, 1fr);
-    gap: 6px;
-    margin-bottom: 4px;
-  }
-  .type {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 4px;
-    padding: 10px 0 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    color: var(--text-dim);
-    font-size: 12px;
-  }
-  .type i {
-    font-size: 22px;
-  }
-  .type:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }
-  .type:hover {
-    background: var(--bg-hover);
-  }
-  .type.on {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--text-strong);
   }
   label {
     display: flex;

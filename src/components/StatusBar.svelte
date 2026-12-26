@@ -3,6 +3,7 @@
   import { t } from '../lib/i18n';
   import { describeForward, validForwards } from '../lib/forward';
   import { sessionAddr, tabName } from '../lib/types';
+  import ActivityMark from './ActivityMark.svelte';
 
   const tab = $derived(app.activeTab);
   // 긴 이름이 오른쪽의 동시 입력 버튼을 밀어내지 않게 줄인다
@@ -27,38 +28,48 @@
 </script>
 
 <footer class="status">
-  {#if tab}
-    <span class="cell st-{tab.status}">
-      <i class="ti {statusIcon[tab.status]}"></i>
-      {t(`st.${tab.status}`, { name })}
-    </span>
-    {#if tab.session}
-      <span class="cell mono dim">{sessionAddr(tab.session)}</span>
-    {/if}
-    {#if forwards.length}
-      <span class="cell dim" title={`${t('fwd.statusTip', { n: forwards.length })}\n${forwards.map(describeForward).join('\n')}`}>
-        <i class="ti ti-arrows-exchange"></i>{forwards.length}
+  <!-- 창이 좁으면 왼쪽이 줄어든다: 주소가 먼저 짧아지고, 그래도 모자라면 맨 뒤의 가동 시간부터 잘린다. 오른쪽의 단추는 늘 보인다 -->
+  <div class="left">
+    {#if tab}
+      <span class="cell st-{tab.status}">
+        <i class="ti {statusIcon[tab.status]}"></i>
+        {tab.kind === 'ai' && tab.status === 'connected' ? name : t(`st.${tab.status}`, { name })}
       </span>
+      {#if tab.activity}
+        <span class="cell"><ActivityMark activity={tab.activity} />{t(`act.${tab.activity}`)}</span>
+      {/if}
+      {#if tab.session}
+        <span class="addr mono dim" title={sessionAddr(tab.session)}>{tab.kind === 'ai' ? app.shortPath(tab.session.host) : sessionAddr(tab.session)}</span>
+      {/if}
+      {#if forwards.length}
+        <span class="cell dim" title={`${t('fwd.statusTip', { n: forwards.length })}\n${forwards.map(describeForward).join('\n')}`}>
+          <i class="ti ti-arrows-exchange"></i>{forwards.length}
+        </span>
+      {/if}
+    {:else}
+      <span class="cell dim">{t('st.idle')}</span>
     {/if}
-  {:else}
-    <span class="cell dim">{t('st.idle')}</span>
-  {/if}
 
-  {#if stats}
-    <span class="sep"></span>
-    {#each [['CPU', stats.cpu_percent], ['RAM', stats.mem_percent], ['Disk', stats.disk_percent]] as [label, p]}
-      <span class="cell metric">
-        {label}
-        <b>{Math.round(p as number)}%</b>
-        <span class="bar"><span class="fill {level(p as number)}" style:width="{p}%"></span></span>
-      </span>
-    {/each}
-    <span class="cell mono"><i class="ti ti-arrow-down"></i>{rate(stats.net_rx_speed)} <i class="ti ti-arrow-up"></i>{rate(stats.net_tx_speed)}</span>
-    {#if stats.load_avg}<span class="cell dim mono">{t('st.load')} {stats.load_avg}</span>{/if}
-    {#if stats.uptime}<span class="cell dim">{t('st.up')} {stats.uptime}</span>{/if}
-  {/if}
+    {#if stats}
+      <span class="sep"></span>
+      {#each [['CPU', stats.cpu_percent], ['RAM', stats.mem_percent], ['Disk', stats.disk_percent]] as [label, p]}
+        <span class="cell metric">
+          {label}
+          <b>{Math.round(p as number)}%</b>
+          <span class="bar"><span class="fill {level(p as number)}" style:width="{p}%"></span></span>
+        </span>
+      {/each}
+      <span class="cell mono"><i class="ti ti-arrow-down"></i>{rate(stats.net_rx_speed)} <i class="ti ti-arrow-up"></i>{rate(stats.net_tx_speed)}</span>
+      {#if stats.load_avg}<span class="cell dim mono">{t('st.load')} {stats.load_avg}</span>{/if}
+      {#if stats.uptime}<span class="cell dim">{t('st.up')} {stats.uptime}</span>{/if}
+    {/if}
+  </div>
 
-  <span class="grow"></span>
+  {#if app.waitingTabs.length}
+    <button class="cell wait" title={app.waitingTabs.map(tabName).join('\n')} onclick={() => app.showWaiting()}>
+      <ActivityMark activity="blocked" />{t('st.waiting', { n: app.waitingTabs.length })}
+    </button>
+  {/if}
 
   {#if app.effectiveLayout !== 'single'}
     <span class="cell dim"><i class="ti ti-layout-columns"></i>{t(`layout.${app.effectiveLayout}`)}</span>
@@ -84,10 +95,24 @@
     white-space: nowrap;
     overflow: hidden;
   }
+  .left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+  }
   .cell {
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    flex: none;
+  }
+  .addr {
+    min-width: 40px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .cell i {
     font-size: 13px;
@@ -140,10 +165,10 @@
   .fill.hot {
     background: var(--danger);
   }
-  .grow {
-    flex: 1;
-  }
   .multi {
     color: var(--accent);
+  }
+  .wait {
+    color: var(--text-strong);
   }
 </style>

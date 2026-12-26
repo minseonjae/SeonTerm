@@ -1,6 +1,7 @@
 // Rust 백엔드와 주고받는 데이터 형식 (src-tauri/src/session.rs 등과 맞춰야 함)
+import type { Activity } from './progstatus';
 
-export type SessionType = 'SSH' | 'SFTP' | 'FTP' | 'S3' | 'VNC' | 'RDP';
+export type SessionType = 'SSH' | 'SFTP' | 'FTP' | 'S3' | 'VNC' | 'RDP' | 'AI';
 
 export interface Session {
   id: string;
@@ -40,6 +41,12 @@ export interface Session {
   s3_bucket?: string;
   /** SSH 포트 포워딩 (접속할 때 -L / -R / -D 로 적용, 예전 세션에는 없을 수 있음) */
   forwards?: PortForward[];
+  /** AI 세션에서 켤 도구 (AI_TOOLS의 id). 프로젝트 폴더는 host에 적는다 */
+  tool?: string;
+  /** AI 세션을 켤 때: ''(새 대화) | 'pick'(지난 대화에서 고르기) */
+  ai_start?: string;
+  /** AI 세션을 켤 때 원격 제어도 함께 켜기 */
+  ai_remote?: boolean;
 }
 
 /** SSH 포트 포워딩 하나 (src-tauri/src/session.rs의 PortForward와 맞춤) */
@@ -174,8 +181,9 @@ export interface LocalShell extends ShellInfo {
   id: string;
 }
 
-/** 탭(작업 창) 종류: 세션 6종 + 로컬 셸 */
-export type TabKind = 'ssh' | 'local' | 'sftp' | 'ftp' | 's3' | 'vnc' | 'rdp';
+/** 탭(작업 창) 종류: 서버 6종 + 로컬 셸 + AI 코딩 도구.
+ *  AI 탭도 터미널이지만 동시 입력에는 들어가지 않는다 (서버에 칠 명령이나 비밀번호가 AI에게 가지 않게) */
+export type TabKind = 'ssh' | 'local' | 'ai' | 'sftp' | 'ftp' | 's3' | 'vnc' | 'rdp';
 
 export type TabStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
 
@@ -202,6 +210,10 @@ export interface Tab {
   joinedNo: number;
   /** 로컬 셸 탭이 실행하는 셸 id (빈 문자열·없음이면 OS 기본 셸) */
   shell?: string;
+  /** 터미널 안의 프로그램(Claude Code 등)이 스스로 알린 상태 */
+  activity?: Activity;
+  /** AI 탭인데 도구가 켜져 있지 않다. later: 앱을 켤 때 다시 연 탭이라 처음 볼 때 켠다 (여러 개가 한꺼번에 켜지면 무겁다). over: 도구가 끝나 셸만 남았다 */
+  aiOff?: 'later' | 'over';
 }
 
 export type Layout = 'single' | 'cols' | 'rows' | 'grid';
@@ -213,6 +225,7 @@ export const DEFAULT_PORTS: Record<SessionType, number> = {
   S3: 443,
   VNC: 5900,
   RDP: 3389,
+  AI: 0,
 };
 
 /** 암묵적 FTPS 기본 포트 (암호화 방식을 바꿀 때 21 ↔ 990으로 따라 바꾼다) */
@@ -256,6 +269,26 @@ export function cleanTabName(text: string): string {
   return [...clean.trim()].slice(0, 60).join('').trim();
 }
 
+/** AI 코딩 도구. 더할 때 고칠 곳: 여기에 한 줄, 실행 방법은 Rust의 ai.rs(tool_args), 색은 app.css(--c-…, .k-…, .kc-…).
+ *  원격 제어가 있는 도구면 i18n의 ai.remoteHelp도 (지금은 Claude Code에 맞춘 글이다). 나머지는 이 표를 따라 저절로 나온다.
+ *  공개한 앱이므로 회사 로고는 쓰지 않는다 (상표) */
+export interface AiTool {
+  id: string;
+  name: string;
+  /** 사이드바에 보이는 종류 표시 */
+  tag: string;
+  icon: string;
+  /** 색 이름 (app.css의 .kc-…, .k-…) */
+  tone: string;
+  /** 설치 안내 주소. {lang}은 화면 언어(ko, en) */
+  setup: string;
+  /** 휴대폰 등에서 이어 쓰는 원격 제어를 켤 때 함께 켤 수 있는가 */
+  remote: boolean;
+}
+export const AI_TOOLS: readonly AiTool[] = [
+  { id: 'claude', name: 'Claude Code', tag: 'CLAUDE', icon: 'ti-asterisk', tone: 'claude', setup: 'https://code.claude.com/docs/{lang}/setup', remote: true },
+];
+
 export function kindOf(type: SessionType): TabKind {
   return type.toLowerCase() as TabKind;
 }
@@ -264,6 +297,7 @@ export function kindOf(type: SessionType): TabKind {
 export const KIND_ICONS: Record<TabKind, string> = {
   ssh: 'ti-terminal-2',
   local: 'ti-prompt',
+  ai: 'ti-sparkles',
   sftp: 'ti-folders',
   ftp: 'ti-world-upload',
   s3: 'ti-bucket',
@@ -276,8 +310,21 @@ export const SESSION_TYPES: readonly { type: SessionType; icon: string }[] = (['
   (type) => ({ type, icon: KIND_ICONS[kindOf(type)] }),
 );
 
-/** 화면에 보여 줄 접속 주소 (사용자@호스트:포트). S3는 Access Key를 드러내지 않고 저장소 주소만 보여 준다 */
+/** 탭·세션의 아이콘, 색 이름, 종류 표시. AI는 도구마다 다르다 (이 버전이 모르는 도구면 공통 모양) */
+export function lookOf(kind: TabKind, session?: Session | null): { icon: string; tone: string; tag: string } {
+  const tool = kind === 'ai' ? AI_TOOLS.find((x) => x.id === session?.tool) : undefined;
+  return tool ?? { icon: KIND_ICONS[kind], tone: kind, tag: kind.toUpperCase() };
+}
+
+/** 폴더 경로의 마지막 이름 (세션 이름의 기본값). Finder에서 만든 한글 이름은 자모로 풀려 있어 합친다 (풀린 채로 두면 검색되지 않는다) */
+export const baseName = (path: string) => (path.trim().split(/[\\/]+/).filter(Boolean).pop() ?? '').normalize('NFC');
+
+/** 검색할 때 비교하는 글: 대소문자와 한글을 적은 방식(풀린 것, 합친 것)을 가리지 않는다 */
+export const folded = (text: string) => text.normalize('NFC').toLowerCase();
+
+/** 화면에 보여 줄 접속 주소 (사용자@호스트:포트). S3는 Access Key를 드러내지 않고 저장소 주소만, AI는 프로젝트 폴더를 보여 준다 */
 export function sessionAddr(s: Session, withPort = true): string {
+  if (s.session_type === 'AI') return s.host;
   if (s.session_type === 'S3') return s.s3_bucket ? `${s.host}/${s.s3_bucket}` : s.host;
   const user = s.username ? s.username + '@' : '';
   return withPort ? `${user}${s.host}:${s.port}` : `${user}${s.host}`;

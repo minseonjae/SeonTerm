@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use tauri::Manager;
@@ -114,6 +114,16 @@ pub struct Session {
     /// S3 접속하면 바로 열 버킷 (비우면 버킷 목록)
     #[serde(default)]
     pub s3_bucket: String,
+    /// AI 세션에서 켤 도구 ("claude"). 프로젝트 폴더는 host에 적는다 (검색·불러오기 등이 host를 본다).
+    /// 이 버전이 모르는 도구도 버리지 않는다 (도구를 더한 새 버전의 파일을 읽을 수 있게)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
+    /// AI 세션을 켤 때: ""(새 대화) | "pick"(지난 대화에서 고르기)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ai_start: String,
+    /// AI 세션을 켤 때 원격 제어도 함께 켜기
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ai_remote: bool,
 }
 
 /// SSH 포트 포워딩 하나. 예전 세션 파일에는 없으므로 모든 필드에 기본값이 있다.
@@ -288,21 +298,50 @@ pub enum SessionType {
     RDP,
     FTP,
     S3,
+    AI,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct SessionStore {
     sessions: HashMap<String, Session>,
     folders: HashMap<String, Folder>,
     pub settings: AppSettings,
-    #[serde(skip)]
     file_path: PathBuf,
-    /// 시작할 때 sessions.json을 다 읽지 못했으면 그 안내 (화면이 한 번 가져가서 알림)
-    #[serde(skip)]
+    /// AI 세션은 따로 저장한다. 0.2.1까지는 모르는 종류를 목록에서 빼고 저장해서,
+    /// 같은 파일에 두면 예전 버전을 한 번 켜기만 해도(글자 크기만 바꿔도) 모두 지워진다
+    ai_path: PathBuf,
+    /// 마지막으로 읽거나 쓴 AI 세션. 바뀌지 않았으면 다시 쓰지 않는다
+    /// (앱을 두 개 켰을 때, 글자 크기만 바꿔도 다른 앱에서 만든 AI 세션이 지워지지 않게)
+    ai_saved: String,
+    /// 시작할 때 파일을 다 읽지 못했으면 그 안내 (화면이 한 번 가져가서 알림)
     load_warning: Option<String>,
-    /// sessions.json을 읽지도 백업하지도 못했다 → 이번 실행에서는 저장하지 않는다 (빈 목록으로 원본을 덮어쓰지 않게)
-    #[serde(skip)]
-    save_blocked: bool,
+    /// 읽지도 백업하지도 못한 파일들 → 이번 실행에서는 저장하지 않는다 (빈 목록으로 원본을 덮어쓰지 않게)
+    blocked: HashSet<PathBuf>,
+}
+
+/// sessions.json에 쓰는 모양
+#[derive(Serialize)]
+struct MainFile<'a> {
+    sessions: HashMap<&'a String, &'a Session>,
+    folders: &'a HashMap<String, Folder>,
+    settings: &'a AppSettings,
+}
+
+/// 항목을 하나씩 읽는다. 하나가 깨졌다고 전체를 버리지 않는다
+/// (예전에는 세션 하나만 잘못돼도 목록 전체가 빈 것으로 읽힌 뒤 그대로 저장돼 모두 사라졌음)
+fn read_map<T: serde::de::DeserializeOwned>(v: Option<&serde_json::Value>, broken: &mut bool) -> HashMap<String, T> {
+    let mut out = HashMap::new();
+    if let Some(obj) = v.and_then(|v| v.as_object()) {
+        for (k, item) in obj {
+            match serde_json::from_value::<T>(item.clone()) {
+                Ok(x) => {
+                    out.insert(k.clone(), x);
+                }
+                Err(_) => *broken = true,
+            }
+        }
+    }
+    out
 }
 
 impl SessionStore {
@@ -312,11 +351,14 @@ impl SessionStore {
             sessions: HashMap::new(),
             folders: HashMap::new(),
             settings: AppSettings::default(),
-            file_path: file_path.clone(),
+            ai_path: file_path.with_file_name("ai_sessions.json"),
+            ai_saved: String::new(),
+            file_path,
             load_warning: None,
-            save_blocked: false,
+            blocked: HashSet::new(),
         };
         store.load();
+        store.load_ai();
         store
     }
 
@@ -324,45 +366,25 @@ impl SessionStore {
         app_config_dir().join("sessions.json")
     }
 
+    /// 파일을 읽는다. 없으면 None. JSON이 깨졌거나(저장 도중 꺼짐 등) 최상위가 객체가 아니면(null, [] 등) 원본을 백업해 두고 None.
+    /// 백업이 있으므로 다음 저장이 원본을 덮어써도 데이터가 사라지지 않는다
+    fn read_store(&mut self, path: &std::path::Path) -> Option<serde_json::Value> {
+        if !path.exists() {
+            return None;
+        }
+        let store = fs::read_to_string(path).ok().and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok()).filter(|v| v.is_object());
+        if store.is_none() {
+            self.backup_broken_file(path, true);
+        }
+        store
+    }
+
     fn load(&mut self) {
-        if !self.file_path.exists() {
-            return;
-        }
-        let Ok(data) = fs::read_to_string(&self.file_path) else {
-            self.backup_broken_file(true);
+        let path = self.file_path.clone();
+        let Some(store) = self.read_store(&path) else {
             return;
         };
-        let Ok(store) = serde_json::from_str::<serde_json::Value>(&data) else {
-            // JSON 자체가 깨졌으면(저장 도중 꺼짐 등) 원본을 백업해 두고 빈 상태로 시작한다.
-            // 백업이 있으므로 다음 저장이 원본을 덮어써도 데이터가 사라지지 않는다.
-            self.backup_broken_file(true);
-            return;
-        };
-        // JSON이기는 하지만 최상위가 객체가 아니면(null, [] 등) 세션 파일이 아니다. 깨진 파일과 똑같이 백업해 둔다
-        // (예전에는 백업 없이 빈 목록으로 읽혀, 다음 저장이 원본을 덮어썼음)
-        if !store.is_object() {
-            self.backup_broken_file(true);
-            return;
-        }
         let mut broken = false;
-
-        // 항목을 하나씩 읽는다. 하나가 깨졌다고 전체를 버리지 않는다
-        // (예전에는 세션 하나만 잘못돼도 목록 전체가 빈 것으로 읽힌 뒤 그대로 저장돼 모두 사라졌음)
-        fn read_map<T: serde::de::DeserializeOwned>(v: Option<&serde_json::Value>, broken: &mut bool) -> HashMap<String, T> {
-            let mut out = HashMap::new();
-            if let Some(obj) = v.and_then(|v| v.as_object()) {
-                for (k, item) in obj {
-                    match serde_json::from_value::<T>(item.clone()) {
-                        Ok(x) => {
-                            out.insert(k.clone(), x);
-                        }
-                        Err(_) => *broken = true,
-                    }
-                }
-            }
-            out
-        }
-
         if store.get("sessions").is_some_and(|s| s.is_object()) {
             self.sessions = read_map(store.get("sessions"), &mut broken);
         } else {
@@ -377,20 +399,40 @@ impl SessionStore {
             }
         }
         if broken {
-            self.backup_broken_file(false);
+            self.backup_broken_file(&path, false);
         }
     }
 
-    /// 읽지 못한 내용이 있는 sessions.json을 "sessions.json.broken-<시각>"으로 복사해 두고 안내를 남긴다.
+    /// AI 세션을 읽어 같은 목록에 넣는다 (화면과 폴더·즐겨찾기·내보내기는 한 목록으로 다룬다)
+    fn load_ai(&mut self) {
+        let path = self.ai_path.clone();
+        let mut broken = false;
+        if let Some(store) = self.read_store(&path) {
+            self.sessions.extend(read_map(store.get("sessions"), &mut broken));
+            if broken {
+                self.backup_broken_file(&path, false);
+            }
+        } else {
+            broken = path.exists();
+        }
+        self.ai_saved = self.ai_content();
+        // 깨진 것을 백업해 두었으면 다음 저장 때 고쳐 쓴다 (그대로 두면 켤 때마다 같은 안내가 나온다)
+        if broken && !self.blocked.contains(&path) {
+            self.ai_saved = "broken".into();
+        }
+    }
+
+    /// 읽지 못한 내용이 있는 파일을 "<이름>.broken-<시각>"으로 복사해 두고 안내를 남긴다.
     /// 내용이 같은 백업이 이미 있으면 새로 만들지 않는다 (실행할 때마다 백업이 늘어나지 않게)
-    fn backup_broken_file(&mut self, whole: bool) {
+    fn backup_broken_file(&mut self, path: &std::path::Path, whole: bool) {
+        let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let prefix = format!("{file}.broken-");
         // 원본을 읽지 못했으면(다른 프로그램이 잠금 등) 내용을 비교할 수 없으므로 기존 백업을 찾지 않는다
-        let original = fs::read(&self.file_path).ok();
-        let dir = self.file_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let original = fs::read(path).ok();
+        let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let existing = original.as_ref().and_then(|original| {
             fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).find(|p| {
-                p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("sessions.json.broken-"))
-                    && fs::read(p).is_ok_and(|d| &d == original)
+                p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)) && fs::read(p).is_ok_and(|d| &d == original)
             })
         });
         let (backup, backed_up) = match existing {
@@ -400,20 +442,24 @@ impl SessionStore {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let backup = self.file_path.with_file_name(format!("sessions.json.broken-{secs}"));
-                let ok = fs::copy(&self.file_path, &backup).is_ok();
+                let backup = path.with_file_name(format!("{prefix}{secs}"));
+                let ok = fs::copy(path, &backup).is_ok();
                 (backup, ok)
             }
         };
         let what = if whole { "could not be read" } else { "had entries that could not be read" };
-        self.load_warning = Some(if backed_up {
-            format!("sessions.json {what}. The original was kept as {}", backup.display())
+        let warning = if backed_up {
+            format!("{file} {what}. The original was kept as {}", backup.display())
         } else if whole {
             // 백업도 못 했는데 빈 목록을 저장하면 세션이 모두 사라진다 → 이번 실행에서는 저장을 막는다
-            self.save_blocked = true;
-            format!("sessions.json {what} and could not be backed up. Nothing will be saved until SeonTerm is restarted, so the file is left untouched")
+            self.blocked.insert(path.to_path_buf());
+            format!("{file} {what} and could not be backed up. Nothing will be saved to it until SeonTerm is restarted, so the file is left untouched")
         } else {
-            format!("sessions.json {what}, and the backup copy could not be made. Saving will drop those entries")
+            format!("{file} {what}, and the backup copy could not be made. Saving will drop those entries")
+        };
+        self.load_warning = Some(match self.load_warning.take() {
+            Some(before) => format!("{before}\n{warning}"),
+            None => warning,
         });
     }
 
@@ -422,13 +468,38 @@ impl SessionStore {
         self.load_warning.take()
     }
 
-    /// 지금 내용을 파일에 저장
-    pub fn save(&self) -> Result<(), String> {
-        if self.save_blocked {
-            return Err("Not saved: sessions.json could not be read when SeonTerm started. Restart SeonTerm and try again".into());
+    /// AI 세션 파일에 쓰는 글. AI 세션이 없으면 빈 글
+    fn ai_content(&self) -> String {
+        let ai: BTreeMap<_, _> = self.sessions.iter().filter(|(_, s)| s.session_type == SessionType::AI).collect();
+        if ai.is_empty() {
+            return String::new();
         }
-        let data = serde_json::to_string_pretty(&self).map_err(|e| e.to_string())?;
-        write_atomic(&self.file_path, data.as_bytes()).map_err(|e| format!("Failed to save sessions: {}", e))
+        serde_json::to_string_pretty(&serde_json::json!({ "sessions": ai })).unwrap_or_default()
+    }
+
+    /// 지금 내용을 파일에 저장
+    pub fn save(&mut self) -> Result<(), String> {
+        let main = MainFile {
+            sessions: self.sessions.iter().filter(|(_, s)| s.session_type != SessionType::AI).collect(),
+            folders: &self.folders,
+            settings: &self.settings,
+        };
+        let main = serde_json::to_string_pretty(&main).map_err(|e| e.to_string())?;
+        self.write_store(&self.file_path, &main)?;
+        let ai = self.ai_content();
+        if ai != self.ai_saved {
+            self.write_store(&self.ai_path, if ai.is_empty() { "{}" } else { &ai })?;
+            self.ai_saved = ai;
+        }
+        Ok(())
+    }
+
+    fn write_store(&self, path: &std::path::Path, content: &str) -> Result<(), String> {
+        if self.blocked.contains(path) {
+            let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            return Err(format!("Not saved: {file} could not be read when SeonTerm started. Restart SeonTerm and try again"));
+        }
+        write_atomic(path, content.as_bytes()).map_err(|e| format!("Failed to save sessions: {}", e))
     }
 
     pub fn get_all(&self) -> Vec<Session> {
@@ -438,8 +509,16 @@ impl SessionStore {
     }
 
     pub fn add(&mut self, session: Session) -> Result<Session, String> {
+        let before = self.sessions.get(&session.id).cloned();
         let session = self.insert_session(session);
-        self.save()?;
+        if let Err(e) = self.save() {
+            // 저장하지 못한 것을 목록에 남기면, 다시 눌렀을 때 같은 세션이 둘이 되고 다른 저장까지 실패로 보인다
+            match before {
+                Some(old) => self.sessions.insert(session.id.clone(), old),
+                None => self.sessions.remove(&session.id),
+            };
+            return Err(e);
+        }
         Ok(session)
     }
 

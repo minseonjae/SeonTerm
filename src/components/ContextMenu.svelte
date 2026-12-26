@@ -1,3 +1,8 @@
+<script lang="ts" module>
+  /** 메뉴를 열기 전에 포커스가 있던 곳. 메뉴에서 고른 것이 다음 메뉴를 열면(폴더 → 세션 종류) 처음 것을 물려받는다 */
+  let origin: HTMLElement | null = null;
+</script>
+
 <script lang="ts">
   import { app } from '../lib/state.svelte';
 
@@ -14,12 +19,12 @@
   });
 
   // 메뉴를 열기 전 포커스(터미널 등)를 기억했다가 닫을 때 돌려준다
-  const before = document.activeElement as HTMLElement | null;
+  const at = document.activeElement as HTMLElement | null;
+  if (!at?.closest('.menu')) origin = at;
+  const before = origin;
   $effect(() => {
     el.querySelector<HTMLElement>('.item')?.focus();
-    return () => {
-      if (before?.isConnected && !el.contains(before)) before.focus();
-    };
+    return () => app.returnFocus(before && !el.contains(before) ? before : null);
   });
 
   function close() {
@@ -52,10 +57,13 @@
 
 <svelte:window onmousedowncapture={onWindowDown} onkeydowncapture={onKeydown} onblur={close} onresize={close} />
 
-<div class="menu" bind:this={el} style:left="{x}px" style:top="{y}px" role="menu">
+<!-- mousedown을 막아 제목이나 구분선을 눌러도 포커스가 항목에 남게 한다 (빠지면 Esc·Enter가 뒤의 터미널로 간다) -->
+<div class="menu" bind:this={el} style:left="{x}px" style:top="{y}px" role="menu" tabindex="-1" onmousedown={(e) => e.preventDefault()}>
   {#each menu.items as item}
     {#if item.divider}
       <div class="divider"></div>
+    {:else if item.head}
+      <div class="head">{item.head}</div>
     {:else}
       <button
         class="item"
@@ -66,8 +74,9 @@
           item.action?.();
         }}
       >
-        <i class="ti {item.icon ?? 'ti-point'}"></i>
-        <span>{item.label}</span>
+        <i class="ti {item.icon ?? 'ti-point'}{item.tone ? ` kc-${item.tone}` : ''}"></i>
+        <span class="label">{item.label}</span>
+        {#if item.sub}<span class="sub">{item.sub}</span>{/if}
       </button>
     {/if}
   {/each}
@@ -78,6 +87,7 @@
     position: fixed;
     z-index: 130; /* 알림(120)보다 위 */
     min-width: 190px;
+    max-width: min(460px, 100vw - 12px);
     /* 항목이 많아 창보다 길면(탭 고르기 등) 메뉴 안에서 스크롤 */
     max-height: calc(100vh - 12px);
     overflow-y: auto;
@@ -100,12 +110,34 @@
   }
   .item i {
     font-size: 15px;
+  }
+  .item i:not([class*='kc-']) {
     color: var(--text-dim);
+  }
+  .label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sub {
+    flex: none;
+    margin-left: auto;
+    padding-left: 20px;
+    font-size: 11.5px;
+    color: var(--text-mute);
+    white-space: nowrap;
+  }
+  .head {
+    padding: 6px 10px 4px;
+    font-size: 11px;
+    color: var(--text-mute);
   }
   .item:hover,
   .item:focus-visible {
     background: var(--accent-soft);
     color: var(--text-strong);
+    outline: none; /* 바탕색으로 보인다 */
   }
   .item.danger,
   .item.danger i {

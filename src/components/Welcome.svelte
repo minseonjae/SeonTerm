@@ -2,7 +2,7 @@
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
   import { shortcutLabel } from '../lib/shortcuts';
-  import type { Session } from '../lib/types';
+  import { kindOf, lookOf, type Session } from '../lib/types';
 
   // 최근 접속 8개, 기록이 없으면 저장된 세션 앞 8개
   const recentList = $derived.by(() => {
@@ -22,8 +22,8 @@
   <h1>SeonTerm</h1>
   <p class="sub">{t('welcome.sub')}</p>
   <div class="actions">
-    <button class="btn primary" onclick={() => (app.dialog = { mode: 'quick', type: 'SSH' })}>
-      <i class="ti ti-plus"></i>{t('welcome.new')}
+    <button class="btn primary" aria-haspopup="menu" onclick={(e) => app.dropMenu(e, 'welcome', app.newSessionItems('', 'quick'))}>
+      <i class="ti ti-plus"></i>{t('welcome.new')}<i class="ti ti-chevron-down"></i>
     </button>
     <button class="btn" onclick={() => app.openLocal()}><i class="ti ti-prompt"></i>{t('welcome.local')}</button>
   </div>
@@ -33,10 +33,11 @@
       <h2>{t(recentList.length ? 'welcome.recent' : 'welcome.saved')}</h2>
       <div class="grid">
         {#each recent as s (s.id)}
+          {@const look = lookOf(kindOf(s.session_type), s)}
           <button class="card" onclick={() => app.openSession(s)}>
-            <span class="kind-tag k-{s.session_type.toLowerCase()}">{s.session_type}</span>
+            <span class="kind-tag k-{look.tone}">{look.tag}</span>
             <span class="name">{s.name || s.host}</span>
-            <span class="host">{s.host}</span>
+            <span class="host">{s.session_type === 'AI' ? app.shortPath(s.host) : s.host}</span>
           </button>
         {/each}
       </div>
@@ -127,6 +128,9 @@
   }
   .card .host {
     grid-column: 2;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     color: var(--text-mute);
     font-family: var(--font-mono);
     font-size: 11px;

@@ -7,7 +7,7 @@
     LogicalSize,
     PhysicalPosition,
   } from '@tauri-apps/api/window';
-  import { app, localStore } from './lib/state.svelte';
+  import { app, localStore, SOFT_ENTER } from './lib/state.svelte';
   import { matchAction } from './lib/shortcuts';
   import { modalOpen } from './components/Modal.svelte';
   import { resolveTheme } from './lib/theme';
@@ -20,6 +20,7 @@
   import Workspace from './components/Workspace.svelte';
   import StatusBar from './components/StatusBar.svelte';
   import SessionDialog from './components/SessionDialog.svelte';
+  import AiDialog from './components/AiDialog.svelte';
   import SettingsDialog from './components/SettingsDialog.svelte';
   import ContextMenu from './components/ContextMenu.svelte';
   import AskDialog from './components/AskDialog.svelte';
@@ -45,6 +46,11 @@
   });
   $effect(() => {
     localStore.set('tabsWidth', String(tabsWidth));
+  });
+
+  // 창이 열리면 떠 있던 메뉴와 탭 목록을 닫는다. 창보다 위에 그려지고 Enter를 가로채, 스스로 뜬 확인창(서버 신원 확인 등)을 모르고 누를 수 있다
+  $effect(() => {
+    if (app.windows) app.menu = app.tabList = null;
   });
 
   // 문서 언어를 앱 언어 설정에 맞춘다 (화면 읽기 프로그램 발음·맞춤법 검사 등이 따라감)
@@ -147,8 +153,14 @@
     win.onMoved(save);
   }
 
+  /** 누르고 있는 키를 처음 눌렀을 때 보던 탭과, 창이나 메뉴가 떠 있었는지 */
+  let held = { tab: null as string | null, over: false };
+  const overlay = () => modalOpen() || !!app.menu || !!app.tabList;
+
   // ── 단축키 (설정에서 바꿀 수 있음) ─────────────────
   function onKeydown(e: KeyboardEvent) {
+    // 아래에서 되돌아가는 키(한글 조합 중 등)도 모두 적는다. 빠뜨리면 조합한 뒤 누르고 있는 백스페이스가 앞 탭에서 누른 것으로 보인다
+    if (!e.repeat) held = { tab: app.activeId, over: overlay() };
     // 단축키 입력 칸에서는 가로채지 않는다
     if ((e.target as HTMLElement)?.dataset?.shortcutInput) return;
     // 한글 조합 중에는 단축키로 보지 않는다
@@ -157,6 +169,14 @@
     if ((e.target as HTMLElement)?.closest?.('[data-remote-input]')) return;
     const action = matchAction(e, app.settings.shortcuts);
     if (!action) {
+      // 누르고 있는 키로 탭이 닫혔거나(끊긴 탭의 Esc, 셸을 끝내는 Ctrl+D) 창이나 메뉴가 닫혔으면, 그 반복이 터미널에 들어가지 않게 버린다.
+      // 보는 탭이 바뀌기만 한 것은 그대로 둔다 (동시 입력에서 뺀 칸에 치면 첫 글자에 앱이 다른 칸으로 옮긴다)
+      const closed = held.over ? !overlay() : !!held.tab && !app.tabs.some((t) => t.id === held.tab);
+      if (e.repeat && closed && (e.target === document.body || (e.target as HTMLElement)?.closest?.('.xterm'))) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       typeIntoActivePane(e);
       return;
     }
@@ -170,7 +190,7 @@
   /** 창의 다른 곳(버튼, 빈 곳, 사이드바 등)을 누른 뒤 친 글자는 지금 보는 탭(터미널·RDP·VNC)으로 보낸다.
    *  입력칸·대화상자·메뉴는 그대로 두고, 사이드바·탭 줄·파일 목록의 조작키(방향키·Enter·Delete 등)도 그대로 둔다 */
   function typeIntoActivePane(e: KeyboardEvent) {
-    if (modalOpen() || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (modalOpen() || app.menu || e.ctrlKey || e.metaKey || e.altKey) return;
     const el = e.target as HTMLElement | null;
     if (el?.closest?.('input, textarea, select, [contenteditable], [role="menu"], [role="search"], .xterm')) return;
     // 사이드바·탭 줄·파일 목록은 Space·Enter·Backspace를 자기 조작에 쓴다
@@ -178,15 +198,17 @@
     // Windows 입력기(한글 등)는 조합을 시작하는 글자 키를 'Process'로 알린다 → 글자 키와 같이 포커스만 옮긴다
     const imeLetter = e.key === 'Process' && /^Key[A-Z]$/.test(e.code);
     const printable = (e.key.length === 1 && !(navArea && e.key === ' ')) || imeLetter;
-    // 글자가 아닌 키는 Enter·Backspace만, 조작 영역이 아닐 때만 보낸다
-    const special = (e.key === 'Enter' || e.key === 'Backspace') && !navArea;
+    // 글자가 아닌 키는 Enter·Backspace만, 조작 영역이 아닐 때만 보낸다. AI 탭은 Esc도 (하던 일을 멈추는 키)
+    const keys: Record<string, string> = { Enter: '\r', Backspace: '\x7f', ...(app.activeTab?.kind === 'ai' && { Escape: '\x1b' }) };
+    const special = e.key in keys && !navArea;
     if (!printable && !special) return;
     const tab = app.focusActivePane();
     if (!tab) return;
     if (printable) return; // 포커스만 옮기면 이 글자는 새로 포커스된 곳으로 들어간다 (기본 동작을 막지 않음)
     // Enter·Backspace는 글자 입력 이벤트가 없어서 직접 보낸다 (버튼이 Enter로 눌리지 않게 막는다)
     e.preventDefault();
-    if (tab.kind === 'ssh' || tab.kind === 'local') app.sendInput(tab.id, e.key === 'Enter' ? '\r' : '\x7f');
+    if (tab.kind === 'ai' && e.key === 'Enter' && e.shiftKey && tab.aiOff !== 'over') app.sendInput(tab.id, SOFT_ENTER);
+    else if (tab.kind === 'ssh' || tab.kind === 'local' || tab.kind === 'ai') app.sendInput(tab.id, keys[e.key]);
   }
 
   // 입력창 밖에서는 브라우저 기본 우클릭 메뉴를 막는다
@@ -200,7 +222,7 @@
   const clamp = (w: number, min: number, max: number) => Math.round(Math.min(max, Math.max(min, w)));
 </script>
 
-<svelte:window onkeydowncapture={onKeydown} oncontextmenu={onContextMenu} />
+<svelte:window onkeydowncapture={onKeydown} oncontextmenu={onContextMenu} onpointerdowncapture={() => app.notePress()} />
 
 <!-- 바로 앞 요소(사이드바, 탭 목록)의 너비를 끌어서 바꾸는 경계선. dir: 오른쪽으로 끌 때 넓어지면 1, 좁아지면 -1.
      끄는 동안의 움직임이 옆의 원격 화면으로 가지 않게 포인터를 붙잡고, 보고 있던 화면이 포커스를 잃지 않게 mousedown을 막는다 -->
@@ -241,7 +263,13 @@
 
 <!-- {#key}: 내용이 바뀌면 새로 그려서 열릴 때 값으로 다시 초기화 -->
 {#key app.dialog}
-  {#if app.dialog}<SessionDialog dlg={app.dialog} />{/if}
+  {#if app.dialog}
+    {#if (app.dialog.mode === 'edit' ? app.dialog.session.session_type : app.dialog.type) === 'AI'}
+      <AiDialog dlg={app.dialog} />
+    {:else}
+      <SessionDialog dlg={app.dialog} />
+    {/if}
+  {/if}
 {/key}
 {#if app.settingsOpen}
   <SettingsDialog />

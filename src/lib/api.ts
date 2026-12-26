@@ -58,6 +58,12 @@ export const listShells = () => invoke<{ shells: LocalShell[]; incomplete: boole
 /** 저장된 셸 id 하나를 실행 정보로 바꾼다 (전체 목록을 기다리지 않는다). 없으면 null */
 export const resolveShell = (id: string) => invoke<LocalShell | null>('resolve_shell', { id });
 
+/** AI 도구를 켜는 명령 (Rust ai::ai_command). spawnPty에 프로젝트 폴더(cwd)와 함께 넘긴다 */
+export const aiCommand = (options: { tool: string; dir: string; start: string; remote: boolean; name: string; missing: string }) =>
+  invoke<ShellInfo>('ai_command', { options });
+/** 프로젝트 폴더가 있는지 확인한다. 없으면 "AI_NO_FOLDER|경로" 오류 */
+export const checkProjectDir = (path: string) => invoke<void>('check_project_dir', { path });
+
 /** PTY 실행. 출력은 onOutput으로 원본 바이트 그대로 받는다 (Tauri Channel) */
 export function spawnPty(
   opts: {
@@ -69,6 +75,8 @@ export function spawnPty(
     host?: string;
     username?: string;
     port?: number;
+    /** AI 세션의 프로젝트 폴더 (없으면 홈 폴더) */
+    cwd?: string;
   },
   onOutput: (data: Uint8Array) => void,
 ) {
@@ -264,7 +272,8 @@ export const exportSessions = (path: string, includePasswords: boolean) =>
 export const importSessions = (path: string) => invoke<ImportResult>('import_sessions', { path });
 
 // ── 기타 ──────────────────────────────────────────
-export const openLogDirectory = (kind: 'ssh' | 'sftp') => invoke<string>('open_log_directory', { kind });
+/** dir: 설정 창에서 고쳤지만 아직 저장하지 않은 폴더 */
+export const openLogDirectory = (kind: 'ssh' | 'sftp', dir?: string) => invoke<string>('open_log_directory', { kind, dir });
 export const openNotices = () => invoke<void>('open_notices');
 /** 링크를 기본 브라우저로 열기 (http·https만) */
 export const openUrl = (url: string) => invoke<void>('open_url', { url });

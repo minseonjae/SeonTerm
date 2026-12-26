@@ -39,8 +39,12 @@ pub async fn spawn_pty(
     host: Option<String>,
     username: Option<String>,
     port: Option<u16>,
+    // AI 세션의 프로젝트 폴더. 없으면 홈 폴더에서 시작한다
+    cwd: Option<String>,
 ) -> Result<(), String> {
     dlog!("Spawning PTY for session {}: {} {:?}", session_id, command, args);
+
+    let project = cwd.as_deref().map(crate::ai::project_dir).transpose()?;
 
     let pair = NativePtySystem::default()
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
@@ -56,7 +60,14 @@ pub async fn spawn_pty(
     if std::env::var("LANG").map(|v| v.is_empty()).unwrap_or(true) {
         cmd.env("LANG", "en_US.UTF-8");
     }
-    if let Some(home) = dirs::home_dir() {
+    if let Some(dir) = project {
+        cmd.cwd(dir);
+        // 터미널은 1677만 색을 모두 그린다. 알려 주지 않으면 AI 도구가 256색으로 줄여 쓴다
+        cmd.env("COLORTERM", "truecolor");
+        for key in crate::ai::OUTER_SESSION {
+            cmd.env_remove(key);
+        }
+    } else if let Some(home) = dirs::home_dir() {
         cmd.cwd(home);
     }
 

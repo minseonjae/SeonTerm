@@ -57,7 +57,7 @@ cd src-tauri && cargo clean && cd ..
 
 | 내용 | Windows | macOS |
 |---|---|---|
-| 세션·폴더·설정 (`sessions.json`) | `%APPDATA%\seonterm\` | `~/Library/Application Support/seonterm/` |
+| 세션·폴더·설정 (`sessions.json`), AI 세션 (`ai_sessions.json`) | `%APPDATA%\seonterm\` | `~/Library/Application Support/seonterm/` |
 | 기본 로그 폴더 | `%USERPROFILE%\seonterm-logs\` | `~/seonterm-logs/` |
 | RDP 디버그 로그 | `%TEMP%\seonterm_rdp.log` | `$TMPDIR/seonterm_rdp.log` |
 | RDP에서 받은 파일 | 사용자의 다운로드 폴더 | `~/Downloads/` |

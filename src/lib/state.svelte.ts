@@ -3,11 +3,16 @@ import { SvelteMap } from 'svelte/reactivity';
 import { open as openFile, save as saveFile } from '@tauri-apps/plugin-dialog';
 import * as api from './api';
 import { t } from './i18n';
+import type { Activity } from './progstatus';
 import type { ActionId } from './shortcuts';
 import {
+  AI_TOOLS,
   DEFAULT_SETTINGS,
   FONT_MAX,
   FONT_MIN,
+  KIND_ICONS,
+  SESSION_TYPES,
+  baseName,
   cleanTabName,
   kindOf,
   type AppSettings,
@@ -23,7 +28,7 @@ import {
 
 export type DialogState =
   | { mode: 'quick'; type: SessionType }
-  | { mode: 'new'; type: SessionType; folder: string }
+  | { mode: 'new'; type: SessionType; folder: string; tool?: string }
   | { mode: 'edit'; session: Session };
 
 export interface MenuItem {
@@ -31,6 +36,12 @@ export interface MenuItem {
   icon?: string;
   danger?: boolean;
   divider?: boolean;
+  /** 고를 수 없는 작은 제목 */
+  head?: string;
+  /** 오른쪽에 흐리게 붙는 설명 */
+  sub?: string;
+  /** 아이콘 색 이름 (app.css의 .kc-…) */
+  tone?: string;
   action?: () => void;
 }
 
@@ -88,6 +99,8 @@ const HISTORY_KEY = /^(?:\x1b[[O][AB]|[\x10\x0e\x12])$/;
 const STOP_KEY = /^[\x03\x1a\x1c]$/;
 /** 줄을 끝내는 키: Enter, Ctrl+J, Ctrl+C */
 export const LINE_END = /[\r\n\x03]$/;
+/** AI 도구에 보내는 줄바꿈 (Shift+Enter). Enter(\r)는 쓰던 글을 보낸다 */
+export const SOFT_ENTER = '\x1b\r';
 const ERASE = /^[\x7f\b]$/;
 /** 치던 줄에 남은 글자 수. 지난 명령을 불러오거나 자동 완성을 한 뒤에는 알 수 없으므로 Infinity */
 export function typedLength(len: number, data: string): number {
@@ -182,8 +195,29 @@ class AppStore {
 
   dialog = $state<DialogState | null>(null);
   settingsOpen = $state(false);
-  menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
+  /** 떠 있는 메뉴. 하나뿐이라 새로 열면 앞의 것은 닫힌다. key: 드롭다운을 연 단추 (단추를 눌린 색으로 보이고, 다시 누르면 닫는다) */
+  menu = $state<{ x: number; y: number; items: MenuItem[]; key?: string } | null>(null);
+  /** 전체 탭 목록(탭 줄의 ⌄)이 떠 있는 자리 */
+  tabList = $state<{ x: number; y: number } | null>(null);
+  /** 누르기 시작할 때 열려 있던 드롭다운. 누르는 순간 메뉴가 먼저 닫히므로, 같은 단추를 다시 누른 것인지는 이것으로 안다 */
+  private pressedMenu = '';
+  /** 늦게 준비되는 메뉴(셸 목록)가 그사이 다른 것을 누른 뒤에 뜨지 않게 */
+  private menuSeq = 0;
+  notePress() {
+    this.pressedMenu = this.menu?.key ?? '';
+    this.menuSeq++;
+  }
+  /** 단추 아래에 드롭다운을 연다. 열려 있던 단추를 다시 누르면 닫힌 채로 둔다 (더블클릭의 두 번째와 키보드로 누른 것은 연다) */
+  dropMenu(e: MouseEvent, key: string, items: MenuItem[]) {
+    if (e.detail === 1 && this.pressedMenu === key) return;
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    this.menu = { x: r.left, y: r.bottom + 4, items, key };
+  }
   ask = $state<AskState | null>(null);
+  /** 열려 있는 대화상자 수. 창 위에 확인창이 겹쳐 뜨는 것도 알 수 있게 여섯 값을 모두 읽는다 */
+  get windows(): number {
+    return [this.dialog, this.settingsOpen, this.multiPasteOpen, this.bulkOpen, this.movePick, this.ask].filter(Boolean).length;
+  }
   toasts = $state<Toast[]>([]);
   monitor = $state<Record<string, MonitorData>>({});
 
@@ -246,6 +280,8 @@ class AppStore {
 
   toggleBroadcast() {
     this.broadcast = !this.broadcast;
+    // 켜 두고 접속할 수 있지만, 지금은 함께 입력할 터미널이 없다는 것을 알린다 (AI 탭은 터미널이라도 들어가지 않는다)
+    if (this.broadcast && !this.terminalTabs.length && this.tabs.length) this.toast(t('st.multiNone'), 'info');
     this.picked = this.peek = null; // 켜기 전에 눌러 둔 탭은 받을 탭을 고른 것이 아니다
     clearInterval(this.ticker);
     if (this.broadcast) this.ticker = window.setInterval(() => this.tick++, 500);
@@ -269,6 +305,7 @@ class AppStore {
       console.error('settings load failed', e);
     }
     await this.reloadSessions();
+    api.localHome().then((h) => (this.homeDir = h)).catch(() => {});
     api.setUtcOffset().catch(() => {});
     api.onMonitorData((d) => {
       // 탭을 닫은 직후 도착한 값은 버린다 (닫힌 탭의 항목이 다시 생기지 않게)
@@ -327,9 +364,11 @@ class AppStore {
     return shell.id === 'default' ? `${shell.name} (${t('shell.login')})` : shell.name;
   }
 
-  /** 셸을 골라 로컬 터미널을 여는 메뉴 (도구 모음·탭 줄의 + 버튼) */
-  async openShellMenu(x: number, y: number) {
+  /** 셸을 골라 로컬 터미널을 여는 메뉴 (도구 모음·탭 줄의 + 버튼). key: 도구 모음의 드롭다운으로 열 때 */
+  async openShellMenu(x: number, y: number, key?: string) {
+    const seq = this.menuSeq;
     const list = await this.loadShells();
+    if (seq !== this.menuSeq || this.windows) return; // 목록을 기다리는 사이에 다른 것을 눌렀거나 창이 떴다
     const items: MenuItem[] = list.map((s) => ({
       label: this.shellLabel(s),
       // 설정의 기본 셸에 체크 표시
@@ -337,7 +376,42 @@ class AppStore {
       action: () => this.openLocal(s.id),
     }));
     if (!items.length) items.push({ label: t('shell.auto'), icon: 'ti-prompt', action: () => this.openLocal('') });
-    this.menu = { x, y, items };
+    this.menu = { x, y, items, key };
+  }
+  /** 도구 모음의 로컬 ⌄ */
+  dropShellMenu(e: MouseEvent, anchor: HTMLElement) {
+    if (e.detail === 1 && this.pressedMenu === 'local') return;
+    const r = anchor.getBoundingClientRect();
+    void this.openShellMenu(r.left, r.bottom + 4, 'local');
+  }
+
+  // ── 종류를 고르는 드롭다운 (도구 모음, 사이드바의 + 버튼, 폴더 메뉴) ─────
+  typeItem(type: SessionType, action: () => void): MenuItem {
+    return { label: type, sub: t(`type.${type}`), icon: KIND_ICONS[kindOf(type)], tone: type.toLowerCase(), action };
+  }
+
+  /** 새 세션의 종류. 고르면 그 종류의 창이 열린다 (folder: 넣어 둘 폴더. quick: 저장하지 않고 바로 연결하는 창) */
+  newSessionItems(folder: string, mode: 'new' | 'quick' = 'new'): MenuItem[] {
+    return [
+      { head: t('sb.newSession') },
+      ...SESSION_TYPES.map(({ type }) => this.typeItem(type, () => (this.dialog = mode === 'new' ? { mode, type, folder } : { mode, type }))),
+      { divider: true },
+      ...AI_TOOLS.map((tool) => ({
+        label: tool.name,
+        sub: t('type.AI'),
+        icon: tool.icon,
+        tone: tool.tone,
+        action: () => void (this.dialog = { mode: 'new', type: 'AI', folder, tool: tool.id }),
+      })),
+    ];
+  }
+
+  private homeDir = '';
+  /** 메뉴에 보일 짧은 경로: 홈 폴더는 ~로, 길면 끝부분만 */
+  shortPath(path: string): string {
+    const rest = path.slice(this.homeDir.length);
+    const p = this.homeDir && path.startsWith(this.homeDir) && /^(?:[\\/]|$)/.test(rest) ? '~' + rest : path;
+    return p.length > 38 ? '…' + p.slice(-37) : p;
   }
 
   /** 초기 로드(탭 복원 포함)가 끝났는지 — 끝나기 전에는 탭 목록을 저장하지 않는다 */
@@ -384,6 +458,7 @@ class AppStore {
       if (this.tabs.length === before) return;
       const tab = this.tabs[this.tabs.length - 1];
       if (typeof item.name === 'string') tab.name = cleanTabName(item.name);
+      if (tab.kind === 'ai') tab.aiOff = 'later';
       if (item.active) activeTab = tab.id;
     });
     if (activeTab) this.activeId = activeTab;
@@ -404,6 +479,7 @@ class AppStore {
   findRequest = $state(0);
 
   runAction(action: ActionId) {
+    this.menu = this.tabList = null;
     switch (action) {
       case 'newSession':
         this.dialog = { mode: 'quick', type: 'SSH' };
@@ -551,7 +627,7 @@ class AppStore {
   /** 탭을 더블클릭해 이름을 고쳐도 되는가. 로그인하는 중이거나 비밀번호를 묻는 중이면 안 된다:
    *  이름 칸이 열린 줄 모르고 친 비밀번호가 탭 이름으로 화면에 남는다. 메뉴로는 언제나 고칠 수 있다 */
   canRename(tab: Tab): boolean {
-    const asks = (t: Tab) => t.status === 'connecting' || !!t.asking || this.cursorState(t) === 'secret';
+    const asks = (t: Tab) => t.status === 'connecting' || !!t.asking || t.activity === 'blocked' || this.cursorState(t) === 'secret';
     // SFTP·RDP 등은 접속에 실패하면 로그인 창을 다시 띄운다
     const form = tab.status !== 'connected' && !this.terminalTabs.includes(tab);
     return !asks(tab) && !form && !(this.broadcast && this.terminalTabs.some(asks));
@@ -574,7 +650,7 @@ class AppStore {
       title: this.uniqueTitle(title),
       session,
       shell,
-      status: kind === 'local' ? 'connected' : 'connecting',
+      status: kind === 'local' || kind === 'ai' ? 'connected' : 'connecting',
       excluded: false,
       asking: '',
       asked: false,
@@ -593,8 +669,16 @@ class AppStore {
     if (track && this.sessions.some((s) => s.id === session.id)) {
       this.setRecent([session.id, ...this.recent.filter((id) => id !== session.id)]);
     }
-    const title = session.name || session.host;
-    this.addTab(kindOf(session.session_type), title, { ...session });
+    const kind = kindOf(session.session_type);
+    const title = session.name || (kind === 'ai' && baseName(session.host)) || session.host;
+    this.addTab(kind, title, { ...session });
+  }
+
+  /** 폴더를 골라 AI 도구를 켠다 (목록에는 저장하지 않는다) */
+  async openAiFolder(tool: string) {
+    const dir = await openFile({ directory: true, multiple: false });
+    if (typeof dir !== 'string') return;
+    this.openSession({ id: `quick-${Date.now()}`, name: '', session_type: 'AI', host: dir, port: 0, username: '', password: '', folder: '', order: 0, tool });
   }
 
   private setRecent(ids: string[]) {
@@ -672,6 +756,25 @@ class AppStore {
     if (this.picked === tab.id) this.picked = null;
   }
 
+  /** 보고 있지 않은 탭 가운데 내 답을 기다리는 것 (탭이 많아 가려져 있어도 상태 표시줄에서 알 수 있게) */
+  readonly waitingTabs: Tab[] = $derived(this.tabs.filter((t) => t.activity === 'blocked' && t.id !== this.activeId));
+  /** 그 탭으로 간다. 지금 탭의 다음 것부터 돌아가며 고른다 */
+  showWaiting() {
+    const at = this.tabs.findIndex((t) => t.id === this.activeId);
+    const next = this.waitingTabs.find((t) => this.tabs.indexOf(t) > at) ?? this.waitingTabs[0];
+    if (next) this.activate(next.id);
+  }
+
+  /** 터미널 안의 프로그램(Claude Code 등)이 알린 상태 */
+  setActivity(tabId: string, activity: Activity | undefined) {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (tab && tab.activity !== activity) tab.activity = activity;
+  }
+  setAiOff(tabId: string, off: Tab['aiOff']) {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (tab) tab.aiOff = off;
+  }
+
   /** 사용자가 탭을 누르거나 단축키로 골랐다 */
   activate(tabId: string) {
     const from = this.activeTab;
@@ -688,11 +791,15 @@ class AppStore {
   closeTab(tabId: string) {
     const idx = this.tabs.findIndex((t) => t.id === tabId);
     if (idx === -1) return;
+    const grouped = this.broadcast && this.terminalTabs.includes(this.tabs[idx]);
     this.tabs.splice(idx, 1);
     delete this.monitor[tabId];
     if (this.splitHidden.includes(tabId)) this.splitHidden = this.splitHidden.filter((id) => id !== tabId);
     if (this.activeId === tabId) {
-      this.activeId = this.tabs[Math.min(idx, this.tabs.length - 1)]?.id ?? null;
+      const near = [...this.tabs.slice(idx), ...this.tabs.slice(0, idx).reverse()];
+      // 동시 입력 중에 터미널을 닫았으면 남은 터미널로 간다. 옆의 AI 탭으로 넘어가면 이어서 친 비밀번호와 명령이 AI에게 들어간다
+      const next = (grouped && near.find((t) => this.terminalTabs.includes(t))) || near[0];
+      this.activeId = next?.id ?? null;
     }
   }
 
@@ -750,6 +857,16 @@ class AppStore {
   }
   unregisterFocus(tabId: string) {
     this.focusHandlers.delete(tabId);
+  }
+  /** 메뉴나 창을 닫은 뒤, 그전에 포커스가 있던 곳으로 돌려준다. 그곳이 없어졌으면 떠 있는 창이나 보는 화면으로
+   *  (아무 데도 없으면 글자는 터미널로 가지만 화살표와 Ctrl+C는 가지 않는다. App.svelte의 typeIntoActivePane) */
+  returnFocus(before: HTMLElement | null) {
+    if (before?.isConnected) before.focus();
+    if (document.activeElement && document.activeElement !== document.body) return;
+    // 창의 종류를 바꿔 치던 칸이 없어졌을 때 뒤의 터미널에 주면, 이어서 친 비밀번호가 셸에서 실행된다
+    const dialog = [...document.querySelectorAll<HTMLElement>('.modal')].pop();
+    if (dialog) (dialog.querySelector<HTMLElement>('.body :is(input:not([type=checkbox]):not([disabled]), select, textarea)') ?? dialog).focus();
+    else this.focusActivePane();
   }
   /** 지금 보는 탭에 바로(같은 키 입력 중에) 포커스를 준다. 줄 수 있으면 그 탭을 돌려준다 */
   focusActivePane(): Tab | undefined {
@@ -912,6 +1029,8 @@ class AppStore {
   sendInput(fromId: string, data: string, mouse = false) {
     let from = this.tabs.find((t) => t.id === fromId);
     if (!from) return;
+    // AI 탭에 친 것은 그 탭에만 간다. AI 탭은 동시 입력의 받는 쪽에도 들지 않는다 (terminalTabs)
+    if (from.kind === 'ai') return void this.inputHandlers.get(fromId)?.(data, true);
     if (this.broadcast && from.excluded) {
       // 마우스는 누른 칸의 것이다
       if (mouse || MOUSE_REPORT.test(data)) return void this.inputHandlers.get(fromId)?.(data, true);

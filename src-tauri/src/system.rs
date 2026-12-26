@@ -159,14 +159,11 @@ pub fn open_notices(app: tauri::AppHandle) -> Result<(), String> {
 
 /// 로그 폴더를 OS 파일 탐색기로 연다 (없으면 만든다)
 #[tauri::command]
-pub async fn open_log_directory(app: tauri::AppHandle, kind: String) -> Result<String, String> {
+pub async fn open_log_directory(app: tauri::AppHandle, kind: String, dir: Option<String>) -> Result<String, String> {
     let state = app.state::<crate::AppState>();
     let settings = state.session_store.lock().await.get_settings();
-    let configured = if kind == "sftp" {
-        settings.sftp_log_directory
-    } else {
-        settings.ssh_log_directory
-    };
+    // dir: 설정 창에서 고쳤지만 아직 저장하지 않은 폴더
+    let configured = dir.unwrap_or(if kind == "sftp" { settings.sftp_log_directory } else { settings.ssh_log_directory });
     let dir = if configured.trim().is_empty() {
         state.ssh_log_manager.lock().await.get_directory()
     } else {

@@ -38,6 +38,8 @@
   --c-vnc: #7dd3fc;
   --c-vnc-bg: #1c2f3a;
   --c-local: #cbd5e1;
+  --c-claude: #e9967a;
+  --c-claude-bg: #3d251d;
 
   --radius: 6px;
   --radius-lg: 10px;
@@ -86,6 +88,8 @@
   --c-vnc: #0b6fa4;
   --c-vnc-bg: #dcf0fa;
   --c-local: #4a5568;
+  --c-claude: #b4492a;
+  --c-claude-bg: #fbe3da;
 
   color-scheme: light;
 }
@@ -236,6 +240,9 @@ input[type='checkbox'] {
 .kc-rdp { color: var(--c-rdp); }
 .kc-vnc { color: var(--c-vnc); }
 .kc-local { color: var(--c-local); }
+/* AI 도구. .ai는 도구를 가리지 않는 것(위쪽 막대)과 이 버전이 모르는 도구 */
+.k-claude, .k-ai { color: var(--c-claude); background: var(--c-claude-bg); }
+.kc-claude, .kc-ai { color: var(--c-claude); }
 
 /* 연결 상태 점 */
 .dot {

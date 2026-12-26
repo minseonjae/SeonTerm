@@ -126,12 +126,9 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
         pending = rest;
     }
 
-    // 세션: 종류·이름·호스트·포트·사용자가 모두 같으면 이미 있는 것으로 보고 건너뜀
-    let mut existing: HashSet<(String, String, String, u16, String)> = store
-        .get_all()
-        .into_iter()
-        .map(|s| (format!("{:?}", s.session_type), s.name, s.host, s.port, s.username))
-        .collect();
+    // 세션: 종류(AI는 도구까지)·이름·호스트·포트·사용자가 모두 같으면 이미 있는 것으로 보고 건너뜀
+    let key_of = |s: &Session| (format!("{:?}{}", s.session_type, s.tool), s.name.clone(), s.host.clone(), s.port, s.username.clone());
+    let mut existing: HashSet<(String, String, String, u16, String)> = store.get_all().iter().map(key_of).collect();
 
     for raw in raw_sessions {
         let Ok(mut s) = serde_json::from_value::<Session>(raw) else {
@@ -142,7 +139,7 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
             result.invalid += 1;
             continue;
         }
-        let key = (format!("{:?}", s.session_type), s.name.clone(), s.host.clone(), s.port, s.username.clone());
+        let key = key_of(&s);
         if existing.contains(&key) {
             result.skipped += 1;
             continue;
