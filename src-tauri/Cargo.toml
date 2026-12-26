@@ -1,6 +1,6 @@
 [package]
 name = "seonterm"
-version = "0.2.1"
+version = "0.2.2"
 description = "SeonTerm - Cross-platform remote access client"
 authors = ["seonjae"]
 license = "MIT"
