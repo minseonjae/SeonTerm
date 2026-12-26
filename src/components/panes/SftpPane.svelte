@@ -597,7 +597,7 @@
     <div class="side remote" bind:this={remoteEl}>
       <div class="bar">
         <button class="icon-btn" class:on={split} title={split ? t('sftp.hideLocal') : t('sftp.showLocal')} onclick={toggleLocal}>
-          <i class="ti ti-layout-sidebar-left"></i>
+          <i class="ti ti-layout-sidebar"></i>
         </button>
         {#if split}<span class="title"><i class="ti {isS3 ? 'ti-bucket' : 'ti-server'}"></i>{t('sftp.remotePane')}</span>{/if}
         <button class="icon-btn" title={t('sftp.up')} onclick={() => load(parent(path))} disabled={path === '/'}><i class="ti ti-arrow-up"></i></button>
