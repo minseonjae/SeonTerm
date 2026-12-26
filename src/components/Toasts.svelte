@@ -22,9 +22,10 @@
 
 <style>
   .toasts {
-    position: fixed;
+    /* 터미널 영역의 오른쪽 아래 (오른쪽 탭 목록을 가리지 않게) */
+    position: absolute;
     right: 16px;
-    bottom: 40px;
+    bottom: 14px;
     z-index: 120;
     display: flex;
     flex-direction: column;

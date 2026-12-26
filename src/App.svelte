@@ -23,9 +23,10 @@
   import SettingsDialog from './components/SettingsDialog.svelte';
   import ContextMenu from './components/ContextMenu.svelte';
   import AskDialog from './components/AskDialog.svelte';
-  import Toasts from './components/Toasts.svelte';
 
   let sidebarWidth = $state(Number(localStore.get('sidebarWidth')) || 240);
+  /** 탭을 옆에 둘 때 탭 목록의 너비 */
+  let tabsWidth = $state(Number(localStore.get('tabsWidth')) || 200);
 
   onMount(() => {
     app.init();
@@ -41,6 +42,9 @@
   });
   $effect(() => {
     localStore.set('sidebarWidth', String(sidebarWidth));
+  });
+  $effect(() => {
+    localStore.set('tabsWidth', String(tabsWidth));
   });
 
   // 문서 언어를 앱 언어 설정에 맞춘다 (화면 읽기 프로그램 발음·맞춤법 검사 등이 따라감)
@@ -191,22 +195,30 @@
     if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') e.preventDefault();
   }
 
-  function startResize(e: PointerEvent) {
-    const startX = e.clientX;
-    const startW = sidebarWidth;
-    const move = (ev: PointerEvent) => {
-      sidebarWidth = Math.min(420, Math.max(170, startW + ev.clientX - startX));
-    };
-    const up = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
-    };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
-  }
+  /** 끌기 시작한 너비에서 포인터 자리를 뺀 값 */
+  let resizeFrom = 0;
+  const clamp = (w: number, min: number, max: number) => Math.round(Math.min(max, Math.max(min, w)));
 </script>
 
 <svelte:window onkeydowncapture={onKeydown} oncontextmenu={onContextMenu} />
+
+<!-- 바로 앞 요소(사이드바, 탭 목록)의 너비를 끌어서 바꾸는 경계선. dir: 오른쪽으로 끌 때 넓어지면 1, 좁아지면 -1.
+     끄는 동안의 움직임이 옆의 원격 화면으로 가지 않게 포인터를 붙잡고, 보고 있던 화면이 포커스를 잃지 않게 mousedown을 막는다 -->
+{#snippet divider(dir: number, set: (w: number) => void)}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div
+    class="resizer"
+    role="separator"
+    aria-orientation="vertical"
+    onmousedown={(e) => e.preventDefault()}
+    onpointerdown={(e) => {
+      if (e.button !== 0) return;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      resizeFrom = e.currentTarget.previousElementSibling!.getBoundingClientRect().width - dir * e.clientX;
+    }}
+    onpointermove={(e) => e.currentTarget.hasPointerCapture(e.pointerId) && set(resizeFrom + dir * e.clientX)}
+  ></div>
+{/snippet}
 
 <div class="shell">
   <Toolbar />
@@ -214,9 +226,13 @@
     <aside style:width="{sidebarWidth}px">
       <Sidebar />
     </aside>
-    <div class="resizer" role="separator" aria-orientation="vertical" onpointerdown={startResize}></div>
-    <section class="content">
-      <TabBar />
+    {@render divider(1, (w) => (sidebarWidth = clamp(w, 170, 420)))}
+    <!-- 탭을 옆에 둘 때도 놓는 방향만 바꾼다 (Workspace를 다시 만들면 접속이 모두 끊긴다) -->
+    <section class="content {app.tabSide ?? ''}">
+      <TabBar width={tabsWidth} />
+      {#if app.tabSide}
+        {@render divider(app.tabSide === 'left' ? 1 : -1, (w) => (tabsWidth = clamp(w, 140, 400)))}
+      {/if}
       <Workspace />
     </section>
   </div>
@@ -245,7 +261,6 @@
 {#key app.menu}
   {#if app.menu}<ContextMenu menu={app.menu} />{/if}
 {/key}
-<Toasts />
 
 <style>
   .shell {
@@ -280,5 +295,18 @@
     flex-direction: column;
     min-width: 0;
     background: var(--bg-term);
+  }
+  .content.left {
+    flex-direction: row;
+  }
+  .content.right {
+    flex-direction: row-reverse;
+  }
+  /* 탭 목록 쪽에만 걸친다 (화면 쪽은 터미널 스크롤 막대나 로그인 창에 가려 잡히지 않는다) */
+  .left .resizer {
+    margin: 0 0 0 -4px;
+  }
+  .right .resizer {
+    margin: 0 -4px 0 0;
   }
 </style>

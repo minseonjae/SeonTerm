@@ -3,7 +3,7 @@
   import { t } from '../lib/i18n';
   import * as api from '../lib/api';
   import { shortcutLabel } from '../lib/shortcuts';
-  import { SESSION_TYPES, type Layout } from '../lib/types';
+  import { SESSION_TYPES, tabName, type Layout } from '../lib/types';
 
   const layouts: { id: Layout; icon: string }[] = [
     { id: 'single', icon: 'ti-square' },
@@ -38,7 +38,7 @@
       y,
       items: [
         ...app.splitPool.map((tab) => ({
-          label: tab.title,
+          label: tabName(tab),
           // 뺀 탭이라도 지금 화면에 있으면 체크로 보인다 (보고 있는 탭 등)
           icon: hidden.includes(tab.id) && !app.visibleIds.includes(tab.id) ? 'ti-square' : 'ti-square-check',
           action: () => {

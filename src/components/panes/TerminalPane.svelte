@@ -11,7 +11,7 @@
   import { IS_MAC } from '../../lib/shortcuts';
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import { app, LINE_END, MOUSE_REPORT, TEXT_INPUT, typedLength, type CursorState } from '../../lib/state.svelte';
-  import { canTakeFocus } from '../Modal.svelte';
+  import { canTakeFocus, namingTab } from '../Modal.svelte';
   import { t } from '../../lib/i18n';
   import * as api from '../../lib/api';
   import type { Tab } from '../../lib/types';
@@ -937,7 +937,7 @@
       if (disposed) return;
       refit();
       term.refresh(0, term.rows - 1);
-      if (active && (!findOpen || document.activeElement !== findInput)) term.focus();
+      if (active && !namingTab() && (!findOpen || document.activeElement !== findInput)) term.focus();
     });
   });
 </script>
@@ -992,6 +992,7 @@
     position: absolute;
     top: 8px;
     right: 18px;
+    max-width: calc(100% - 26px); /* 좁은 분할 칸에서 옆의 탭 목록을 덮지 않게 */
     z-index: 3;
     display: flex;
     align-items: center;
@@ -1005,6 +1006,7 @@
   }
   .find input {
     width: 200px;
+    min-width: 0;
     border: none;
     background: none;
     padding: 4px 2px;

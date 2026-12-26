@@ -141,6 +141,16 @@
         {/each}
       </div>
     </div>
+    <div class="themes" role="radiogroup" aria-label={t('set.tabPos')}>
+      <span>{t('set.tabPos')}</span>
+      <div class="seg">
+        {#each [['top', 'ti-layout-navbar'], ['left', 'ti-layout-sidebar'], ['right', 'ti-layout-sidebar-right']] as const as [v, icon]}
+          <button class:on={draft.tab_position === v} role="radio" aria-checked={draft.tab_position === v} onclick={() => (draft.tab_position = v)}>
+            <i class="ti {icon}"></i>{t(`set.tabPos_${v}`)}
+          </button>
+        {/each}
+      </div>
+    </div>
   </section>
 
   <section>

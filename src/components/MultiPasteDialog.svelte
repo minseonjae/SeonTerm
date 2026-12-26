@@ -6,6 +6,7 @@
   import Modal from './Modal.svelte';
   import * as api from '../lib/api';
   import { IS_MAC } from '../lib/shortcuts';
+  import { tabName } from '../lib/types';
 
   const terms = app.terminalTabs.filter((x) => x.status === 'connected');
   let text = $state('');
@@ -80,7 +81,7 @@
           <label class="check">
             <input type="checkbox" bind:checked={checked[x.id]} />
             <span class="dot {x.status}"></span>
-            <span class="tname">{x.title}</span>
+            <span class="tname">{tabName(x)}</span>
             {#if x.session}<span class="host">{x.session.host}</span>{/if}
           </label>
         {/each}

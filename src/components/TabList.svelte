@@ -2,7 +2,7 @@
   // 전체 탭 목록 (탭이 많을 때 검색해서 바로 이동)
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { KIND_ICONS, sessionAddr, type Tab } from '../lib/types';
+  import { KIND_ICONS, sessionAddr, tabName, type Tab } from '../lib/types';
 
   let { x, y, onclose }: { x: number; y: number; onclose: () => void } = $props();
 
@@ -15,7 +15,7 @@
     const q = query.trim().toLowerCase();
     if (!q) return app.tabs;
     return app.tabs.filter((tab) =>
-      [tab.title, tab.session?.host, tab.session?.username, tab.kind].some((v) => v?.toLowerCase().includes(q)),
+      [tab.name, tab.title, tab.session?.host, tab.session?.username, tab.kind].some((v) => v?.toLowerCase().includes(q)),
     );
   });
 
@@ -96,7 +96,7 @@
       >
         <span class="dot {tab.status}"></span>
         <i class="ti {KIND_ICONS[tab.kind]} kc-{tab.kind}"></i>
-        <span class="title">{tab.title}</span>
+        <span class="title">{tabName(tab)}</span>
         {#if tab.session}<span class="host">{sessionAddr(tab.session, false)}</span>{/if}
         <button
           class="close"

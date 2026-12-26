@@ -1,8 +1,9 @@
 <script lang="ts">
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
-  import { sessionAddr } from '../lib/types';
+  import { sessionAddr, tabName } from '../lib/types';
   import TerminalPane from './panes/TerminalPane.svelte';
+  import Toasts from './Toasts.svelte';
   import Welcome from './Welcome.svelte';
 
   // SFTP(FTP 포함)·VNC·RDP 화면은 실제로 열 때 불러온다 (앱 시작을 가볍게, noVNC 등은 필요할 때만 로드)
@@ -12,6 +13,10 @@
 
   const visible = $derived(app.visibleIds);
   const split = $derived(visible.length > 1);
+
+  // 화면은 늘 같은 순서(id순)로 그리고 자리는 style:order로 정한다.
+  // 탭 순서대로 그리면 탭을 옮길 때 화면이 떼였다 붙으면서 포커스와 파일 목록의 위치를 잃는다
+  const panes = $derived([...app.tabs].sort((a, b) => (a.id < b.id ? -1 : 1)));
 
   // 분할 모드에서 격자 크기 계산
   const grid = $derived.by(() => {
@@ -30,7 +35,7 @@
   style:grid-template-columns="repeat({grid.cols}, minmax(0, 1fr))"
   style:grid-template-rows="repeat({grid.rows}, minmax(0, 1fr))"
 >
-  {#each app.tabs as tab (tab.id)}
+  {#each panes as tab (tab.id)}
     {@const idx = visible.indexOf(tab.id)}
     <div
       class="slot"
@@ -44,9 +49,8 @@
       {#if split}
         <div class="pane-head">
           <span class="dot {tab.status}"></span>
-          <span class="title">{tab.title}</span>
-          {#if tab.session}<span class="host">{sessionAddr(tab.session, false)}</span>{/if}
-          <span class="grow"></span>
+          <span class="title">{tabName(tab)}</span>
+          <span class="host">{tab.session ? sessionAddr(tab.session, false) : ''}</span>
           {#if app.broadcast && (tab.kind === 'ssh' || tab.kind === 'local')}
             <button
               class="icon-btn"
@@ -78,13 +82,17 @@
   {#if app.tabs.length === 0}
     <Welcome />
   {/if}
+
+  <Toasts />
 </div>
 
 <style>
   .workspace {
     flex: 1;
+    min-width: 0;
     min-height: 0;
     display: grid;
+    position: relative;
     background: var(--bg-term);
   }
   .workspace.split {
@@ -125,8 +133,13 @@
   }
   .pane-head .title {
     font-weight: 500;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .pane-head .host {
+    flex: 1; /* 이름이 다 보이고 남는 자리만 쓴다 */
     color: var(--text-mute);
     font-family: var(--font-mono);
     font-size: 11px;
@@ -134,8 +147,8 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .grow {
-    flex: 1;
+  .pane-head .icon-btn {
+    flex: none;
   }
   .bc-on {
     color: var(--accent);

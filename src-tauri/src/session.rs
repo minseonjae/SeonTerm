@@ -214,6 +214,9 @@ pub struct AppSettings {
     /// "dark" | "light" | "system"
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// 탭 위치: "top" | "left" | "right" (모르는 값은 화면에서 위쪽으로 본다)
+    #[serde(default = "default_tab_position")]
+    pub tab_position: String,
     /// 사용자 지정 단축키 (동작 이름 → "Ctrl+Shift+N" 형식). 없으면 기본값
     #[serde(default)]
     pub shortcuts: std::collections::BTreeMap<String, String>,
@@ -247,6 +250,10 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_tab_position() -> String {
+    "top".to_string()
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -262,6 +269,7 @@ impl Default for AppSettings {
             highlight_keywords: false,
             restore_tabs: false,
             theme: default_theme(),
+            tab_position: default_tab_position(),
             shortcuts: Default::default(),
             scrollback: default_scrollback(),
             mac_option_meta: false,

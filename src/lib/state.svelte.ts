@@ -8,6 +8,7 @@ import {
   DEFAULT_SETTINGS,
   FONT_MAX,
   FONT_MIN,
+  cleanTabName,
   kindOf,
   type AppSettings,
   type Folder,
@@ -155,6 +156,11 @@ class AppStore {
     this.active = id;
     this.picked = this.peek = this.home = null;
     this.leaveExcluded();
+  }
+  /** 탭을 옆에 세로로 두면 그쪽, 위쪽이거나 모르는 값이면 null */
+  get tabSide() {
+    const p = this.settings.tab_position;
+    return p === 'left' || p === 'right' ? p : null;
   }
   layout = $state<Layout>('single');
   private hidden = $state<string[]>([]);
@@ -346,6 +352,7 @@ class AppStore {
         kind: t.kind,
         // 로컬 셸 탭은 어떤 셸이었는지 기억한다
         shell: t.kind === 'local' ? (t.shell ?? '') : undefined,
+        name: t.name, // 사용자가 붙인 이름만
         sessionId: saved ? t.session!.id : null,
         quick: t.session && !saved ? { ...t.session, password: '', jump_password: '' } : null,
         active: t.id === this.activeId,
@@ -355,7 +362,7 @@ class AppStore {
   }
 
   private restoreTabs() {
-    let list: { kind: TabKind; shell?: string; sessionId: string | null; quick: Session | null; active: boolean }[] = [];
+    let list: { kind: TabKind; shell?: string; name?: string; sessionId: string | null; quick: Session | null; active: boolean }[] = [];
     try {
       const raw: unknown = JSON.parse(localStore.get('tabs') || '[]');
       // 배열이 아니거나(null, {}) 항목이 객체가 아니면 버린다
@@ -374,7 +381,10 @@ class AppStore {
         const s = this.sessions.find((x) => x.id === item.sessionId);
         if (s) this.openSession(s, false);
       } else if (item.quick) this.openSession(item.quick, false);
-      if (item.active && this.tabs.length > before) activeTab = this.tabs[this.tabs.length - 1].id;
+      if (this.tabs.length === before) return;
+      const tab = this.tabs[this.tabs.length - 1];
+      if (typeof item.name === 'string') tab.name = cleanTabName(item.name);
+      if (item.active) activeTab = tab.id;
     });
     if (activeTab) this.activeId = activeTab;
   }
@@ -436,7 +446,7 @@ class AppStore {
     }
   }
 
-  // ── 탭별 도구 버튼 (활성 탭일 때 탭 줄 오른쪽에 표시) ─────
+  // ── 탭별 도구 버튼 (활성 탭일 때 탭 줄 오른쪽 끝, 세로 목록이면 맨 아래에 표시) ─────
   /** 탭 id → 버튼 목록. RDP 탭 등이 열릴 때 등록하고 닫힐 때 지운다 */
   paneActions = $state<Record<string, PaneAction[]>>({});
 
@@ -517,17 +527,44 @@ class AppStore {
 
   // ── 탭 ─────────────────────────────────────────
   private uniqueTitle(base: string, exceptId?: string): string {
-    const names = new Set(this.tabs.filter((t) => t.id !== exceptId).map((t) => t.title));
+    const names = new Set(this.tabs.filter((t) => t.id !== exceptId).flatMap((t) => [t.title, t.name]));
     if (!names.has(base)) return base;
     let n = 2;
     while (names.has(`${base} (${n})`)) n++;
     return `${base} (${n})`;
   }
 
-  /** 탭 이름 바꾸기 (다른 탭과 겹치면 뒤에 번호) */
+  /** 탭 제목 바꾸기 (다른 탭과 겹치면 뒤에 번호). 사용자가 붙인 이름은 그대로 둔다 */
   renameTab(id: string, base: string) {
     const tab = this.tabs.find((t) => t.id === id);
     if (tab) tab.title = this.uniqueTitle(base, id);
+  }
+
+  /** 사용자가 탭에 이름을 붙인다. 비우거나 원래 제목과 같으면 원래 제목으로 돌아간다 */
+  setTabName(id: string, text: string) {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    const name = cleanTabName(text);
+    tab.name = name && name !== tab.title ? name : undefined;
+  }
+
+  /** 탭을 더블클릭해 이름을 고쳐도 되는가. 로그인하는 중이거나 비밀번호를 묻는 중이면 안 된다:
+   *  이름 칸이 열린 줄 모르고 친 비밀번호가 탭 이름으로 화면에 남는다. 메뉴로는 언제나 고칠 수 있다 */
+  canRename(tab: Tab): boolean {
+    const asks = (t: Tab) => t.status === 'connecting' || !!t.asking || this.cursorState(t) === 'secret';
+    // SFTP·RDP 등은 접속에 실패하면 로그인 창을 다시 띄운다
+    const form = tab.status !== 'connected' && !this.terminalTabs.includes(tab);
+    return !asks(tab) && !form && !(this.broadcast && this.terminalTabs.some(asks));
+  }
+
+  /** 탭을 target 탭의 앞이나 뒤로 옮긴다. 순서만 바꾼다 (activeId를 다시 넣으면 동시 입력에서 고른 탭이 풀린다) */
+  moveTab(id: string, targetId: string, position: 'before' | 'after') {
+    const tab = this.tabs.find((t) => t.id === id);
+    const list = this.tabs.filter((t) => t.id !== id);
+    const to = list.findIndex((t) => t.id === targetId);
+    if (!tab || to === -1) return;
+    list.splice(position === 'after' ? to + 1 : to, 0, tab);
+    this.tabs = list;
   }
 
   private addTab(kind: TabKind, title: string, session: Session | null, shell?: string): Tab {

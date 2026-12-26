@@ -116,6 +116,8 @@ export interface AppSettings {
   restore_tabs: boolean;
   /** 'dark' | 'light' | 'system' */
   theme: string;
+  /** 탭 위치: 'top' | 'left' | 'right' */
+  tab_position: string;
   /** 동작 이름 → 'Ctrl+Shift+N' (없으면 기본값) */
   shortcuts: Record<string, string>;
   /** 터미널 출력 최대 줄 수 */
@@ -180,7 +182,10 @@ export type TabStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
 export interface Tab {
   id: string;
   kind: TabKind;
+  /** 세션·셸 이름으로 정한 제목. 화면에 보일 때는 tabName */
   title: string;
+  /** 사용자가 붙인 이름 */
+  name?: string;
   /** 저장 세션 또는 빠른 연결 정보 (로컬 셸은 null) */
   session: Session | null;
   status: TabStatus;
@@ -232,12 +237,24 @@ export const DEFAULT_SETTINGS: AppSettings = {
   highlight_keywords: false,
   restore_tabs: false,
   theme: 'dark',
+  tab_position: 'top',
   shortcuts: {},
   scrollback: 10000,
   mac_option_meta: false,
   sftp_local_pane: true,
   default_shell: '',
 };
+
+/** 화면에 보일 탭 이름 */
+export function tabName(tab: Tab): string {
+  return tab.name || tab.title;
+}
+
+/** 탭 이름으로 쓸 글: 제어 문자와 글 방향을 뒤집는 표시를 빼고 앞뒤 공백을 자른다 (60자까지) */
+export function cleanTabName(text: string): string {
+  const clean = text.normalize('NFC').replace(/[\p{Cc}\u200e\u200f\u202a-\u202e\u2066-\u2069]+/gu, ' ');
+  return [...clean.trim()].slice(0, 60).join('').trim();
+}
 
 export function kindOf(type: SessionType): TabKind {
   return type.toLowerCase() as TabKind;

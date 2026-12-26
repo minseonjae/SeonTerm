@@ -11,6 +11,10 @@
     const el = document.activeElement;
     return !el?.matches('input, textarea, select, [contenteditable]') || !!el.closest('.xterm');
   }
+  /** 탭 이름을 고치는 중인가. 이때는 보는 탭이 바뀌어도 포커스를 가져가지 않는다 (치던 이름이 셸이나 비밀번호 칸에 들어간다) */
+  export function namingTab(): boolean {
+    return !!document.activeElement?.matches('[role="tab"] input');
+  }
 </script>
 
 <script lang="ts">

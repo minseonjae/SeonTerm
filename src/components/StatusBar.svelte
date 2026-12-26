@@ -2,9 +2,11 @@
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
   import { describeForward, validForwards } from '../lib/forward';
-  import { sessionAddr } from '../lib/types';
+  import { sessionAddr, tabName } from '../lib/types';
 
   const tab = $derived(app.activeTab);
+  // 긴 이름이 오른쪽의 동시 입력 버튼을 밀어내지 않게 줄인다
+  const name = $derived(tab ? tabName(tab).replace(/^(.{24}).+$/u, '$1…') : '');
   // 연결이 끊긴 탭에는 마지막 수치를 남기지 않는다
   const stats = $derived(tab && tab.status === 'connected' ? app.monitor[tab.id] : undefined);
 
@@ -28,7 +30,7 @@
   {#if tab}
     <span class="cell st-{tab.status}">
       <i class="ti {statusIcon[tab.status]}"></i>
-      {t(`st.${tab.status}`, { name: tab.title })}
+      {t(`st.${tab.status}`, { name })}
     </span>
     {#if tab.session}
       <span class="cell mono dim">{sessionAddr(tab.session)}</span>

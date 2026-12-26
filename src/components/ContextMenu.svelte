@@ -76,7 +76,7 @@
 <style>
   .menu {
     position: fixed;
-    z-index: 100;
+    z-index: 130; /* 알림(120)보다 위 */
     min-width: 190px;
     /* 항목이 많아 창보다 길면(탭 고르기 등) 메뉴 안에서 스크롤 */
     max-height: calc(100vh - 12px);

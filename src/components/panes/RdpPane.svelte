@@ -418,7 +418,7 @@
     }
   });
 
-  // 연결되면 탭 줄 오른쪽에 RDP 도구 버튼 등록 (이 탭을 선택했을 때만 보임)
+  // 연결되면 탭 줄에 RDP 도구 버튼 등록 (이 탭을 선택했을 때만 보임)
   $effect(() => {
     if (tab.status !== 'connected') {
       delete app.paneActions[id];
