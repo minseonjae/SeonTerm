@@ -44,13 +44,30 @@ MobaXterm처럼 세션을 저장해 두고 더블클릭으로 접속합니다. W
 | macOS (Apple Silicon·Intel) | `SeonTerm_<버전>_universal.dmg` |
 | Windows 10/11 | `SeonTerm_<버전>_x64-setup.exe` |
 
-> 아직 코드 서명을 하지 않아 처음 실행할 때 경고가 뜹니다. macOS는 앱을 한 번 연 뒤 **시스템 설정 → 개인정보 보호 및 보안 → 그래도 열기**, Windows는 **추가 정보 → 실행**을 누르세요. 자세한 내용은 [3-4절](#3-4-코드-서명이-없을-때-생기는-일-현재-상태)에 있습니다.
+### 처음 실행할 때
 
-> 빌드 결과물 정리와 앱 데이터 위치는 [docs/BUILD_AND_CLEAN.md](docs/BUILD_AND_CLEAN.md)에 있습니다.
+아직 코드 서명을 하지 않아 경고가 뜹니다. 아래처럼 하면 열립니다.
+
+| OS | 여는 방법 |
+|---|---|
+| Windows | "Windows의 PC 보호" 창에서 **추가 정보 → 실행** |
+| macOS 15 이상 | 앱을 한 번 열어 경고를 닫은 뒤, **시스템 설정 → 개인정보 보호 및 보안**을 아래로 내려 **그래도 열기** (앱을 연 뒤 한 시간쯤 보임) |
+| macOS 14 이하 | 앱을 우클릭한 뒤 **열기** |
+
+macOS에서 그래도 열리지 않으면 터미널에서 `xattr -cr /Applications/SeonTerm.app`을 실행합니다.
+
+### 저장된 세션과 설정
+
+- 아래 폴더에 있습니다. 앱을 업데이트하거나 다시 설치해도 그대로 남습니다.
+  - Windows: `%APPDATA%\seonterm\`
+  - macOS: `~/Library/Application Support/seonterm/`
+- **세션 파일에는 비밀번호가 암호화되지 않은 상태로 저장됩니다.** 세션을 다른 사람에게 넘길 때는 사이드바 ⋮ 메뉴의 **세션 내보내기**를 쓰세요. **세션 내보내기 (비밀번호 포함)** 으로 만든 파일에는 비밀번호가 그대로 들어 있습니다.
 
 ---
 
 # 🛠️ 직접 빌드하기
+
+소스에서 직접 만들어 쓰고 싶을 때만 필요합니다.
 
 ## 1. 준비 (PC마다 한 번)
 
@@ -64,8 +81,6 @@ MobaXterm처럼 세션을 저장해 두고 더블클릭으로 접속합니다. W
 ```
 npm install
 ```
-
-맥과 윈도우를 오가며 작업한다면 OS가 바뀔 때마다 `node_modules`를 지우고 다시 설치하세요.
 
 ## 2. 개발 실행
 
@@ -84,84 +99,33 @@ npm run check                 # 화면 코드 타입 검사
 cd src-tauri && cargo check   # Rust 검사 (앱을 끈 상태에서)
 ```
 
----
-
-## 3. 배포 (설치 파일 만들기)
-
-### 3-1. 배포 전 체크리스트
-
-1. **버전 올리기**: 아래 다섯 파일의 버전을 같은 값으로 맞춥니다. 설치 파일에 표시되는 버전은 `tauri.conf.json` 값입니다.
-   - `src-tauri/tauri.conf.json` → `"version"`
-   - `src-tauri/Cargo.toml` → `version`
-   - `src-tauri/Cargo.lock` → `name = "seonterm"` 항목의 `version`
-   - `package.json` → `"version"`
-   - `package-lock.json` → 맨 위와 `packages`의 `""` 항목, 두 곳의 `"version"`
-
-   > Windows MSI는 `1.2.3` 같은 숫자 형식만 받습니다. `1.2.3-beta` 같은 꼬리표는 쓸 수 없습니다.
-2. **라이선스 고지 갱신**: 라이브러리를 추가하거나 바꿨다면 아래 명령을 실행합니다. 그러면 `THIRD_PARTY_NOTICES.txt`가 다시 만들어지고, 설치 파일에 자동으로 들어갑니다.
-   ```
-   npm run notices
-   ```
-3. **검사**: `npm run check`과 `cargo check`이 경고 없이 끝나야 합니다.
-4. **실제 서버 확인**: SSH, SFTP, FTP, S3, RDP, VNC에 각각 한 번씩 접속해 봅니다.
-
-### 3-2. Windows
+## 3. 설치 파일 만들기
 
 ```
 npm run tauri build
 ```
 
-결과물은 `src-tauri\target\release\bundle\` 아래에 생깁니다.
+Windows용은 Windows에서, macOS용은 맥에서 만듭니다. 결과물은 `src-tauri/target/release/bundle/` 아래에 생깁니다.
 
-| 파일 | 용도 |
-|---|---|
-| `nsis\SeonTerm_<버전>_x64-setup.exe` | 일반 설치 파일 (**배포용 추천**) |
-| `msi\SeonTerm_<버전>_x64_en-US.msi` | 회사 PC 일괄 배포(그룹 정책, SCCM 등)용 |
-| `src-tauri\target\release\seonterm.exe` (`bundle\` 폴더 밖) | 설치 없이 실행하는 파일. WebView2가 있는 PC에서만 동작합니다. |
+| OS | 파일 | 용도 |
+|---|---|---|
+| Windows | `nsis\SeonTerm_<버전>_x64-setup.exe` | 설치 파일 |
+| Windows | `msi\SeonTerm_<버전>_x64_en-US.msi` | 회사 PC 일괄 설치(그룹 정책, SCCM 등)용 |
+| Windows | `src-tauri\target\release\seonterm.exe` (`bundle\` 폴더 밖) | 설치 없이 실행하는 파일. WebView2가 있는 PC에서만 동작합니다 |
+| macOS | `macos/SeonTerm.app` | 앱 본체 |
+| macOS | `dmg/SeonTerm_<버전>_<arch>.dmg` | 디스크 이미지 |
 
-- 첫 배포 빌드는 오래 걸립니다(최적화 설정 때문). 노트북에서는 전원을 연결한 상태로 진행하세요.
-- 처음 빌드할 때 Tauri가 설치 파일 제작 도구(WiX, NSIS)를 자동으로 내려받습니다. 인터넷 연결이 필요합니다.
+- 첫 빌드는 오래 걸립니다(최적화 설정 때문).
+- Windows에서 처음 빌드할 때는 Tauri가 설치 파일 제작 도구(WiX, NSIS)를 내려받으므로 인터넷 연결이 필요합니다.
 
-### 3-3. macOS
-
-맥에서 실행합니다. Windows에서는 맥용 파일을 만들 수 없습니다.
-
-```
-npm run tauri build
-```
-
-| 파일 | 용도 |
-|---|---|
-| `bundle/macos/SeonTerm.app` | 앱 본체 |
-| `bundle/dmg/SeonTerm_<버전>_<arch>.dmg` | 배포용 디스크 이미지 |
-
-Apple Silicon(M1 이상)과 Intel 맥에서 모두 돌아가는 파일이 필요하면 유니버설 빌드를 합니다.
+Apple Silicon(M1 이상)과 Intel 맥에서 모두 돌아가는 앱은 이렇게 만듭니다.
 
 ```
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run tauri build -- --target universal-apple-darwin
 ```
 
-### 3-4. 코드 서명이 없을 때 생기는 일 (현재 상태)
-
-아직 코드 서명을 하지 않았습니다. 그래서 받는 사람에게 경고가 뜹니다.
-
-| OS | 증상 | 받는 사람이 할 일 |
-|---|---|---|
-| Windows | "Windows의 PC 보호" 파란 창 (SmartScreen) | **추가 정보 → 실행** |
-| macOS | "확인되지 않은 개발자" 또는 "손상되었기 때문에 열 수 없습니다" | **macOS 15 이상**: 앱을 한 번 열어 경고를 닫은 뒤, **시스템 설정 → 개인정보 보호 및 보안**을 아래로 내려 **그래도 열기**를 누릅니다(앱을 연 뒤 한 시간쯤 보임).<br>**macOS 14 이하**: 앱을 우클릭한 뒤 **열기**를 누릅니다.<br>그래도 안 되면 터미널에서 `xattr -cr /Applications/SeonTerm.app`을 실행합니다. |
-
-경고를 없애려면 아래 인증서가 필요합니다. 도입 여부는 아직 정하지 않았습니다.
-- Windows: 코드 서명 인증서 (연 수십만 원 수준)
-- macOS: Apple Developer 계정 (연 $99)과 공증(notarization)
-
-### 3-5. 배포할 때 같이 알려줄 것
-
-- 저장된 세션과 설정은 아래 위치에 있습니다. 앱을 다시 설치하거나 업데이트해도 그대로 남습니다.
-  - Windows: `%APPDATA%\seonterm\`
-  - macOS: `~/Library/Application Support/seonterm/`
-- **세션 파일에는 비밀번호가 암호화되지 않은 상태로 저장됩니다.** 세션을 다른 사람에게 넘길 때는 사이드바 ⋮ 메뉴의 **세션 내보내기**를 쓰세요. **세션 내보내기 (비밀번호 포함)** 으로 만든 파일에는 비밀번호가 그대로 들어 있습니다.
-- 오픈소스 라이선스 고지는 설정 → 정보 → **오픈소스 라이선스** 버튼에서 볼 수 있습니다.
+빌드 결과물을 정리하는 방법은 [docs/BUILD_AND_CLEAN.md](docs/BUILD_AND_CLEAN.md)에 있습니다.
 
 ---
 
@@ -181,4 +145,4 @@ npm run tauri build -- --target universal-apple-darwin
 ## 5. 라이선스
 
 SeonTerm은 [MIT 라이선스](LICENSE)로 배포합니다.
-함께 쓰는 오픈소스의 라이선스 고지는 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)에 있습니다.
+함께 쓰는 오픈소스의 라이선스 고지는 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)와 앱의 설정 → 정보 → **오픈소스 라이선스**에 있습니다.
