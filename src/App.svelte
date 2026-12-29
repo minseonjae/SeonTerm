@@ -184,7 +184,9 @@
     if (modalOpen() && !action.startsWith('zoom')) return;
     e.preventDefault();
     e.stopPropagation();
-    app.runAction(action);
+    // 방금 조합이 끝난 글자는 xterm이 타이머로 조금 뒤에 보낸다. 그 글자가 제자리에 들어간 뒤에 움직인다 (먼저 탭을 닫으면 남은 탭에 들어간다)
+    if (app.composing) setTimeout(() => app.runAction(action));
+    else app.runAction(action);
   }
 
   /** 창의 다른 곳(버튼, 빈 곳, 사이드바 등)을 누른 뒤 친 글자는 지금 보는 탭(터미널·RDP·VNC)으로 보낸다.

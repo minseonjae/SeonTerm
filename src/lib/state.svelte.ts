@@ -89,6 +89,12 @@ interface CursorLine {
   idle: () => boolean;
 }
 
+/** 조합하는 글자가 들어갈 탭과, 그때까지 보는 탭이 바뀐 횟수 (AppStore.aimInput) */
+export interface InputAim {
+  to: string;
+  turn: number;
+}
+
 /** 마우스를 쓰는 화면(tmux, htop 등)에서 누르거나 휠을 굴린 것. 친 글자가 아니다 */
 export const MOUSE_REPORT = /^\x1b\[</;
 /** 글자로 시작하는 입력 (Enter·방향키·Ctrl 조합 등이 아님). 붙여넣은 것은 맨 앞에 표시(ESC[200~)나 줄바꿈이 있을 수 있다 */
@@ -167,6 +173,8 @@ class AppStore {
   }
   set activeId(id: string | null) {
     this.active = id;
+    this.typedAway = '';
+    this.turn++;
     this.picked = this.peek = this.home = null;
     this.leaveExcluded();
   }
@@ -292,6 +300,7 @@ class AppStore {
     } else this.leaveExcluded();
     // Windows(WebView2)는 누른 버튼에 포커스가 남아, 이어서 치는 키가 터미널 대신 버튼으로 간다
     // (스페이스·Enter는 동시입력을 다시 끔) → 터미널로 포커스를 돌려준다
+    this.typedAway = ''; // 조합하던 칸에 남겨 둔 포커스도 보는 탭이 바로 가져간다
     this.focusTick++;
   }
 
@@ -782,6 +791,8 @@ class AppStore {
     if (!out) this.home = null;
     else if (!from?.excluded) this.home = from && this.inBroadcast(from) ? from.id : null;
     this.active = tabId;
+    this.typedAway = '';
+    this.turn++;
     this.peek = null;
     this.picked = out ? null : tabId; // 동시 입력에서 뺀 탭을 누른 것은 칠 곳을 고른 것이 아니다
     this.pickedNo = ++this.lineSeq;
@@ -861,13 +872,21 @@ class AppStore {
   /** 메뉴나 창을 닫은 뒤, 그전에 포커스가 있던 곳으로 돌려준다. 그곳이 없어졌으면 떠 있는 창이나 보는 화면으로
    *  (아무 데도 없으면 글자는 터미널로 가지만 화살표와 Ctrl+C는 가지 않는다. App.svelte의 typeIntoActivePane) */
   returnFocus(before: HTMLElement | null) {
-    if (before?.isConnected) before.focus();
+    // 치던 글자를 따라 보는 탭이 옮겨 갔으면 치던 칸이 아니라 보는 화면으로
+    if (before?.isConnected && !(this.typedAway && before.closest('.xterm'))) before.focus();
     if (document.activeElement && document.activeElement !== document.body) return;
     // 창의 종류를 바꿔 치던 칸이 없어졌을 때 뒤의 터미널에 주면, 이어서 친 비밀번호가 셸에서 실행된다
     const dialog = [...document.querySelectorAll<HTMLElement>('.modal')].pop();
     if (dialog) (dialog.querySelector<HTMLElement>('.body :is(input:not([type=checkbox]):not([disabled]), select, textarea)') ?? dialog).focus();
     else this.focusActivePane();
   }
+  /** 한글 등을 조합하는 중이거나 방금 끝난 탭 */
+  composing = '';
+  /** 친 글자를 따라 보는 탭을 옮겼는데(follow) 키보드 포커스는 아직 남아 있는 탭. 여기에 치는 것은 보는 탭에 친 것이다.
+   *  조합하는 중에 포커스를 옮기면 조합이 끊겨 글자가 깨지므로("안녕"이 "안ㅕㅇ"으로), 포커스는 조합이 끝난 뒤에 따라간다 (TerminalPane) */
+  typedAway = '';
+  /** 친 글자를 따라간 것이 아니라 누르거나 열거나 닫아서 보는 탭이 바뀐 횟수 */
+  private turn = 0;
   /** 지금 보는 탭에 바로(같은 키 입력 중에) 포커스를 준다. 줄 수 있으면 그 탭을 돌려준다 */
   focusActivePane(): Tab | undefined {
     const tab = this.activeTab;
@@ -892,8 +911,6 @@ class AppStore {
   private commands = new Map<string, number>();
   /** 탭을 누른 때의 번호 */
   private pickedNo = 0;
-  /** 보고 있던 탭(from) 대신 다른 탭(to)으로 넘긴 줄. 키보드 포커스가 to로 옮겨 가기 전까지만 쓴다 */
-  private moved = { from: '', to: '' };
   /** 로그인 질문에서 Ctrl+C·Ctrl+D를 친 탭 */
   private quit = new Set<string>();
   /** 동시 입력에서 뺀 탭에 멈추는 키(Ctrl+C 등)를 마지막으로 친 때 */
@@ -968,8 +985,8 @@ class AppStore {
     return others.find((t) => t.status === 'connected') ?? from;
   }
 
-  /** from을 보면서 치면 들어가는 곳: 대표 탭(to), 이어서 치는 줄의 번호(no), 함께 받는 탭들(tabs) */
-  private route(from: Tab, data: string) {
+  /** from을 보면서 치면 들어가는 곳: 대표 탭(to), 이어서 치는 줄의 번호(no), 함께 받는 탭들(tabs). stay: 묻는 탭이 있어도 from에 친다 */
+  private route(from: Tab, data: string, stay = false) {
     const isText = TEXT_INPUT.test(data);
     const stop = STOP_KEY.test(data);
     let to = from;
@@ -980,7 +997,7 @@ class AppStore {
     const mates = cut ? this.terminalTabs.filter((t) => t.id !== from.id && !t.endedAt && this.inBroadcast(t) && this.lines.get(t.id)?.no === typing.no) : [];
     const mate = mates.find((t) => this.lineOf(t) !== undefined);
     if (mate && Date.now() - typing!.at < 500) to = mate;
-    else if (isText && (line === undefined || mates.length)) to = this.lead(from, data);
+    else if (isText && !stay && (line === undefined || mates.length)) to = this.lead(from, data);
     const no = to === from && mates.length ? undefined : this.lineOf(to);
     const secret = no === undefined ? this.secretOf(to) : this.lines.get(to.id)!.secret;
     const tabs = this.terminalTabs.filter((t) => {
@@ -1025,21 +1042,44 @@ class AppStore {
     return !!line?.engaged();
   }
 
-  /** mouse: 글자를 친 것이 아니라 마우스를 움직여 생긴 입력 (vim 등에서 휠을 굴리면 화살표 키로 바뀌어 온다) */
-  sendInput(fromId: string, data: string, mouse = false) {
+  /** 이 탭에서 조합하는 글자(data)가 들어갈 탭. 조합하다가 탭을 누르면(같은 탭이라도) 그 글자는 누르기 전에 가던 곳으로 가야 하므로,
+   *  조합을 시작할 때부터 정해 두고 누른 뒤에는 바꾸지 않는다. aim: 이 조합에서 지금까지 정해 둔 것 */
+  aimInput(tabId: string, data: string, aim?: InputAim): InputAim {
+    if (aim && aim.turn !== this.turn) return aim;
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!tab || !this.broadcast || tab.kind === 'ai') return { to: tabId, turn: this.turn };
+    const from = tab.excluded ? this.standIn(tab, data) : (this.typedAway === tabId && this.activeTab) || tab;
+    return { to: from.excluded ? from.id : this.route(from, data).to.id, turn: this.turn };
+  }
+
+  /** 조합이 끝난 글자를 넣는다. 조합하는 사이에 탭을 눌렀으면 정해 둔 곳(aim)에 넣고, 보는 탭은 누른 대로 둔다 */
+  commitInput(fromId: string, data: string, aim: InputAim) {
+    const stay = aim.turn !== this.turn && this.tabs.some((t) => t.id === aim.to);
+    this.sendInput(stay ? aim.to : fromId, data, false, stay);
+  }
+
+  /** 친 글자가 from 대신 to로 갔다: 치는 곳이 보이게 보는 탭도 옮긴다. 키보드 포커스는 그 탭의 화면이 가져간다. typedIn: 치고 있는 탭 */
+  private follow(from: Tab, to: Tab, typedIn: string) {
+    if (this.hidden.includes(from.id)) this.peek = from.id;
+    this.active = to.id;
+    this.picked = this.home = null;
+    this.typedAway = typedIn;
+  }
+
+  /** mouse: 글자를 친 것이 아니라 마우스를 움직여 생긴 입력 (vim 등에서 휠을 굴리면 화살표 키로 바뀌어 온다)
+   *  stay: fromId가 받을 탭이다. 다른 탭으로 넘기거나 보는 탭을 옮기지 않는다 */
+  sendInput(fromId: string, data: string, mouse = false, stay = false) {
+    const typedIn = fromId;
     let from = this.tabs.find((t) => t.id === fromId);
     if (!from) return;
     // AI 탭에 친 것은 그 탭에만 간다. AI 탭은 동시 입력의 받는 쪽에도 들지 않는다 (terminalTabs)
     if (from.kind === 'ai') return void this.inputHandlers.get(fromId)?.(data, true);
-    if (this.broadcast && from.excluded) {
+    mouse ||= MOUSE_REPORT.test(data);
+    if (this.broadcast && from.excluded && !stay) {
       // 마우스는 누른 칸의 것이다
-      if (mouse || MOUSE_REPORT.test(data)) return void this.inputHandlers.get(fromId)?.(data, true);
+      if (mouse) return void this.inputHandlers.get(fromId)?.(data, true);
       const to = this.standIn(from, data);
-      if (to.id !== from.id && to.id !== this.activeId) {
-        if (this.hidden.includes(from.id)) this.peek = from.id;
-        this.active = to.id; // 치는 곳이 보이게 포커스도 옮긴다
-        this.home = null;
-      }
+      if (to.id !== from.id && to.id !== this.activeId) this.follow(from, to, typedIn);
       from = to;
       fromId = to.id;
     }
@@ -1050,23 +1090,16 @@ class AppStore {
       if (data.includes('\r')) this.commands.set(from.id, 0); // 혼자 친 명령이다
       return;
     }
-    const isText = TEXT_INPUT.test(data);
-    // 다른 탭으로 넘겼는데 키보드 포커스가 아직 따라가지 못했으면, 넘긴 탭에 친 것이다 (ESC로 시작하는 것은 휠일 수 있어 뺀다)
-    const { moved } = this;
-    if (fromId === moved.to) moved.from = '';
-    else if (fromId === moved.from && moved.to === this.activeId && this.lines.has(moved.to) && (isText || !data.startsWith('\x1b'))) {
-      from = this.activeTab ?? from;
-    }
+    // 친 글자를 따라 보는 탭을 옮겼는데 키보드 포커스가 아직 따라가지 못했으면, 보는 탭에 친 것이다
+    if (!mouse && typedIn === this.typedAway && this.activeTab) {
+      from = this.activeTab;
+      fromId = from.id;
+    } else if (!mouse && typedIn === this.active) this.typedAway = ''; // 이제 따라갔다
     if (this.picked === from.id && this.pickExpired(from)) this.picked = null;
-    const { to, no, tabs } = this.route(from, data);
+    const { to, no, tabs } = this.route(from, data, stay);
     // 끊긴 탭에 치는 동안에는 갓 끊긴 것과 같다 (치던 것의 뒷부분이 넘어가지 않게)
-    if (isText && to.id === from.id && from.endedAt) from.endedAt = Date.now();
-    if (to.id !== from.id) {
-      this.moved = { from: fromId, to: to.id };
-      const peek = this.hidden.includes(from.id) ? from.id : this.peek;
-      this.activeId = to.id; // 치는 곳이 보이게 포커스도 옮긴다
-      this.peek = peek;
-    }
+    if (TEXT_INPUT.test(data) && to.id === from.id && from.endedAt) from.endedAt = Date.now();
+    if (to.id !== from.id && !stay) this.follow(from, to, typedIn);
     this.deliver(tabs, data, fromId, no);
     if (!MOUSE_REPORT.test(data)) this.typedAt = Date.now();
   }
@@ -1117,7 +1150,8 @@ class AppStore {
     if (!tab.excluded) this.rejoin(tab);
     // 뺀 탭을 눌러 답을 치려는 중일 수 있으므로, 보고 있는 탭을 뺐거나 묻고 있는 탭을 넣었을 때만 옮긴다
     if (tab.id === this.activeId || (tab.asking && !tab.excluded)) this.leaveExcluded();
-    this.focusTick++; // 누른 단추에 남은 포커스를 터미널로 돌려준다
+    this.typedAway = '';
+    this.focusTick++; // 누른 단추(또는 조합하던 칸)에 남은 포커스를 보는 터미널로 돌려준다
   }
 
   /** 동시 입력에 다시 들어온 탭: 다른 탭에 치던 줄은 받지 않고 다음 줄부터 받는다. 묻고 있으면 그 탭에 치려는 것이므로, 전에 누른 탭은 이제 상관없다 */

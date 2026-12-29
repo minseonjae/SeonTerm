@@ -11,7 +11,7 @@
   import { resolveTheme, TERMINAL_THEMES } from '../../lib/theme';
   import { IS_MAC } from '../../lib/shortcuts';
   import type { UnlistenFn } from '@tauri-apps/api/event';
-  import { app, LINE_END, MOUSE_REPORT, SOFT_ENTER, TEXT_INPUT, typedLength, type CursorState } from '../../lib/state.svelte';
+  import { app, LINE_END, MOUSE_REPORT, SOFT_ENTER, TEXT_INPUT, typedLength, type CursorState, type InputAim } from '../../lib/state.svelte';
   import { canTakeFocus, modalOpen, namingTab } from '../Modal.svelte';
   import { t } from '../../lib/i18n';
   import * as api from '../../lib/api';
@@ -843,6 +843,22 @@
     else term.clearSelection();
   }
 
+  let composeTimer = 0;
+  /** 조합이 끝나고 더 치지 않거나 이 칸이 닫힌다(closing): 친 글자를 따라 보는 탭을 옮겼으면 이제 키보드 포커스도 넘긴다.
+   *  그사이 사용자가 다른 곳(검색창, 메뉴, 알림의 글자 등)을 눌렀으면 넘기지 않는다. 닫힐 때는 포커스가 이미 빠져 있다 */
+  function composeDone(closing = false) {
+    clearTimeout(composeTimer);
+    if (app.composing === id) app.composing = '';
+    const el = document.activeElement;
+    if (app.typedAway === id && (host?.contains(el) || (closing && el === document.body && !modalOpen()))) app.focusActivePane();
+  }
+  /** 보는 탭이 된 이 칸으로 키보드 포커스를 가져온다. 친 글자를 따라 옮겨 온 것이면(app.typedAway) 치던 칸에서만 가져온다:
+   *  조합하는 중이면 끝난 뒤에 그 칸이 넘겨주고(composeDone), 그사이 누른 검색창이나 메뉴에서는 빼앗지 않는다 */
+  function takeFocus() {
+    if (app.typedAway && (app.composing === app.typedAway || !document.activeElement?.closest('.xterm'))) return;
+    term.focus();
+  }
+
   /** 링크는 Ctrl(⌘)+클릭으로 기본 브라우저에서 연다 (그냥 클릭은 선택·복사와 겹침) */
   function openLink(e: MouseEvent, uri: string) {
     if (e.ctrlKey || e.metaKey) api.openUrl(uri).catch((err) => app.toast(String(err), 'error'));
@@ -897,18 +913,41 @@
     };
     host.addEventListener('wheel', onWheel, { passive: false, capture: true });
 
-    // 한글을 조합하는 중에 다른 곳을 누르면 마지막 글자가 사라지지 않게 먼저 보낸다.
-    // xterm은 조합이 끝난 글자를 조금 뒤에 입력칸에서 읽는데, 포커스를 잃으면 그 칸을 바로 비운다 (빈 것을 읽으므로 두 번 들어가지는 않는다)
-    let composed = '';
+    // ── 한글 등의 조합 ──
+    // 친 글자를 따라 보는 탭을 옮겨도 포커스는 조합이 끝난 뒤에 넘긴다 (app.typedAway).
+    // 한글은 글자마다 조합이 끝났다가 같은 키로 바로 다시 시작되므로, 끝나고도 치지 않는 틈이 생길 때까지 기다린다
+    const composeDoneIn = (ms: number) => {
+      clearTimeout(composeTimer);
+      composeTimer = window.setTimeout(composeDone, ms);
+    };
+    let aim: InputAim; // 조합하는 글자가 들어갈 곳
+    let composed = ''; // 조합이 끝났는데 xterm이 아직 보내지 않은 글자
+    host.addEventListener('compositionstart', () => {
+      clearTimeout(composeTimer);
+      app.composing = id;
+      aim = app.aimInput(id, '가'); // 아직 비어 있지만 곧 글자를 친다
+    }, true);
+    host.addEventListener('compositionupdate', (e) => {
+      if (e.data) aim = app.aimInput(id, e.data, aim);
+    }, true);
+    host.addEventListener('keydown', (e) => {
+      if (app.composing === id && !e.isComposing) composeDoneIn(100);
+    }, true);
+    host.addEventListener('focus', () => {
+      if (app.activeId === id) app.typedAway = ''; // 포커스가 보는 탭을 따라왔다
+    }, true);
     host.addEventListener('compositionend', (e) => {
       composed = e.data;
-      setTimeout(() => (composed = ''), 0);
+      composeDoneIn(100);
     }, true);
+    // xterm은 조합이 끝난 글자를 타이머로 조금 뒤에 입력칸에서 읽어 보낸다(onData). 이 타이머는 그보다 나중에 돈다
+    host.addEventListener('compositionend', () => setTimeout(() => (composed = ''), 0));
+    // 읽기 전에 포커스를 잃으면 xterm이 입력칸을 비워 글자가 사라지므로 여기서 보낸다 (그 뒤에는 빈 것을 읽으니 두 번 들어가지 않는다)
     host.addEventListener('blur', () => {
-      // 동시 입력에서 뺀 칸이면 그 칸에 바로 넣는다. 다른 칸을 누른 것이면 보는 탭이 먼저 바뀌어 있어, sendInput은 새로 누른 칸으로 보낸다
-      if (composed && app.broadcast && tab.excluded) handleInput(composed.normalize('NFC'), true);
-      else if (composed) app.sendInput(id, composed.normalize('NFC'));
+      composeDoneIn(0);
+      const text = composed.normalize('NFC');
       composed = '';
+      if (text) app.commitInput(id, text, aim);
     }, true);
 
     term.parser.registerOscHandler(7501, (data) => {
@@ -974,7 +1013,10 @@
         softEnter = false;
         d = SOFT_ENTER;
       }
-      app.sendInput(id, d.normalize('NFC'), byMouse());
+      const text = d.normalize('NFC');
+      if (!composed || !TEXT_INPUT.test(text)) return app.sendInput(id, text, byMouse());
+      composed = '';
+      app.commitInput(id, text, aim);
     });
     term.onResize(({ rows, cols }) => api.resizePty(id, rows, cols).catch(() => {}));
     term.onLineFeed(() => feeds++);
@@ -1010,11 +1052,12 @@
         await askLogin();
       }
       // 접속을 기다리는 사이 다른 탭·입력칸·대화상자로 옮겨 갔으면 포커스를 빼앗지 않는다
-      if (!disposed && app.activeId === id && canTakeFocus()) term.focus();
+      if (!disposed && app.activeId === id && canTakeFocus()) takeFocus();
     })();
 
     return () => {
       disposed = true;
+      composeDone(true);
       host.removeEventListener('wheel', onWheel, { capture: true });
       ro.disconnect();
       app.unregisterInput(id);
@@ -1081,7 +1124,7 @@
       refit();
       term.refresh(0, term.rows - 1);
       // 창에 치는 중에 보던 탭이 스스로 닫혀 이 탭으로 넘어왔으면, 치던 비밀번호가 여기로 들어오지 않게 둔다
-      if (active && !modalOpen() && !namingTab() && (!findOpen || document.activeElement !== findInput)) term.focus();
+      if (active && !modalOpen() && !namingTab() && (!findOpen || document.activeElement !== findInput)) takeFocus();
     });
   });
 </script>
