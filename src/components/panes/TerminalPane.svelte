@@ -1,6 +1,7 @@
 <script lang="ts">
   // SSH(시스템 ssh 명령)와 로컬 셸, AI 코딩 도구(Claude Code 등)를 xterm.js로 보여주는 터미널
   import { onMount, untrack } from 'svelte';
+  import { devicePixelRatio } from 'svelte/reactivity/window';
   import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
   import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -1032,6 +1033,12 @@
     refit();
   });
 
+  // 배율이 다른 모니터로 창을 옮기면 글자 한 칸의 크기만 달라진다. 칸의 크기는 그대로라 ResizeObserver가 부르지 않는다
+  $effect(() => {
+    void devicePixelRatio.current;
+    requestAnimationFrame(() => !disposed && refit()); // xterm이 글자 크기를 다시 잰 뒤에
+  });
+
   // macOS Option 키 설정 반영
   $effect(() => {
     const meta = IS_MAC && app.settings.mac_option_meta;
@@ -1117,6 +1124,7 @@
     min-width: 0;
     min-height: 0;
     padding: 6px 0 0 8px;
+    box-sizing: content-box; /* FitAddon은 이 칸의 width·height를 그대로 쓴다. 여백까지 넣어 주면 아래로는 상태 표시줄을, 오른쪽으로는 스크롤 막대를 덮는다 */
   }
   .term :global(.xterm) {
     height: 100%;
