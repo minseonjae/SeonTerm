@@ -826,6 +826,9 @@
 
   function onContext(e: MouseEvent) {
     e.preventDefault();
+    // xterm까지 가지 않게 먼저(capture) 받는다. xterm은 입력칸의 값을 골라 둔 글자로 바꿔 놓아서, 이어서 친 한글의 첫 글자가 깨지고
+    // 조합이 막 끝난 참이었으면 골라 둔 글자가 셸에 들어간다 (Mac은 누르는 순간에 이 사건이 온다)
+    e.stopPropagation();
     if (e.shiftKey) {
       app.openMenu(e, [
         { label: t('menu.copy'), icon: 'ti-copy', action: () => copySelection() },
@@ -1086,7 +1089,7 @@
 <svelte:window onfocus={() => app.activeId === id && syncStatus()} />
 
 <div class="wrap" style:background={termTheme.background}>
-  <div class="term" bind:this={host} oncontextmenu={onContext} role="presentation"></div>
+  <div class="term" bind:this={host} oncontextmenucapture={onContext} role="presentation"></div>
   {#if findOpen}
     <div class="find" role="search">
       <i class="ti ti-search"></i>
