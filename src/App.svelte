@@ -181,11 +181,12 @@
       return;
     }
     // 대화상자가 열려 있으면 화면 확대·축소만 허용 (편집 중인 내용이 사라지거나 뒤의 탭이 닫히지 않게)
-    if (modalOpen() && !action.startsWith('zoom')) return;
+    const blocked = () => modalOpen() && !action.startsWith('zoom');
+    if (blocked()) return;
     e.preventDefault();
     e.stopPropagation();
     // 방금 조합이 끝난 글자는 xterm이 타이머로 조금 뒤에 보낸다. 그 글자가 제자리에 들어간 뒤에 움직인다 (먼저 탭을 닫으면 남은 탭에 들어간다)
-    if (app.composing) setTimeout(() => app.runAction(action));
+    if (app.composing) setTimeout(() => blocked() || app.runAction(action)); // 그사이 창이 떴을 수 있다
     else app.runAction(action);
   }
 

@@ -829,6 +829,7 @@
     // xterm까지 가지 않게 먼저(capture) 받는다. xterm은 입력칸의 값을 골라 둔 글자로 바꿔 놓아서, 이어서 친 한글의 첫 글자가 깨지고
     // 조합이 막 끝난 참이었으면 골라 둔 글자가 셸에 들어간다 (Mac은 누르는 순간에 이 사건이 온다)
     e.stopPropagation();
+    term.focus(); // xterm이 하던 일 가운데 이것은 필요하다: 손가락으로 길게 누르거나 다른 곳에서 누르고 여기서 떼면 포커스가 오지 않는다
     if (e.shiftKey) {
       app.openMenu(e, [
         { label: t('menu.copy'), icon: 'ti-copy', action: () => copySelection() },
