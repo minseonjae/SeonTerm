@@ -164,6 +164,7 @@
       swallowClick = false;
       return;
     }
+    if (e.detail < 2) firstHit = s.id;
     focusKey = `s:${s.id}`;
     if (e.shiftKey && pickAnchor) {
       const order = visibleOrder();
@@ -188,6 +189,26 @@
 
   const pickedSessions = () => app.sessions.filter((s) => picked.has(s.id));
 
+  /** 고른 것을 푼다. 세션을 열면 고른 일이 끝난 것이므로 푼다 (남겨 두면 탭을 바꾼 뒤에도 앞에 연 세션이 골라져 있는 것처럼 보인다) */
+  const unpick = () => (picked = new Set());
+  function open(...list: Session[]) {
+    void app.launch(list);
+    unpick();
+  }
+  /** 목록의 빈 곳을 누르면 고른 것을 푼다 */
+  function clickBlank(e: MouseEvent) {
+    if ((e.target as HTMLElement).closest('[data-key], button')) return;
+    const s = down?.kind === 'session' && sessionById.get(down.id);
+    if (down && !swallowClick && Math.hypot(e.clientX - down.x, e.clientY - down.y) <= DRAG_START_PX) {
+      if (s) clickSession(e, s);
+      else clickFolder(e, down.id);
+      return;
+    }
+    firstHit = '';
+    if (swallowClick) swallowClick = false; // 끌어서 빈 곳에 놓은 것이다
+    else unpick();
+  }
+
   // 검색·폴더 접기·보기 전환으로 화면에서 사라진 세션은 선택에서 뺀다
   // (보이지 않는 세션까지 Enter로 한꺼번에 열리거나 Delete로 지워지는 일 방지)
   $effect(() => {
@@ -201,7 +222,7 @@
     const list = pickedSessions();
     const isAi = (s: Session) => s.session_type === 'AI';
     // AI를 먼저 연다: 마지막에 연 탭이 앞에 오므로, 여러 서버에 한 번에 로그인하려고 친 비밀번호가 AI에게 가지 않게
-    for (const s of [...list.filter(isAi), ...list.filter((s) => !isAi(s))]) app.openSession(s);
+    open(...list.filter(isAi), ...list.filter((s) => !isAi(s)));
   }
 
   function pickedMenu(e: MouseEvent) {
@@ -228,10 +249,10 @@
     const items: MenuItem[] = [
       ...(s.session_type === 'AI'
         ? [
-            { label: t('ai.runNew'), icon: 'ti-message-plus', action: () => app.openSession({ ...s, ai_start: '' }) },
-            { label: t('ai.runPick'), icon: 'ti-history', action: () => app.openSession({ ...s, ai_start: 'pick' }) },
+            { label: t('ai.runNew'), icon: 'ti-message-plus', action: () => open({ ...s, ai_start: '' }) },
+            { label: t('ai.runPick'), icon: 'ti-history', action: () => open({ ...s, ai_start: 'pick' }) },
           ]
-        : [{ label: t('menu.connect'), icon: 'ti-plug-connected', action: () => app.openSession(s) }]),
+        : [{ label: t('menu.connect'), icon: 'ti-plug-connected', action: () => open(s) }]),
       { label: t('menu.edit'), icon: 'ti-edit', action: () => (app.dialog = { mode: 'edit', session: { ...s } }) },
       {
         label: t('menu.duplicate'),
@@ -270,7 +291,7 @@
       { label: t('sb.newFolder'), icon: 'ti-folder-plus', action: () => app.createFolder('') },
       { label: t('bulk.menu'), icon: 'ti-list-numbers', action: () => (app.bulkOpen = { folder: '' }) },
       { divider: true },
-      { label: t('xfer.import'), icon: 'ti-file-import', action: () => app.importSessions() },
+      { label: t('xfer.import'), icon: 'ti-file-import', action: () => (app.importOpen = true) },
       { label: t('xfer.export'), icon: 'ti-file-export', action: () => app.exportSessions(false) },
       { label: t('xfer.exportPw'), icon: 'ti-lock-open', action: () => app.exportSessions(true) },
     ]);
@@ -278,8 +299,9 @@
 
   // ── 끌어서 옮기기 (포인터 이벤트) ─────────────────────
   // Windows에서는 Tauri의 파일 끌어놓기 처리(dragDropEnabled, SFTP가 사용)가 웹뷰 안의 HTML5 드래그를 막아서
-  // 포인터 이벤트로 직접 구현한다. 5px 넘게 움직여야 드래그가 시작되므로 그냥 누르면 평소처럼 클릭·더블클릭이 된다.
-  const DRAG_START_PX = 5;
+  // 포인터 이벤트로 직접 구현한다. 조금 넘게 움직여야 드래그가 시작되므로 그냥 누르면 평소처럼 클릭·더블클릭이 된다.
+  /** 이만큼 움직여야 끄는 것이다. 누르다 조금 밀린 것까지 끌기로 보면 고르려던 세션이 옆 폴더로 옮겨진다 (탭 줄과 같은 값) */
+  const DRAG_START_PX = 15;
   const SCROLL_EDGE_PX = 32;
   let press: { kind: 'session' | 'folder'; id: string; x: number; y: number; pointerId: number; el: HTMLElement } | null = null;
   /** 폴더를 끌 때 놓을 수 없는 폴더(자기 자신·하위 폴더) */
@@ -289,8 +311,14 @@
   /** 드래그가 끝난 직후 따라오는 click을 무시한다 (다음 누름에서 풀림) */
   let swallowClick = false;
 
+  /** 누르기 시작한 줄. 누른 채 옆 줄로 조금 밀리면 click이 두 줄을 감싼 목록으로 오므로, 이것으로 어느 줄을 누른 것인지 안다 */
+  let down: { kind: 'session' | 'folder'; id: string; x: number; y: number } | null = null;
+  /** 더블클릭의 첫 번째가 눌린 줄. 폴더가 펼쳐져 줄이 밀리면 두 번째는 엉뚱한 세션을 누른다 */
+  let firstHit = '';
+
   function pressRow(e: PointerEvent, kind: 'session' | 'folder', id: string) {
     swallowClick = false;
+    down = { kind, id, x: e.clientX, y: e.clientY };
     focusKey = `${kind === 'folder' ? 'f' : 's'}:${id}`;
     if (e.button !== 0 || press || drag) return;
     // 기존 규칙: 전체 보기에서만, 폴더는 검색 중이 아닐 때만 옮길 수 있다
@@ -357,7 +385,7 @@
       return `${ratio < 0.5 ? 'sb' : 'sa'}:${id}`;
     }
     if (key.startsWith('f:')) {
-      if (d.kind === 'session') return `fi:${id}`;
+      if (d.kind === 'session') return d.ids.every((s) => sessionById.get(s)?.folder === id) ? null : `fi:${id}`; // 이미 든 폴더에 놓으면 순서만 맨 뒤로 바뀐다
       if (blocked.has(id)) return null; // 자기 자신·하위 폴더에는 못 놓음
       return `${ratio < 0.25 ? 'fb' : ratio > 0.75 ? 'fa' : 'fi'}:${id}`;
     }
@@ -560,7 +588,7 @@
       case 'Enter':
         if (s) {
           if (picked.size > 1 && picked.has(s.id)) openPicked();
-          else app.openSession(s);
+          else open(s);
         } else if (f) toggle(f.id);
         break;
       case ' ':
@@ -585,6 +613,10 @@
       case 'Backspace':
         // macOS: ⌘+Backspace로 삭제 (Finder와 같음)
         if (IS_MAC && e.metaKey) void deleteRow(row, i);
+        else handled = false;
+        break;
+      case 'Escape':
+        if (picked.size) unpick();
         else handled = false;
         break;
       case 'ContextMenu':
@@ -619,7 +651,7 @@
       const s = first && sessionById.get(first.id);
       if (s) {
         e.preventDefault();
-        app.openSession(s);
+        void app.launch([s]);
         // 포커스를 검색창에 남겨 두면, 연결된 뒤에 친 글자(비밀번호 등)가 원격 화면이 아니라 검색창에 들어간다
         if (s.session_type === 'RDP' || s.session_type === 'VNC') (e.currentTarget as HTMLElement).blur();
       }
@@ -630,11 +662,13 @@
     }
   }
 
-  function clickFolder(id: string) {
+  function clickFolder(e: MouseEvent, id: string) {
     if (swallowClick) {
       swallowClick = false;
       return;
     }
+    if (e.detail > 1) return; // 더블클릭하면 펼쳤다가 도로 접힌다
+    firstHit = '';
     focusKey = `f:${id}`;
     toggle(id);
   }
@@ -662,13 +696,14 @@
     class:drop-after={dropTarget === `sa:${s.id}`}
     style:padding-left="{8 + depth * 16}px"
     role="treeitem"
-    aria-selected={activeSid === s.id}
+    aria-selected={picked.has(s.id)}
+    aria-current={activeSid === s.id ? 'true' : undefined}
     tabindex={currentKey === `s:${s.id}` ? 0 : -1}
     data-key="s:{s.id}"
     title={sessionAddr(s)}
     onpointerdown={(e) => pressRow(e, 'session', s.id)}
     onclick={(e) => clickSession(e, s)}
-    ondblclick={() => app.openSession(s)}
+    ondblclick={() => firstHit === s.id && open(s)}
     onkeydown={(e) => rowKey(e, `s:${s.id}`)}
     oncontextmenu={(e) => rowContextMenu(e, { key: `s:${s.id}`, kind: 'session', id: s.id })}
   >
@@ -697,7 +732,7 @@
       tabindex={currentKey === `f:${f.id}` ? 0 : -1}
       data-key="f:{f.id}"
       onpointerdown={(e) => pressRow(e, 'folder', f.id)}
-      onclick={() => clickFolder(f.id)}
+      onclick={(e) => clickFolder(e, f.id)}
       onkeydown={(e) => rowKey(e, `f:${f.id}`)}
       oncontextmenu={(e) => rowContextMenu(e, { key: `f:${f.id}`, kind: 'folder', id: f.id })}
     >
@@ -753,7 +788,8 @@
   </div>
 
   {#if view !== 'all'}
-    <div class="tree" role="tree" bind:this={treeEl}>
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
+    <div class="tree" role="tree" aria-multiselectable="true" bind:this={treeEl} onpointerdowncapture={() => (down = null)} onclick={clickBlank}>
       {#each flatList as s (s.id)}
         {@render sessionRow(s, 0, true)}
       {:else}
@@ -761,7 +797,8 @@
       {/each}
     </div>
   {:else}
-  <div class="tree" class:dnd={!!drag} role="tree" bind:this={treeEl}>
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
+  <div class="tree" class:dnd={!!drag} role="tree" aria-multiselectable="true" bind:this={treeEl} onpointerdowncapture={() => (down = null)} onclick={clickBlank}>
     {#each tree.childFolders.get('') ?? [] as f (f.id)}
       {@render folderNode(f, 0)}
     {/each}
@@ -778,7 +815,7 @@
     >
       {#if app.sessions.length === 0}
         <p class="empty">{t('sb.empty')}</p>
-        <button class="btn import" onclick={() => app.importSessions()}><i class="ti ti-file-import"></i>{t('xfer.import')}</button>
+        <button class="btn import" onclick={() => (app.importOpen = true)}><i class="ti ti-file-import"></i>{t('xfer.import')}</button>
       {:else if q && tree.total === 0}
         <p class="empty">{t('sb.noMatch')}</p>
       {/if}
@@ -840,6 +877,7 @@
     flex-direction: column;
   }
   .row {
+    flex: none; /* 목록이 길어지면 줄이 납작해져, 폴더를 펼칠 때 누르던 줄이 밀린다 */
     display: flex;
     align-items: center;
     gap: 7px;
@@ -888,9 +926,19 @@
   .row.picked {
     background: var(--accent-soft);
   }
+  /* 지금 보는 탭의 세션은 왼쪽 막대로만 표시한다. 배경색은 고른 것(.picked)에만 쓴다: 둘 다 배경색이면 다른 것을 골라도 풀리지 않는 것처럼 보인다 */
   .row.active {
-    background: var(--bg-active);
-    color: var(--text-strong);
+    position: relative;
+  }
+  .row.active::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 4px;
+    bottom: 4px;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent);
   }
   .folder {
     color: var(--text-dim);

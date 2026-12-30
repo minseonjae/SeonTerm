@@ -39,6 +39,8 @@ ironrdp-cliprdr = "0.9"
 ironrdp-core = "0.3"
 rustls = { version = "0.23", features = ["std", "ring"] }
 sha2 = "0.11"
+# known_hosts의 해시한 이름을 확인하는 데 쓴다 (russh가 이미 쓰는 버전 그대로)
+sha1 = "0.11"
 arboard = { version = "3", default-features = false }
 x509-cert = "0.3"
 sspi = { version = "0.23", features = ["network_client"] }
@@ -48,6 +50,10 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 rustls-native-certs = "0.8"
 hmac = "0.13"
 quick-xml = "0.42"
+
+# PuTTY 세션 읽기 (sspi를 따라 이미 들어와 있는 버전 그대로)
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
 
 # 개발 빌드에서는 RDP 화면 처리·암호화처럼 무거운 라이브러리만 최적화 (전체를 최적화하면 재빌드가 매우 무거움)
 [profile.dev.package.ironrdp-graphics]

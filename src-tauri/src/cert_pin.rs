@@ -98,10 +98,10 @@ pub fn check(kind: PinKind, host: &str, port: u16, fp: &str) -> Result<(), Strin
 pub fn trust(kind: PinKind, host: &str, port: u16, fingerprint: &str) -> Result<(), String> {
     let id = format!("{}:{}", host, port);
     let fp = {
-        let mut pending = pending().lock().unwrap();
-        let key = (kind, id.clone());
-        match pending.get(&key) {
-            Some(fp) if fp == fingerprint => pending.remove(&key).unwrap(),
+        let pending = pending().lock().unwrap();
+        match pending.get(&(kind, id.clone())) {
+            // 지우지 않는다: 같은 서버의 탭 둘이 함께 기다릴 때 두 번째 승인이 실패하지 않게
+            Some(fp) if fp == fingerprint => fp.clone(),
             Some(_) => return Err("The certificate changed while waiting for confirmation — connect again".into()),
             None => return Err("No pending certificate — connect again first".into()),
         }

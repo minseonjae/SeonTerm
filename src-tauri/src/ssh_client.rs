@@ -4,7 +4,7 @@
 //!   (안전한 알고리즘을 앞에 두므로 최신 서버는 그대로 최신 알고리즘으로 협상됨)
 //! - 인증: 개인 키(지정 시) → password → keyboard-interactive
 //! - 점프 호스트(Bastion): 점프 서버에 먼저 접속한 뒤 direct-tcpip 터널로 대상 서버에 접속
-//! - 서버 신원 확인: 시스템 ssh와 같은 ~/.ssh/known_hosts 사용
+//! - 서버 신원 확인: 시스템 ssh와 같은 ~/.ssh/known_hosts를 같은 규칙으로 읽는다 (known_hosts.rs)
 //!     * Strict(SFTP): 처음 보는 서버 → HOSTKEY_UNKNOWN 오류(프런트가 지문을 보여주고 승인받음)
 //!     * KnownOnly(모니터링): known_hosts에 이미 있는 서버만 접속 (처음 보거나 바뀐 키면 확인창 없이 실패)
 //!     * 둘 다: 등록된 키와 다르면 HOSTKEY_CHANGED 오류로 거부
@@ -16,10 +16,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
-use russh::keys::known_hosts::learn_known_hosts;
-use russh::keys::{check_known_hosts, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{Algorithm, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{cipher, kex, mac, Preferred};
 use serde::Deserialize;
+
+use crate::known_hosts::{self, State};
 
 /// 프런트에서 넘어오는 접속 정보
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -45,26 +46,15 @@ pub enum HostKeyPolicy {
     KnownOnly,
 }
 
-/// 승인 대기 중인 호스트 키 ("host:port" → (키, 바뀐 경우 known_hosts에 있던 예전 줄의 내용))
-fn pending() -> &'static Mutex<HashMap<String, (PublicKey, Option<String>)>> {
-    static P: OnceLock<Mutex<HashMap<String, (PublicKey, Option<String>)>>> = OnceLock::new();
-    P.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn known_hosts_file() -> Option<std::path::PathBuf> {
-    dirs::home_dir().map(|h| h.join(".ssh").join("known_hosts"))
-}
-
-/// known_hosts의 line번째 줄 내용. KeyChanged의 줄 번호는 1부터이고, russh는 '#' 주석 줄을 세지 않는다 → 같은 규칙으로 센다.
-/// 읽지 못하면 빈 문자열 (어느 줄과도 같지 않으므로 나중에 아무 줄도 지우지 않는다)
-fn known_hosts_line(line: usize) -> String {
-    let text = known_hosts_file().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    text.lines().filter(|l| !l.starts_with('#')).nth(line.wrapping_sub(1)).unwrap_or_default().to_string()
+/// 승인 대기 중인 호스트 키 (known_hosts에 적는 이름 → 키)
+fn pending() -> &'static Mutex<HashMap<String, PublicKey>> {
+    static P: OnceLock<Mutex<HashMap<String, PublicKey>>> = OnceLock::new();
+    P.get_or_init(Default::default)
 }
 
 /// 화면에 보여 주는 SHA-256 지문 ("SHA256:" 없이)
 fn key_fingerprint(key: &PublicKey) -> String {
-    key.fingerprint(HashAlg::Sha256).to_string().trim_start_matches("SHA256:").to_string()
+    known_hosts::fingerprint(key).trim_start_matches("SHA256:").to_string()
 }
 
 pub struct CheckingHandler {
@@ -82,57 +72,36 @@ impl client::Handler for CheckingHandler {
             PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
             PublicKeyOrCertificate::Certificate(cert) => PublicKey::new(cert.public_key().clone(), ""),
         };
-        let server_key = &server_key;
         let id = format!("{}:{}", self.host, self.port);
-        let fp = key_fingerprint(server_key);
-        match check_known_hosts(&self.host, self.port, server_key) {
-            Ok(true) => Ok(true),
-            Err(russh::keys::Error::KeyChanged { .. }) if self.policy == HostKeyPolicy::KnownOnly => {
-                Err(anyhow::anyhow!("Host key of {} has changed", id))
-            }
-            Err(russh::keys::Error::KeyChanged { line }) => {
-                // 줄 번호 대신 그 줄의 내용을 기억한다: 확인창이 떠 있는 동안 파일이 바뀌면 같은 번호가 다른 서버의 줄일 수 있다
-                pending().lock().unwrap().insert(id, (server_key.clone(), Some(known_hosts_line(line))));
-                Err(anyhow::anyhow!("HOSTKEY_CHANGED|{}|{}|{}", self.host, self.port, fp))
-            }
-            // 처음 보는 서버, 또는 known_hosts를 읽을 수 없는 경우
-            Ok(false) | Err(_) => {
-                if self.policy == HostKeyPolicy::KnownOnly {
-                    return Err(anyhow::anyhow!("Host key of {} is not in known_hosts", id));
-                }
-                pending().lock().unwrap().insert(id, (server_key.clone(), None));
-                Err(anyhow::anyhow!("HOSTKEY_UNKNOWN|{}|{}|{}", self.host, self.port, fp))
-            }
+        let name = known_hosts::host_name(&self.host, self.port);
+        let state = known_hosts::state(&known_hosts::default_files(), &name, |k| k.key_data() == server_key.key_data());
+        let changed = match state.map_err(|e| anyhow::anyhow!("Cannot read known_hosts: {}", e))? {
+            State::Known => return Ok(true),
+            State::Revoked => anyhow::bail!("The host key of {} is marked as revoked in known_hosts", id),
+            State::Changed(_) => true,
+            State::New => false,
+        };
+        if self.policy == HostKeyPolicy::KnownOnly {
+            anyhow::bail!("Host key of {} {}", id, if changed { "has changed" } else { "is not in known_hosts" });
         }
+        let (fp, algo) = (key_fingerprint(&server_key), known_hosts::algo_label(&server_key));
+        pending().lock().unwrap().insert(name, server_key);
+        anyhow::bail!("HOSTKEY_{}|{}|{}|{}|{}", if changed { "CHANGED" } else { "UNKNOWN" }, self.host, self.port, fp, algo)
     }
 }
 
-/// 사용자가 지문을 확인하고 승인한 서버 키를 known_hosts에 등록 (바뀐 키면 예전 줄을 지우고 교체)
+/// 사용자가 지문을 확인하고 승인한 서버 키를 known_hosts에 등록 (바뀐 키면 그 서버의 예전 줄을 모두 지우고 교체)
 #[tauri::command]
 pub fn trust_host_key(host: String, port: u16, fingerprint: String) -> Result<(), String> {
-    let id = format!("{}:{}", host, port);
-    // 사용자가 본 지문과 지금 대기 중인 키가 같을 때만 등록 (그사이 다른 접속이 바꿔 놓았으면 거부)
-    let (key, old_line) = {
-        let mut pending = pending().lock().unwrap();
-        let (key, _) = pending.get(&id).ok_or("No pending host key — connect again first")?;
-        if key_fingerprint(key) != fingerprint {
-            return Err("The host key changed while waiting for confirmation — connect again".into());
-        }
-        pending.remove(&id).unwrap()
-    };
-    if let Some(old) = old_line.filter(|l| !l.trim().is_empty()) {
-        let path = known_hosts_file().ok_or("No home folder")?;
-        // 심볼릭 링크면 가리키는 실제 파일을 고친다 (링크 자리에 일반 파일을 바꿔 넣지 않게)
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
-        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        // 접속할 때 본 예전 줄과 내용이 똑같은 줄만 지운다. 그사이 파일이 바뀌어 그 줄이 없으면 아무것도 지우지 않는다
-        // (다른 서버의 줄을 지우지 않게 — 예전 줄이 다른 모양으로 남아 있으면 다음 접속 때 다시 묻는다)
-        let kept: Vec<&str> = text.lines().filter(|l| *l != old).collect();
-        if kept.len() != text.lines().count() {
-            crate::session::write_atomic(&path, (kept.join("\n") + "\n").as_bytes()).map_err(|e| e.to_string())?;
-        }
+    let name = known_hosts::host_name(&host, port);
+    // 사용자가 본 지문과 지금 대기 중인 키가 같을 때만 등록 (그사이 다른 접속이 바꿔 놓았으면 거부).
+    // 대기 중인 키는 지우지 않는다: 같은 서버의 탭 둘이 함께 기다릴 때 두 번째 승인이 실패하지 않게
+    let key = pending().lock().unwrap().get(&name).cloned().ok_or("No pending host key — connect again first")?;
+    if key_fingerprint(&key) != fingerprint {
+        return Err("The host key changed while waiting for confirmation — connect again".into());
     }
-    learn_known_hosts(&host, port, &key).map_err(|e| format!("Failed to save host key: {}", e))
+    let line = format!("{} {}", name, key.to_openssh().map_err(|e| e.to_string())?.trim());
+    known_hosts::replace(&known_hosts::default_files(), &name, &line).map(|_| ()).map_err(|e| format!("Failed to save host key: {}", e))
 }
 
 // 안전한 방식을 앞에, 오래된 장비용(SHA-1 등)을 뒤에 둔다 → 최신 서버는 최신 방식으로 협상
@@ -173,9 +142,28 @@ const CIPHERS: &[cipher::Name] = &[
     cipher::AES_128_CBC,
 ];
 
-fn config() -> Arc<client::Config> {
-    // 호스트 키 목록은 기본값(ed25519·ecdsa·rsa-sha2·ssh-rsa 모두 포함)을 그대로 쓴다
+/// known_hosts에 이미 적힌 종류를 앞에 둔다 (시스템 ssh와 같음). 그러지 않으면 RSA만 적혀 있던 서버가 ED25519를 내밀어 "바뀜"으로 보인다
+fn key_order(host: &str, port: u16) -> Vec<Algorithm> {
+    let saved = match known_hosts::state(&known_hosts::default_files(), &known_hosts::host_name(host, port), |_| false) {
+        Ok(State::Changed(keys)) => keys.into_iter().map(|k| k.algo).collect(),
+        _ => vec![],
+    };
+    let mut list = Preferred::DEFAULT.key.to_vec();
+    list.sort_by_key(|a| {
+        let label = match a {
+            Algorithm::Rsa { .. } => "RSA",
+            Algorithm::Ecdsa { .. } => "ECDSA",
+            Algorithm::Ed25519 => "ED25519",
+            _ => a.as_str(),
+        };
+        !saved.iter().any(|s| s == label)
+    });
+    list
+}
+
+fn config(host: &str, port: u16) -> Arc<client::Config> {
     let preferred = Preferred {
+        key: Cow::Owned(key_order(host, port)),
         kex: Cow::Borrowed(KEX),
         cipher: Cow::Borrowed(CIPHERS),
         mac: Cow::Borrowed(MACS),
@@ -194,24 +182,6 @@ fn config() -> Arc<client::Config> {
 pub struct SshConn {
     pub handle: client::Handle<CheckingHandler>,
     _jump: Option<client::Handle<CheckingHandler>>,
-}
-
-/// "user@host:port" → (user, host, port). 괄호 없는 IPv6("::1")는 포트 없이 본다.
-/// 여러 단계("a,b")는 터미널(-J)에서만 되고 여기서는 지원하지 않는다.
-fn parse_jump(s: &str, default_user: &str) -> anyhow::Result<(String, String, u16)> {
-    if s.contains(',') {
-        anyhow::bail!("Multi-hop jump hosts are only supported in the terminal");
-    }
-    let (user, rest) = match s.rsplit_once('@') {
-        Some((u, r)) => (u.to_string(), r.to_string()),
-        None => (default_user.to_string(), s.to_string()),
-    };
-    let bare_ipv6 = !rest.starts_with('[') && rest.matches(':').count() > 1;
-    let (host, port) = match rest.rsplit_once(':') {
-        Some((h, p)) if !bare_ipv6 && p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
-        _ => (rest, 22),
-    };
-    Ok((user, host.trim_matches(|c| c == '[' || c == ']').to_string(), port))
 }
 
 /// "~/..." 경로를 홈 폴더 기준으로 바꾼다. 시스템 ssh는 알아서 하지만 russh는 하지 않아서
@@ -323,7 +293,7 @@ fn connect_error(target: &str, e: anyhow::Error) -> String {
 
 async fn open(host: &str, port: u16, policy: HostKeyPolicy) -> Result<client::Handle<CheckingHandler>, String> {
     let handler = CheckingHandler { host: host.to_string(), port, policy };
-    match tokio::time::timeout(Duration::from_secs(10), client::connect(config(), (host, port), handler)).await {
+    match tokio::time::timeout(Duration::from_secs(10), client::connect(config(host, port), (host, port), handler)).await {
         Err(_) => Err(format!("Connection to {}:{} timed out (10s)", host, port)),
         Ok(Err(e)) => Err(connect_error(&format!("{}:{}", host, port), e)),
         Ok(Ok(h)) => Ok(h),
@@ -343,11 +313,19 @@ pub async fn connect(o: &ConnectOpts, policy: HostKeyPolicy) -> Result<SshConn, 
     }
 
     // 점프 호스트 경유: 점프 서버 접속·인증 → 대상 서버로 터널 → 그 위에서 SSH
-    let (ju, jh, jp) = parse_jump(o.jump_host.trim(), &o.username).map_err(|e| e.to_string())?;
+    // 여러 단계("a,b")는 터미널(-J)에서만 된다
+    let hops = crate::import::jump_hops(o.jump_host.trim()).ok_or_else(|| format!("Cannot understand the jump host: {}", o.jump_host))?;
+    let [hop] = hops.as_slice() else {
+        return Err("Multi-hop jump hosts are only supported in the terminal".into());
+    };
+    let (jh, jp) = (hop.host.clone(), hop.port.unwrap_or(22));
+    let ju = if hop.user.is_empty() { &o.username } else { &hop.user };
+    // 점프 서버의 키가 ~/.ssh/config에 따로 적혀 있으면 그것을 쓴다 (시스템 ssh와 같음)
+    let jkey = if hop.key.is_empty() { &o.key_path } else { &hop.key };
     let mut jump = open(&jh, jp, policy).await?;
     let jpw = if o.jump_password.is_empty() { &o.password } else { &o.jump_password };
     // 점프 비밀번호를 따로 적었으면 그 값으로 키가 안 풀려도(대상 서버용 키 암호가 다름) 비밀번호 인증을 시도한다
-    tokio::time::timeout(JUMP_AUTH_TIMEOUT, authenticate(&mut jump, &ju, jpw, &o.key_path, !o.jump_password.is_empty()))
+    tokio::time::timeout(JUMP_AUTH_TIMEOUT, authenticate(&mut jump, ju, jpw, jkey, !o.jump_password.is_empty() || !hop.key.is_empty()))
         .await
         .map_err(|_| format!("Jump host {}: authentication timed out ({}s)", jh, JUMP_AUTH_TIMEOUT.as_secs()))?
         .map_err(|e| format!("Jump host {}: {}", jh, e))?;
@@ -357,7 +335,7 @@ pub async fn connect(o: &ConnectOpts, policy: HostKeyPolicy) -> Result<SshConn, 
         .map_err(|_| format!("Jump host {} could not reach {}:{}: timed out (10s)", jh, o.host, o.port))?
         .map_err(|e| format!("Jump host {} could not reach {}:{}: {}", jh, o.host, o.port, e))?;
     let handler = CheckingHandler { host: o.host.clone(), port: o.port, policy };
-    let mut handle = tokio::time::timeout(Duration::from_secs(10), client::connect_stream(config(), channel.into_stream(), handler))
+    let mut handle = tokio::time::timeout(Duration::from_secs(10), client::connect_stream(config(&o.host, o.port), channel.into_stream(), handler))
         .await
         .map_err(|_| format!("Connection to {}:{} via {} timed out", o.host, o.port, jh))?
         .map_err(|e| connect_error(&format!("{}:{}", o.host, o.port), e))?;

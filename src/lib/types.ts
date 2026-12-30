@@ -135,6 +135,8 @@ export interface AppSettings {
   sftp_local_pane: boolean;
   /** 로컬 터미널 기본 셸 id (LocalShell.id). 빈 문자열이면 OS 기본 셸 */
   default_shell: string;
+  /** 창의 닫기 단추나 메뉴로 끌 때 물어보기 (키로 끌 때는 늘 묻는다) */
+  confirm_close: boolean;
 }
 
 export interface FileEntry {
@@ -256,6 +258,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   mac_option_meta: false,
   sftp_local_pane: true,
   default_shell: '',
+  confirm_close: true,
 };
 
 /** 화면에 보일 탭 이름 */
@@ -280,13 +283,14 @@ export interface AiTool {
   icon: string;
   /** 색 이름 (app.css의 .kc-…, .k-…) */
   tone: string;
-  /** 설치 안내 주소. {lang}은 화면 언어(ko, en) */
-  setup: string;
+  /** 설치 안내 주소 (화면 언어마다) */
+  setup: { ko: string; en: string };
   /** 휴대폰 등에서 이어 쓰는 원격 제어를 켤 때 함께 켤 수 있는가 */
   remote: boolean;
 }
 export const AI_TOOLS: readonly AiTool[] = [
-  { id: 'claude', name: 'Claude Code', tag: 'CLAUDE', icon: 'ti-asterisk', tone: 'claude', setup: 'https://code.claude.com/docs/{lang}/setup', remote: true },
+  { id: 'claude', name: 'Claude Code', tag: 'CLAUDE', icon: 'ti-asterisk', tone: 'claude', setup: { ko: 'https://code.claude.com/docs/ko/setup', en: 'https://code.claude.com/docs/en/setup' }, remote: true },
+  { id: 'codex', name: 'GPT (Codex)', tag: 'GPT', icon: 'ti-hexagon', tone: 'codex', setup: { ko: 'https://learn.chatgpt.com/ko-KR/docs/codex/cli', en: 'https://learn.chatgpt.com/docs/codex/cli' }, remote: false },
 ];
 
 export function kindOf(type: SessionType): TabKind {

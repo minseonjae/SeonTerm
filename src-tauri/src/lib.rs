@@ -10,9 +10,13 @@ macro_rules! dlog {
 mod ai;
 mod cert_pin;
 mod ftp;
+mod host_key;
+mod import;
+mod known_hosts;
 mod local_fs;
 mod monitor;
 mod pty;
+mod quit;
 mod rdp_client;
 mod rdp_clipfile;
 mod s3;
@@ -94,6 +98,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(quit::on_window_event)
         .setup(|app| {
             // 창은 숨긴 채로 시작하고 화면 코드(App.svelte)가 크기를 맞춘 뒤 보여 준다.
             // 화면 코드가 실패해도 창이 계속 숨어 있지 않도록 3초 뒤에 안 보이면 여기서 띄운다.
@@ -101,7 +106,10 @@ pub fn run() {
             // macOS: 기본 메뉴에서 "창 닫기(⌘W)"를 뺀 메뉴를 쓴다.
             // 기본 메뉴에 있으면 ⌘W 한 번에 창 전체가 닫혀 열린 세션이 모두 끝난다.
             #[cfg(target_os = "macos")]
-            app.set_menu(mac_menu(app.handle())?)?;
+            {
+                app.set_menu(mac_menu(app.handle())?)?;
+                quit::mac::install(app.handle());
+            }
             // 로그 실패를 화면에 알릴 수 있게 앱 핸들을 넘긴다
             tauri::async_runtime::block_on(async {
                 tauri::Manager::state::<AppState>(app.handle()).ssh_log_manager.lock().await.set_app(handle.clone());
@@ -194,9 +202,22 @@ pub fn run() {
             system::check_tcp,
             system::open_url,
             ssh_client::trust_host_key,
+            // 바뀐 서버 키
+            host_key::host_key_info,
+            host_key::host_key_saved,
+            host_key::host_key_temp,
+            host_key::host_key_replace,
+            // 종료 확인
+            quit::quit_guard,
+            quit::quit_seen,
+            quit::quit_app,
             // Session export / import
             transfer::export_sessions,
             transfer::import_sessions,
+            // 다른 앱에서 가져오기
+            import::import_find,
+            import::import_read,
+            import::import_add,
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

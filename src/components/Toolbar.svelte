@@ -2,7 +2,7 @@
   import { app, type MenuItem } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
   import { shortcutLabel } from '../lib/shortcuts';
-  import { AI_TOOLS, lookOf, tabName, type Layout, type Session, type SessionType } from '../lib/types';
+  import { AI_TOOLS, lookOf, tabName, type Layout, type SessionType } from '../lib/types';
 
   const layouts: { id: Layout; icon: string }[] = [
     { id: 'single', icon: 'ti-square' },
@@ -37,16 +37,15 @@
   function dropAi(e: MouseEvent) {
     const age = (id: string) => (app.recent.indexOf(id) + 1 || Infinity);
     const saved = app.sessions.filter((s) => s.session_type === 'AI').sort((a, b) => age(a.id) - age(b.id) || a.order - b.order);
-    // 이미 켜 두었으면 그 탭으로 간다 (한 폴더에 둘을 켜면 같은 파일을 함께 고치게 된다. 하나 더 켜기는 탭의 오른쪽 클릭 메뉴에 있다)
-    const running = (s: Session) => app.tabs.find((x) => x.session?.id === s.id && x.session.host === s.host && x.status === 'connected' && x.aiOff !== 'over');
+    // 이미 켜 두었으면 묻지 않고 그 탭으로 간다 (메뉴에 "열려 있음"이라고 보인다. 하나 더 켜기는 탭의 오른쪽 클릭 메뉴에 있다)
     const items: MenuItem[] = saved.map((s) => {
       const { icon, tone } = lookOf('ai', s);
       const action = () => {
-        const tab = running(s); // 메뉴를 열어 둔 사이에 닫혔을 수 있다
+        const tab = app.aiTab(s); // 메뉴를 열어 둔 사이에 닫혔을 수 있다
         if (tab) app.activate(tab.id);
         else app.openSession(s);
       };
-      return { label: s.name || s.host, sub: running(s) ? t('ai.opened') : app.shortPath(s.host), icon, tone, action };
+      return { label: s.name || s.host, sub: app.aiTab(s) ? t('ai.opened') : app.shortPath(s.host), icon, tone, action };
     });
     if (saved.length) items.unshift({ head: t('ai.projects') }), items.push({ divider: true });
     for (const tool of AI_TOOLS) {

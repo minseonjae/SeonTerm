@@ -75,7 +75,7 @@
       });
       if (closed) return;
       app.dialog = null;
-      if (run) app.openSession(session);
+      if (run) void app.launch([session]);
     } catch (e) {
       error = String(e).startsWith('AI_NO_FOLDER') ? t('ai.noFolder', { path: host }) : String(e);
     } finally {

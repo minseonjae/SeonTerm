@@ -86,26 +86,29 @@
     // 겹친 창(설정 위의 확인창 등)에서는 맨 위 창만 닫고, 한글 조합 중 Esc는 무시한다
     if (e.key === 'Escape' && !e.isComposing) {
       if ((e.target as HTMLElement)?.dataset?.shortcutInput) return; // 단축키를 받는 칸의 Esc는 그 칸을 그만두는 것이다
-      // 같은 Esc가 뒤의 터미널로 가서 탭이 닫히는 일이 없게 여기서 끝낸다
+      // 같은 Esc가 뒤의 터미널로 가서 탭이 닫히는 일이 없게 여기서 끝낸다. 누르고 있는 Esc는 창 하나만 닫는다
       e.preventDefault();
       e.stopPropagation();
-      onclose();
+      if (!e.repeat) onclose();
       return;
     }
-    // Tab은 창 안에서만 돈다
-    if (e.key === 'Tab') {
-      const items = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null);
+    // 누르고 있는 Enter·Space는 단추를 누르지 않는다: 위의 창에 답한 키가 이어져 아래 창이나 다음에 뜬 확인창(서버 신원 확인 등)까지 승인하지 않게
+    if (e.repeat && (e.key === 'Enter' || e.key === ' ') && (e.target as HTMLElement)?.closest?.('button')) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    // Tab은 창 안에서만 돈다. macOS의 WebKit은 '키보드 탐색'이 꺼져 있으면(기본값) 단추를 건너뛰고 창 뒤의 터미널로 나가서,
+    // 이어서 친 글자가 셸에 들어간다. 그래서 옮기는 것까지 여기서 한다
+    if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      const items = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null && el.tabIndex >= 0);
       if (!items.length) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      const inside = dialog.contains(document.activeElement);
-      if (e.shiftKey && (document.activeElement === first || !inside)) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && (document.activeElement === last || !inside)) {
-        e.preventDefault();
-        first.focus();
-      }
+      const at = items.indexOf(document.activeElement as HTMLElement);
+      const step = e.shiftKey ? -1 : 1;
+      const next = items[at < 0 ? (e.shiftKey ? items.length - 1 : 0) : (at + step + items.length) % items.length];
+      next.focus();
+      if (next instanceof HTMLInputElement) next.select(); // 브라우저의 Tab처럼 적힌 글을 고른 채로 둔다
     }
   }
 

@@ -1,6 +1,7 @@
 // Rust(Tauri) 명령 호출을 한곳에 모은 래퍼
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { ChangedKey } from './hostkey';
 import type { AppSettings, FileEntry, Folder, LocalEntry, LocalShell, MonitorData, RdpOptions, Session, ShellInfo } from './types';
 
 // ── 세션 / 폴더 / 설정 ─────────────────────────────
@@ -41,14 +42,38 @@ export function connectOpts(s: Session, username: string, password: string): Con
   };
 }
 
-/** 서버 신원 확인 오류: "HOSTKEY_UNKNOWN|host|port|fingerprint" / "HOSTKEY_CHANGED|..." */
-export function parseHostKeyError(e: unknown): { changed: boolean; host: string; port: number; fp: string } | null {
-  const m = String(e).match(/HOSTKEY_(UNKNOWN|CHANGED)\|([^|]+)\|(\d+)\|(\S+)/);
-  return m ? { changed: m[1] === 'CHANGED', host: m[2], port: Number(m[3]), fp: m[4] } : null;
+/** 서버 신원 확인 오류: "HOSTKEY_UNKNOWN|host|port|fingerprint|종류" / "HOSTKEY_CHANGED|..." */
+export function parseHostKeyError(e: unknown): { changed: boolean; host: string; port: number; fp: string; algo: string } | null {
+  const m = String(e).match(/HOSTKEY_(UNKNOWN|CHANGED)\|([^|]+)\|(\d+)\|([^|\s]+)\|(\S+)/);
+  return m ? { changed: m[1] === 'CHANGED', host: m[2], port: Number(m[3]), fp: m[4], algo: m[5] } : null;
 }
 /** 사용자가 승인한 서버 키를 ~/.ssh/known_hosts에 등록 */
 export const trustHostKey = (host: string, port: number, fingerprint: string) =>
   invoke<void>('trust_host_key', { host, port, fingerprint });
+
+/** 저장돼 있던 서버 키 (known_hosts의 한 줄) */
+export interface SavedKey {
+  file: string;
+  line: number;
+  algo: string;
+  fp: string;
+}
+export const hostKeySaved = (host: string, port: number) => invoke<SavedKey[]>('host_key_saved', { host, port });
+
+// ── 바뀐 서버 키로 SSH 터미널이 멈췄을 때 (Rust host_key.rs) ──
+export interface KeyRequest extends ChangedKey {
+  host: string;
+  port: number;
+  username: string;
+  jump_host: string;
+}
+/** 어느 서버의 키인지, 저장된 키는 무엇인지. 이 세션의 서버가 아니면 'HOSTKEY_ELSEWHERE' 오류 */
+export const hostKeyInfo = (request: KeyRequest) =>
+  invoke<{ server: string; jump: boolean; in_tab: boolean; fixed: boolean; old: SavedKey[]; kept: number }>('host_key_info', { request });
+/** 탭 안에서 다시 접속하며 확인할 때 쓰는 임시 known_hosts와, ssh에 더 줄 인자 */
+export const hostKeyTemp = (algo: string) => invoke<{ id: string; args: string[] }>('host_key_temp', { algo });
+/** 서버의 키를 다시 받아(temp가 있으면 탭 안에서 받은 것으로) 확인한 지문과 같으면 바꾼다. 반환값: 지운 줄 수 */
+export const hostKeyReplace = (request: KeyRequest, temp?: string) => invoke<number>('host_key_replace', { request, temp });
 
 // ── 터미널 (로컬 셸 / 시스템 ssh) ─────────────────
 export const defaultShell = () => invoke<ShellInfo>('default_shell');
@@ -259,6 +284,17 @@ export const onMonitorStopped = (cb: (sessionId: string) => void) =>
 /** 로그 파일을 만들거나 쓰지 못함 */
 export const onLogError = (cb: (message: string) => void) => listen<string>('log-error', (e) => cb(e.payload));
 
+// ── 종료 확인 (Rust quit.rs) ──────────────────────
+/** 앱을 끄면 끊길 것이 있는지 미리 알린다. key: 키(⌘Q, Alt+F4)로 끌 때 물을지, click: 창의 닫기 단추나 메뉴로 끌 때 물을지 */
+export const quitGuard = (key: boolean, click: boolean) => invoke<void>('quit_guard', { key, click });
+/** 끄려고 해서 물어봐야 한다. key: 키로 끄려 한 것 */
+export const onQuitRequest = (cb: (key: boolean) => void) => listen<boolean>('quit-request', (e) => cb(e.payload));
+/** 화면이 멎어 운영체제의 창으로 물었고, 거기서 취소했다 */
+export const onQuitCancel = (cb: () => void) => listen('quit-cancel', cb);
+/** 묻는 창이 떴다 (알리지 않으면 화면이 멎은 것으로 보고 운영체제의 창으로 묻는다) */
+export const quitSeen = () => invoke<void>('quit_seen');
+export const quitApp = () => invoke<void>('quit_app');
+
 // ── 세션 내보내기 / 불러오기 ──────────────────────
 export interface ImportResult {
   added: number;
@@ -269,6 +305,31 @@ export interface ImportResult {
 /** 반환값: 내보낸 세션 수 */
 export const exportSessions = (path: string, includePasswords: boolean) =>
   invoke<number>('export_sessions', { path, includePasswords });
+/** 다른 앱에서 찾은 세션 (Rust import/mod.rs) */
+export interface ImportItem {
+  session: Session;
+  folder: string[];
+  /** 화면에 보일 종류. 앱에 없는 종류(Telnet 등)도 있다 */
+  kind: string;
+  aliases: string[];
+  /** 주의할 것과 가져올 수 없는 까닭: [종류, 덧붙일 값]. 글은 i18n의 imp.n_…, imp.b_… */
+  notes: [string, string][];
+  blocked: [string, string] | null;
+  have: boolean;
+  same: string;
+  checked: boolean;
+}
+export interface ImportSource {
+  app: 'ssh' | 'putty' | 'kitty' | 'moba';
+  place: string;
+  items: ImportItem[];
+  missing: string[];
+  bad_lines: number;
+  secrets: number;
+}
+export const importFind = () => invoke<ImportSource[]>('import_find');
+export const importRead = (path: string) => invoke<ImportSource[]>('import_read', { path });
+export const importAdd = (items: { session: Session; folder: string[] }[], into: string, newFolder: string) => invoke<ImportResult>('import_add', { items, into, newFolder });
 export const importSessions = (path: string) => invoke<ImportResult>('import_sessions', { path });
 
 // ── 기타 ──────────────────────────────────────────
@@ -297,4 +358,4 @@ export const openRdpClipFolder = () => invoke<void>('open_rdp_clip_folder');
 
 // ── 접속 전 확인 ──────────────────────────────────
 /** 서버 포트에 TCP 연결이 되는지 확인 (안 되면 오류 문자열로 reject) */
-export const checkTcp = (host: string, port: number) => invoke<void>('check_tcp', { host, port });
+export const checkTcp = (host: string, port: number, jump?: string) => invoke<void>('check_tcp', { host, port, jump });

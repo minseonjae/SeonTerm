@@ -70,6 +70,11 @@ fn items(v: Option<&Value>) -> Vec<Value> {
     }
 }
 
+/// 종류(AI는 도구까지)·이름·호스트·포트·사용자가 모두 같으면 같은 세션으로 보고 건너뛴다
+pub fn key_of(s: &Session) -> (String, String, String, u16, String) {
+    (format!("{:?}{}", s.session_type, s.tool), s.name.clone(), s.host.clone(), s.port, s.username.clone())
+}
+
 #[tauri::command]
 pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) -> Result<ImportResult, String> {
     let text = std::fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {}", path, e))?;
@@ -126,8 +131,6 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
         pending = rest;
     }
 
-    // 세션: 종류(AI는 도구까지)·이름·호스트·포트·사용자가 모두 같으면 이미 있는 것으로 보고 건너뜀
-    let key_of = |s: &Session| (format!("{:?}{}", s.session_type, s.tool), s.name.clone(), s.host.clone(), s.port, s.username.clone());
     let mut existing: HashSet<(String, String, String, u16, String)> = store.get_all().iter().map(key_of).collect();
 
     for raw in raw_sessions {

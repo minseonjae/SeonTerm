@@ -59,6 +59,29 @@ export interface Toast {
   kind: 'info' | 'success' | 'error';
 }
 
+/** 탭에서 지금 주고받는 파일 (종료할 때 보여 준다) */
+export interface Moving {
+  upload: boolean;
+  label: string;
+  percent: number;
+}
+
+/** 서버의 신원 키가 바뀌었을 때 확인창에 보여 줄 것 */
+export interface KeyAsk {
+  /** 세션 이름 등 사용자가 아는 이름. 없으면 server만 보인다 */
+  name: string;
+  /** known_hosts에 적힌 이름 */
+  server: string;
+  jump: boolean;
+  algo: string;
+  fp: string;
+  old: api.SavedKey[];
+  /** 그대로 두는 예전 줄 수 */
+  kept: number;
+  /** 탭 안에서 다시 접속하며 확인하는가 */
+  inTab: boolean;
+}
+
 interface AskState {
   kind: 'confirm' | 'prompt';
   message: string;
@@ -66,6 +89,10 @@ interface AskState {
   danger: boolean;
   /** 확인 버튼 문구 (없으면 위험=삭제, 아니면 확인) */
   okLabel?: string;
+  title?: string;
+  /** 확인과 취소 사이에 놓는 다른 답 */
+  alt?: string;
+  key?: KeyAsk;
   resolve: (v: string | null) => void;
 }
 
@@ -222,9 +249,11 @@ class AppStore {
     this.menu = { x: r.left, y: r.bottom + 4, items, key };
   }
   ask = $state<AskState | null>(null);
-  /** 열려 있는 대화상자 수. 창 위에 확인창이 겹쳐 뜨는 것도 알 수 있게 여섯 값을 모두 읽는다 */
+  /** 종료할지 묻는 창. key: 키(⌘Q, Alt+F4)로 끄려 한 것 (늘 묻는다) */
+  quitAsk = $state<{ key: boolean } | null>(null);
+  /** 열려 있는 대화상자 수. 창 위에 확인창이 겹쳐 뜨는 것도 알 수 있게 여덟 값을 모두 읽는다 */
   get windows(): number {
-    return [this.dialog, this.settingsOpen, this.multiPasteOpen, this.bulkOpen, this.movePick, this.ask].filter(Boolean).length;
+    return [this.dialog, this.settingsOpen, this.multiPasteOpen, this.bulkOpen, this.importOpen, this.movePick, this.ask, this.quitAsk].filter(Boolean).length;
   }
   toasts = $state<Toast[]>([]);
   monitor = $state<Record<string, MonitorData>>({});
@@ -535,10 +564,36 @@ class AppStore {
   /** 탭 id → 버튼 목록. RDP 탭 등이 열릴 때 등록하고 닫힐 때 지운다 */
   paneActions = $state<Record<string, PaneAction[]>>({});
 
+  // ── 종료 확인 ──────────────────────────────────
+  /** 탭 id → 그 탭에서 지금 주고받는 파일. 파일 탭과 RDP 탭이 열릴 때 등록하고 닫힐 때 지운다 */
+  readonly moving = new SvelteMap<string, () => Moving[]>();
+  /** 앱을 끄면 끊기는 탭 */
+  readonly liveTabs: Tab[] = $derived(this.tabs.filter((t) => /^connect/.test(t.status) && t.aiOff !== 'later'));
+  askQuit(key: boolean) {
+    if (this.quitAsk) {
+      api.quitSeen().catch(() => {}); // 이미 묻고 있다
+      return;
+    }
+    // 전체 화면(RDP)에서는 그 칸만 그려져 묻는 창이 보이지 않는다
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    this.quitAsk = { key };
+  }
+  /** never: 창의 닫기 단추나 메뉴로 끌 때는 다음부터 묻지 않기 */
+  async quitApp(never: boolean) {
+    if (never) await this.saveSettings({ ...this.settings, confirm_close: false }).catch(() => {});
+    await api.quitApp();
+  }
+  cancelQuit() {
+    this.quitAsk = null;
+    if (!this.ask) this.ask = this.askQueue.shift() ?? null; // 묻는 동안 기다리게 둔 확인창
+  }
+
   // ── 동시 붙여넣기 / 일괄 생성 ──────────────────
   multiPasteOpen = $state(false);
   /** IP 범위로 세션 일괄 생성 창 (folder = 기본 폴더) */
   bulkOpen = $state<{ folder: string } | null>(null);
+  /** 다른 앱의 세션 가져오기 창 */
+  importOpen = $state(false);
   /** 폴더 고르기 창 (이동). exclude = 고를 수 없는 폴더, current = 지금 위치 */
   movePick = $state<{ title: string; exclude: string[]; current?: string; pick: (folder: string) => void } | null>(null);
 
@@ -683,11 +738,48 @@ class AppStore {
     this.addTab(kind, title, { ...session });
   }
 
+  /** 같은 폴더에서 같은 AI 도구를 켜 둔 탭 (도구가 끝나 셸만 남은 탭과 켜지 못한 탭은 치지 않는다).
+   *  저장한 세션이 달라도 폴더가 같으면 같은 파일을 고친다 */
+  aiTab(s: Session): Tab | undefined {
+    const key = (path: string) => path.trim().replace(/^~(?=[\\/]|$)/, () => this.homeDir || '~').normalize('NFC').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    return this.tabs.find((x) => x.kind === 'ai' && x.session?.tool === s.tool && key(x.session?.host ?? '') === key(s.host) && x.status === 'connected' && x.aiOff !== 'over');
+  }
+
+  /** 사용자가 고른 세션을 연다. 이미 켜 둔 AI면 하나 더 켤지 묻는다 (한 폴더에 둘을 켜면 같은 파일을 함께 고치게 된다) */
+  async launch(list: Session[]) {
+    const on = new Set<Session>();
+    for (const s of [...list]) {
+      const tab = s.session_type === 'AI' ? this.aiTab(s) : undefined;
+      if (tab?.aiOff === 'later') {
+        // 앱을 켤 때 되살린 뒤 아직 켜지 않은 탭: 새로 열지 않고 그 탭을 켠다
+        tab.session = { ...s };
+        this.activate(tab.id);
+        list = list.filter((x) => x !== s);
+      } else if (tab) on.add(s);
+    }
+    let more = false;
+    if (on.size) {
+      const names = [...on].map((s) => s.name || baseName(s.host)).join(', ');
+      const one = list.length === 1;
+      const text = one ? t('ai.dupOne', { name: names }) : t('ai.dupMany', { n: on.size, names });
+      const answer = await this.choose(t('ai.dup'), text, t(one ? 'ai.dupGo' : 'ai.dupSkip'), t('ai.dupMore'));
+      if (!answer) return;
+      more = answer === 'alt';
+      const tab = one && !more && this.aiTab(list[0]); // 묻는 사이에 닫았으면 새로 켠다
+      if (tab) {
+        this.activate(tab.id);
+        this.focusTick++;
+        return;
+      }
+    }
+    for (const s of list) if (more || !on.has(s) || !this.aiTab(s)) this.openSession(s);
+  }
+
   /** 폴더를 골라 AI 도구를 켠다 (목록에는 저장하지 않는다) */
   async openAiFolder(tool: string) {
     const dir = await openFile({ directory: true, multiple: false });
     if (typeof dir !== 'string') return;
-    this.openSession({ id: `quick-${Date.now()}`, name: '', session_type: 'AI', host: dir, port: 0, username: '', password: '', folder: '', order: 0, tool });
+    void this.launch([{ id: `quick-${Date.now()}`, name: '', session_type: 'AI', host: dir, port: 0, username: '', password: '', folder: '', order: 0, tool }]);
   }
 
   private setRecent(ids: string[]) {
@@ -1308,12 +1400,13 @@ class AppStore {
     }
   }
 
-  async importSessions() {
+  /** SeonTerm이 내보낸 파일 불러오기. 넣었으면 true */
+  async importSessions(): Promise<boolean> {
     const path = await openFile({
       multiple: false,
       filters: [{ name: 'SeonTerm sessions', extensions: ['json'] }],
     });
-    if (typeof path !== 'string') return;
+    if (typeof path !== 'string') return false;
     try {
       const r = await api.importSessions(path);
       await this.reloadSessions();
@@ -1324,8 +1417,10 @@ class AppStore {
         .filter(Boolean)
         .join(', ');
       this.toast(t('xfer.imported', { n: r.added, f: r.folders_added }) + (extra ? ` (${extra})` : ''), r.added || !r.invalid ? 'success' : 'error');
+      return true;
     } catch (e) {
       this.toast(String(e), 'error');
+      return false;
     }
   }
 
@@ -1356,11 +1451,28 @@ class AppStore {
    * 서버 신원 확인 오류면 지문을 보여주고 승인받아 known_hosts에 등록한다.
    * true = 승인·등록 완료(다시 접속하면 됨), false = 거절했거나 신원 확인 오류가 아님
    */
-  async confirmHostKey(err: unknown): Promise<boolean> {
+  async confirmHostKey(err: unknown, session: Session | null): Promise<boolean> {
     const k = api.parseHostKeyError(err);
     if (!k) return false;
-    const msg = t(k.changed ? 'hostkey.changed' : 'hostkey.unknown', { host: `${k.host}:${k.port}`, fp: k.fp });
-    if (!(await this.confirm(msg, k.changed, t(k.changed ? 'hostkey.replace' : 'hostkey.trust')))) return false;
+    // 같은 서버의 탭 여럿이 함께 기다리면 창 하나로 모두 답한다
+    const id = `${k.host}:${k.port}|${k.fp}`;
+    const asking = this.keyAsks.get(id) ?? this.askHostKey(k, session);
+    this.keyAsks.set(id, asking);
+    try {
+      return await asking;
+    } finally {
+      this.keyAsks.delete(id);
+    }
+  }
+  private keyAsks = new Map<string, Promise<boolean>>();
+  private async askHostKey(k: NonNullable<ReturnType<typeof api.parseHostKeyError>>, session: Session | null): Promise<boolean> {
+    const server = `${k.host}:${k.port}`;
+    if (k.changed) {
+      const old = await api.hostKeySaved(k.host, k.port).catch(() => []);
+      const jump = !!session?.jump_host?.trim() && session.host.trim().replace(/^\[|\]$/g, '') !== k.host;
+      const name = jump ? '' : (session?.name ?? '');
+      if (!(await this.confirmKey({ name, server, jump, algo: k.algo, fp: 'SHA256:' + k.fp, old, kept: 0, inTab: false }))) return false;
+    } else if (!(await this.confirm(t('hostkey.unknown', { host: server, fp: k.fp }), false, t('hostkey.trust')))) return false;
     try {
       await api.trustHostKey(k.host, k.port, k.fp);
       return true;
@@ -1368,6 +1480,12 @@ class AppStore {
       this.toast(String(e), 'error');
       return false;
     }
+  }
+  /** 바뀐 서버 키로 바꿀지 묻는다 */
+  confirmKey(key: KeyAsk): Promise<boolean> {
+    return new Promise((resolve) => {
+      this.showAsk({ kind: 'confirm', title: t('hostkey.title'), message: '', value: '', danger: true, okLabel: t('hostkey.replaceKey'), key, resolve: (v) => resolve(v !== null) });
+    });
   }
 
   /** 확인창이 이미 떠 있으면 줄을 세웠다가 앞의 것이 닫히면 띄운다
@@ -1379,13 +1497,21 @@ class AppStore {
       done(v);
       if (!this.ask) this.ask = this.askQueue.shift() ?? null;
     };
-    if (this.ask) this.askQueue.push(a);
+    // 종료할지 묻는 창은 맨 위에 그려진다. 그 아래에 뜨면 보이지 않는 창이 키를 받는다
+    if (this.ask || this.quitAsk) this.askQueue.push(a);
     else this.ask = a;
   }
 
   confirm(message: string, danger = false, okLabel?: string): Promise<boolean> {
     return new Promise((resolve) => {
       this.showAsk({ kind: 'confirm', message, value: '', danger, okLabel, resolve: (v) => resolve(v !== null) });
+    });
+  }
+
+  /** 답이 둘인 물음. 취소하면 null */
+  choose(title: string, message: string, okLabel: string, alt: string): Promise<'ok' | 'alt' | null> {
+    return new Promise((resolve) => {
+      this.showAsk({ kind: 'confirm', title, message, value: 'ok', danger: false, okLabel, alt, resolve: (v) => resolve(v as 'ok' | 'alt' | null) });
     });
   }
 

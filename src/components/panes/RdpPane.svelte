@@ -398,8 +398,14 @@
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     connect();
+    app.moving.set(id, () =>
+      clip?.kind === 'progress'
+        ? [{ upload: false, label: t('sftp.nItems', { n: clip.filesTotal }), percent: clip.total ? Math.min(100, Math.round((clip.done / clip.total) * 100)) : 0 }]
+        : [],
+    );
     return () => {
       disposed = true;
+      app.moving.delete(id);
       const s = ws;
       ws = null;
       // 맺는 중에 닫으면 WebKit(macOS)이 로컬 연결을 놓지 않아, Rust가 탭이 닫힌 줄 모르고 RDP 접속을 계속 붙든다

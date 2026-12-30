@@ -137,7 +137,7 @@
       // 처음 보는 서버 / 키가 바뀐 서버 → 지문 확인 후 승인하면 다시 접속
       if (api.parseHostKeyError(e)) {
         app.setStatus(id, 'error', t('hostkey.waiting'));
-        if ((await app.confirmHostKey(e)) && !disposed) return connect();
+        if ((await app.confirmHostKey(e, tab.session)) && !disposed) return connect();
         if (disposed) return;
         app.setStatus(id, 'error', t('hostkey.rejected'));
         return;
@@ -533,6 +533,7 @@
 
   onMount(() => {
     connect();
+    app.moving.set(id, () => transfers.filter((x) => x.status === 'running').map((x) => ({ upload: x.upload, label: x.label, percent: pct(x) })));
     let unlisten: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
     api
@@ -569,6 +570,7 @@
       .then((u) => (disposed ? u() : (unlisten = u)));
     return () => {
       disposed = true;
+      app.moving.delete(id);
       endPress();
       unlisten?.();
       unlistenProgress?.();

@@ -40,6 +40,8 @@
   --c-local: #cbd5e1;
   --c-claude: #e9967a;
   --c-claude-bg: #3d251d;
+  --c-codex: #5eead4;
+  --c-codex-bg: #163833;
 
   --radius: 6px;
   --radius-lg: 10px;
@@ -90,6 +92,8 @@
   --c-local: #4a5568;
   --c-claude: #b4492a;
   --c-claude-bg: #fbe3da;
+  --c-codex: #0f766e;
+  --c-codex-bg: #d5f1ec;
 
   color-scheme: light;
 }
@@ -240,9 +244,12 @@ input[type='checkbox'] {
 .kc-rdp { color: var(--c-rdp); }
 .kc-vnc { color: var(--c-vnc); }
 .kc-local { color: var(--c-local); }
+.kc-warn { color: var(--warn); }
 /* AI 도구. .ai는 도구를 가리지 않는 것(위쪽 막대)과 이 버전이 모르는 도구 */
 .k-claude, .k-ai { color: var(--c-claude); background: var(--c-claude-bg); }
 .kc-claude, .kc-ai { color: var(--c-claude); }
+.k-codex { color: var(--c-codex); background: var(--c-codex-bg); }
+.kc-codex { color: var(--c-codex); }
 
 /* 연결 상태 점 */
 .dot {

@@ -8,11 +8,13 @@
     PhysicalPosition,
   } from '@tauri-apps/api/window';
   import { app, localStore, SOFT_ENTER } from './lib/state.svelte';
-  import { matchAction } from './lib/shortcuts';
+  import * as api from './lib/api';
+  import { IS_MAC, matchAction } from './lib/shortcuts';
   import { modalOpen } from './components/Modal.svelte';
   import { resolveTheme } from './lib/theme';
   import MultiPasteDialog from './components/MultiPasteDialog.svelte';
   import BulkCreateDialog from './components/BulkCreateDialog.svelte';
+  import ImportDialog from './components/ImportDialog.svelte';
   import FolderPickDialog from './components/FolderPickDialog.svelte';
   import Toolbar from './components/Toolbar.svelte';
   import Sidebar from './components/Sidebar.svelte';
@@ -24,6 +26,7 @@
   import SettingsDialog from './components/SettingsDialog.svelte';
   import ContextMenu from './components/ContextMenu.svelte';
   import AskDialog from './components/AskDialog.svelte';
+  import QuitDialog from './components/QuitDialog.svelte';
 
   let sidebarWidth = $state(Number(localStore.get('sidebarWidth')) || 240);
   /** 탭을 옆에 둘 때 탭 목록의 너비 */
@@ -51,6 +54,16 @@
   // 창이 열리면 떠 있던 메뉴와 탭 목록을 닫는다. 창보다 위에 그려지고 Enter를 가로채, 스스로 뜬 확인창(서버 신원 확인 등)을 모르고 누를 수 있다
   $effect(() => {
     if (app.windows) app.menu = app.tabList = null;
+  });
+
+  // 앱을 끄면 끊길 것이 있는지 Rust에 미리 알려 둔다. 끄려는 것은 Rust가 먼저 받고, 화면이 멎어 있어도 물어야 하는지 알아야 한다
+  $effect(() => {
+    const live = app.liveTabs.length > 0;
+    api.quitGuard(live, live && app.settings.confirm_close).catch(() => {});
+  });
+  onMount(() => {
+    const off = [api.onQuitRequest((key) => app.askQuit(key)), api.onQuitCancel(() => app.cancelQuit())];
+    return () => off.forEach((o) => void o.then((f) => f()));
   });
 
   // 문서 언어를 앱 언어 설정에 맞춘다 (화면 읽기 프로그램 발음·맞춤법 검사 등이 따라감)
@@ -157,10 +170,24 @@
   let held = { tab: null as string | null, over: false };
   const overlay = () => modalOpen() || !!app.menu || !!app.tabList;
 
+  /** 새로 고침(F5, Ctrl+R), 찾기(F3, Ctrl+F·G), 커서 탐색(F7), 인쇄(Ctrl+P), 소스 보기(Ctrl+U), 내려받기 목록(Ctrl+J) */
+  const isBrowserKey = (e: KeyboardEvent) => ['F3', 'F5', 'F7'].includes(e.code) || (e.ctrlKey && !e.altKey && /^Key[RFGPUJ]$/.test(e.code));
+
   // ── 단축키 (설정에서 바꿀 수 있음) ─────────────────
   function onKeydown(e: KeyboardEvent) {
     // 아래에서 되돌아가는 키(한글 조합 중 등)도 모두 적는다. 빠뜨리면 조합한 뒤 누르고 있는 백스페이스가 앞 탭에서 누른 것으로 보인다
     if (!e.repeat) held = { tab: app.activeId, over: overlay() };
+    // Windows의 Alt+F4. 여기서 받으면 키로 끄는 것이 틀림없다 (창에 닫으라는 뜻만 전해지면 X를 누른 것과 가려내기 어렵다)
+    if (!IS_MAC && e.altKey && e.code === 'F4' && !(e.target as HTMLElement)?.closest?.('[data-remote-input]')) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      if (app.liveTabs.length) app.askQuit(true);
+      else api.quitApp().catch(() => {});
+      return;
+    }
+    // Windows의 WebView2는 브라우저 단축키를 그대로 갖고 있다. 새로 고침이면 열린 탭이 모두 사라진다. 터미널은 이 키들을 스스로 받아 처리한다
+    if (!IS_MAC && isBrowserKey(e) && !(e.target as HTMLElement)?.closest?.('.xterm, [data-remote-input]')) e.preventDefault();
     // 단축키 입력 칸에서는 가로채지 않는다
     if ((e.target as HTMLElement)?.dataset?.shortcutInput) return;
     // 한글 조합 중에는 단축키로 보지 않는다
@@ -283,12 +310,18 @@
 {#if app.bulkOpen}
   <BulkCreateDialog folder={app.bulkOpen.folder} />
 {/if}
+{#if app.importOpen}
+  <ImportDialog />
+{/if}
 {#if app.movePick}
   <FolderPickDialog pick={app.movePick} />
 {/if}
 {#key app.ask}
   {#if app.ask}<AskDialog ask={app.ask} />{/if}
 {/key}
+{#if app.quitAsk}
+  <QuitDialog />
+{/if}
 {#key app.menu}
   {#if app.menu}<ContextMenu menu={app.menu} />{/if}
 {/key}

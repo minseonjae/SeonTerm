@@ -114,7 +114,7 @@ pub struct Session {
     /// S3 접속하면 바로 열 버킷 (비우면 버킷 목록)
     #[serde(default)]
     pub s3_bucket: String,
-    /// AI 세션에서 켤 도구 ("claude"). 프로젝트 폴더는 host에 적는다 (검색·불러오기 등이 host를 본다).
+    /// AI 세션에서 켤 도구 ("claude", "codex"). 프로젝트 폴더는 host에 적는다 (검색·불러오기 등이 host를 본다).
     /// 이 버전이 모르는 도구도 버리지 않는다 (도구를 더한 새 버전의 파일을 읽을 수 있게)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tool: String,
@@ -242,6 +242,9 @@ pub struct AppSettings {
     /// 로컬 터미널 기본 셸 id (shells::list_shells의 id). 비어 있으면 OS 기본 셸
     #[serde(default)]
     pub default_shell: String,
+    /// 창의 닫기 단추나 메뉴로 끌 때 물어보기 (키로 끌 때는 늘 묻는다. quit.rs)
+    #[serde(default = "default_true")]
+    pub confirm_close: bool,
 }
 
 fn default_scrollback() -> u32 {
@@ -285,6 +288,7 @@ impl Default for AppSettings {
             mac_option_meta: false,
             sftp_local_pane: true,
             default_shell: String::new(),
+            confirm_close: true,
         }
     }
 }
@@ -570,6 +574,12 @@ impl SessionStore {
     }
 
     /// 폴더와 그 하위 폴더, 그 안의 세션을 모두 지운다
+    /// 이 id들만 남긴다 (여러 개를 넣다가 저장하지 못했을 때 되돌리기)
+    pub fn keep_only(&mut self, sessions: &HashSet<String>, folders: &HashSet<String>) {
+        self.sessions.retain(|id, _| sessions.contains(id));
+        self.folders.retain(|id, _| folders.contains(id));
+    }
+
     pub fn delete_folder(&mut self, id: &str) -> Result<bool, String> {
         if !self.folders.contains_key(id) {
             return Ok(false);

@@ -55,6 +55,7 @@
   let recording = $state<ActionId | null>(null);
 
   function recordKey(e: KeyboardEvent, id: ActionId) {
+    if (IS_MAC && e.metaKey && e.code === 'KeyQ') return; // ⌘Q는 앱을 끄는 키다. 단축키로 적으면 ⌘Q로 끌 수 없게 된다
     e.preventDefault();
     e.stopPropagation();
     if (e.key === 'Escape') {
@@ -197,6 +198,11 @@
           <input type="checkbox" bind:checked={draft.restore_tabs} />
           <span>{t('set.restoreTabs')}</span>
         </label>
+        <label class="check">
+          <input type="checkbox" bind:checked={draft.confirm_close} />
+          <span>{t('set.confirmClose')}</span>
+        </label>
+        <small class="indent">{t('set.confirmCloseHelp', { key: IS_MAC ? '⌘Q' : 'Alt+F4' })}</small>
       {:else if page === 'terminal'}
         <div class="row">
           <label class="grow">

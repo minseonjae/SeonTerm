@@ -9,6 +9,7 @@
   import { WebglAddon } from '@xterm/addon-webgl';
   import { createHighlighter } from '../../lib/highlight';
   import { resolveTheme, TERMINAL_THEMES } from '../../lib/theme';
+  import { asksFor, changedKey, type ChangedKey } from '../../lib/hostkey';
   import { IS_MAC } from '../../lib/shortcuts';
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import { app, LINE_END, MOUSE_REPORT, SOFT_ENTER, TEXT_INPUT, typedLength, type CursorState, type InputAim } from '../../lib/state.svelte';
@@ -81,6 +82,16 @@
   let inTmux = false;
   let unlisten: UnlistenFn[] = [];
   let disposed = false;
+  /** 로그인하기 전에 받은 글의 끝부분. ssh가 왜 멈췄는지, 무엇을 묻는지 볼 때 쓴다 */
+  let early = '';
+  /** 이번에 접속한 곳. 끊긴 뒤에 세션을 고쳤는지 보는 데도 쓴다 */
+  let dialed = { host: '', port: 0, username: '', jump_host: '' };
+  /** 서버 키가 바뀌어 ssh가 멈춘 접속이면 그 키 */
+  let stopped: ChangedKey | null = null;
+  /** 이미 바꿔 놓은 것을 보고 다시 연결한 키의 지문. 그래도 또 멈추면 앱이 고칠 수 없는 것이다 */
+  let alreadyFixed = '';
+  /** 다른 서버를 거쳐야 하는 서버의 키를, 탭 안에서 다시 접속하며 확인하는 중. sent: 확인한 지문으로 답했다 */
+  let trust: { request: api.KeyRequest; temp: string; sent: boolean } | null = null;
   const decoder = new TextDecoder();
   const highlight = createHighlighter();
 
@@ -157,8 +168,12 @@
     // 사용자가 ssh에서 서버 신원을 확인(yes/no)하기 전에 모니터가 먼저 접속하는 일이 없다.
     const s = tab.session;
     if (s && (s.password || s.key_path) && user === s.username) {
-      api.startMonitor(id, api.connectOpts(s, user, s.password)).catch(() => {});
-    }
+      const at = connNo;
+      // 모니터링은 저장된 키로만 접속한다. 방금 확인한 키를 저장하는 중이면 끝난 뒤에 시작한다
+      void saveTrusted().then(() => {
+        if (connNo === at && !disposed) api.startMonitor(id, api.connectOpts(s, user, s.password)).catch(() => {});
+      });
+    } else void saveTrusted();
   }
 
   /** 비밀번호 프롬프트가 이 세션의 대상 서버 로그인 프롬프트인지 확인한다.
@@ -193,6 +208,7 @@
     // 로그인 뒤에는 tailLine을 쓰는 곳이 없으므로 출력 조각마다 하는 치환·분리를 건너뛴다
     if (tab.kind !== 'ssh' || logEnabled) return;
 
+    early = (early + text).slice(-8192);
     let raw = tailRaw + text;
     // Windows(ConPTY)는 화면을 다시 그려서 보낸다
     if (!IS_MAC) {
@@ -216,10 +232,21 @@
     // 저장된 비밀번호는 로그인 단계의 대상 서버 프롬프트에 한 번만 자동 입력
     // (다른 계정으로 접속했거나 로그인이 끝난 뒤에는 보내지 않음)
     const pw = user === tab.session?.username ? tab.session?.password : '';
-    const autoAnswer = pw && !passwordSent && isLoginPrompt();
+    let autoAnswer = !!pw && !passwordSent && isLoginPrompt();
     if (autoAnswer) {
       passwordSent = true;
       api.writePty(id, pw + '\r').catch(() => {});
+    }
+    // 확인받은 서버 키인지 ssh가 묻는다. 'yes'가 아니라 확인받은 지문으로 답해서, 그 키일 때만 접속되게 한다
+    const asked = trust && !trust.sent ? asksFor(early, trust.request.name, trust.request.fp) : null;
+    if (asked === 'same') {
+      trust!.sent = autoAnswer = true;
+      api.writePty(id, trust!.request.fp + '\r').catch(() => {});
+    } else if (asked === 'other') {
+      const fp = early.match(/fingerprint is\s+(SHA256:\S+?)\.?\s/)?.[1] ?? '';
+      trust = null;
+      api.writePty(id, '\x03').catch(() => {});
+      term.write(`\r\n\x1b[31m${t('hostkey.different', { fp })}\x1b[0m`);
     }
     // 로그인 질문이 나왔으면 아직 로그인 전이다 → 그전에 센 Enter(신원 확인에 답한 것 등)는 버린다
     if (LOGIN_QUESTION.test(tailLine)) shellEnters = 0;
@@ -259,7 +286,7 @@
     if (logEnabled) return;
     const what = questionKind(tailLine);
     if (question && tailLine.startsWith(question.line) && (!what || typing || question.answered)) return;
-    question = what ? { line: tailLine, answered: !!autoAnswer } : null;
+    question = what ? { line: tailLine, answered: autoAnswer } : null;
     if (what) line.open = false; // 질문이 나오면 ssh가 그 전에 친 글자를 버린다
     if (what || tab.asking) app.setAsking(id, !what || autoAnswer ? '' : inShell ? `${what} ${id}` : what);
   }
@@ -479,6 +506,8 @@
     connNo++;
     app.setStatus(id, 'disconnected');
     api.stopMonitor(id).catch(() => {});
+    void saveTrusted();
+    stopped = logEnabled || inShell ? null : changedKey(early);
     // 비정상으로 끊기면 서버 프로그램(vim, htop, 셸)이 켠 터미널 모드가 남는다 → 끈다.
     // 남아 있으면 다시 연결할 때 붙여넣기가 ESC[200~로 감싸여 login as:에서 버려지고, 마우스 선택도 안 된다.
     // 응용 커서 키(1)·마우스 추적(9, 1000~1016)·포커스 알림(1004)·괄호 붙여넣기(2004) 끔, 숫자판 모드 원래대로, 커서 보이기
@@ -489,8 +518,70 @@
       if (disposed) return;
       const alt = term.buffer.active.type === 'alternate';
       // 커서 아래에 남은 화면도 지운다 (남아 있으면 다시 연결한 뒤에 아직 프로그램을 쓰는 것처럼 보인다)
-      term.write(`${alt ? '\x1b[?1049l' : ''}\x1b[J\r\n\x1b[31m${t('term.disconnected')}\x1b[0m\r\n`);
+      term.write(`${alt ? '\x1b[?1049l' : ''}\x1b[J\r\n\x1b[31m${t(stopped ? 'term.keyChanged' : 'term.disconnected')}\x1b[0m\r\n`);
+      // 보고 있는 탭이면 바로 묻는다. 다른 탭을 보거나 다른 창이 떠 있으면 끼어들지 않고 위의 안내만 남긴다
+      if (stopped && mode === 'ended' && app.activeId === id && !app.windows && !app.menu && !app.tabList) void fixKey();
     });
+  }
+
+  /** 서버 키가 바뀌어 멈춘 접속: 저장된 키와 지금 받은 키를 보여 주고, 승인하면 바꾼 뒤 다시 연결한다 (Rust host_key.rs) */
+  async function fixKey() {
+    const key = stopped!;
+    const s = app.refreshSession(id)!;
+    const red = (text: string) => term.write(`\x1b[31m${text}\x1b[0m\r\n`);
+    // 그사이 세션의 주소를 고쳤으면 다른 서버다
+    if (s.host !== dialed.host || s.port !== dialed.port || (s.jump_host ?? '') !== dialed.jump_host) return void startSsh(user);
+    const request = { ...dialed, ...key };
+    mode = 'checking';
+    try {
+      const info = await api.hostKeyInfo(request);
+      if (info.fixed && alreadyFixed === key.fp) throw 'HOSTKEY_ELSEWHERE';
+      alreadyFixed = info.fixed ? key.fp : '';
+      if (!info.fixed) {
+        const name = info.jump ? '' : tab.session?.name || '';
+        if (!(await app.confirmKey({ ...key, name, server: info.server, jump: info.jump, old: info.old, kept: info.kept, inTab: info.in_tab }))) {
+          mode = 'ended';
+          return;
+        }
+        app.setStatus(id, 'connecting');
+        term.write(`\r\n\x1b[90m${t('hostkey.checking')}\x1b[0m\r\n`);
+        if (info.in_tab) {
+          const temp = await api.hostKeyTemp(key.algo);
+          if (!disposed) await startSsh(user, { request: { ...request, name: info.server }, temp });
+          return;
+        }
+        // 이미 승인했으므로 그사이 탭을 닫아도 저장까지는 한다
+        const n = await api.hostKeyReplace(request);
+        term.write(`\x1b[32m${n ? t('hostkey.replaced', { n }) : t('hostkey.stored')} ${t('term.reconnecting')}\x1b[0m\r\n`);
+      }
+      if (!disposed) await startSsh(user);
+    } catch (e) {
+      if (disposed) return;
+      mode = 'ended';
+      app.setStatus(id, 'disconnected');
+      const why = String(e);
+      const different = why.match(/^HOSTKEY_DIFFERENT\|(.*)/);
+      const again = why === 'HOSTKEY_NO_ANSWER' || !why.startsWith('HOSTKEY_'); // 같은 키로 다시 해 볼 수 있다
+      if (different) red(t('hostkey.different', { fp: different[1] || '?' }));
+      else if (why === 'HOSTKEY_NO_ANSWER') red(t('hostkey.unreachable'));
+      else if (why === 'HOSTKEY_ELSEWHERE') term.write(`\x1b[33m${t('hostkey.elsewhere')}\x1b[0m\r\n`);
+      else if (why === 'HOSTKEY_REVOKED') red(t('hostkey.revoked'));
+      else red(t('hostkey.saveFailed', { e: why }));
+      if (!again) stopped = null;
+      red(t(again ? 'term.keyChanged' : 'term.disconnected'));
+    }
+  }
+
+  /** 탭 안에서 확인하고 접속한 키를 known_hosts에 옮겨 적는다 */
+  async function saveTrusted() {
+    const done = trust;
+    trust = null;
+    if (!done?.sent) return;
+    try {
+      await api.hostKeyReplace(done.request, done.temp);
+    } catch (e) {
+      app.toast(t('hostkey.saveFailed', { e: String(e) }), 'error');
+    }
   }
 
   // ── 입력 (동시 입력이면 다른 탭에서도 이 함수가 호출됨) ──
@@ -524,6 +615,7 @@
           askLogin();
           return;
         }
+        if (stopped) return void fixKey();
         term.write(`\r\n\x1b[32m${t('term.reconnecting')}\x1b[0m\r\n`);
         startSsh(user);
       } else if (data === '\t') {
@@ -655,7 +747,7 @@
     const tool = AI_TOOLS.find((x) => x.id === s.tool);
     try {
       if (!tool) throw t('ai.unknown');
-      const url = tool.setup.replace('{lang}', app.settings.language === 'en' ? 'en' : 'ko');
+      const url = tool.setup[app.settings.language === 'en' ? 'en' : 'ko'];
       const missing = t('ai.missing', { name: tool.name, url, key: IS_MAC ? '⌘' : 'Ctrl' }).replace(/\n/g, '\r\n');
       const { command, args } = await api.aiCommand({ tool: tool.id, dir: s.host, start: s.ai_start ?? '', remote: tool.remote && !!s.ai_remote, name: s.name, missing });
       await api.spawnPty({ sessionId: id, command, args, rows: term.rows, cols: term.cols, cwd: s.host }, onOutput);
@@ -700,10 +792,11 @@
     mode = 'checking';
     user = '';
     loginBuf = '';
+    stopped = null;
     app.setStatus(id, 'connecting');
     term.write(`\x1b[90m${t('term.checking', { target })}\x1b[0m\r\n`);
     try {
-      await api.checkTcp(host, port);
+      await api.checkTcp(host, port, jump && s.jump_host?.trim());
       if (disposed) return;
       mode = 'login';
       askId();
@@ -720,7 +813,8 @@
     app.setAsking(id, 'id');
   }
 
-  async function startSsh(username: string) {
+  /** check: 바뀐 서버 키를 탭 안에서 확인하며 접속할 때 */
+  async function startSsh(username: string, check?: { request: api.KeyRequest; temp: { id: string; args: string[] } }) {
     // 다시 연결할 때는 그사이 고친 세션 설정(비밀번호·포트 등)을 쓴다
     const s = app.refreshSession(id)!;
     user = username;
@@ -743,6 +837,10 @@
     reply = null;
     usedAt = 0;
     inTmux = !!s.tmux;
+    early = '';
+    stopped = null;
+    trust = check ? { request: check.request, temp: check.temp.id, sent: false } : null;
+    dialed = { host: s.host, port: s.port, username, jump_host: s.jump_host ?? '' };
     connNo++;
     app.setStatus(id, 'connecting');
     // '-'로 시작하는 값은 ssh가 옵션(-oProxyCommand=… 등)으로 읽어 로컬 명령이 실행될 수 있으므로 거부한다.
@@ -759,7 +857,7 @@
       term.write(`\x1b[31m${t('term.badTarget')}\x1b[0m\r\n`);
       return;
     }
-    const args = ['-p', String(s.port), '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30'];
+    const args = ['-p', String(s.port), '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30', ...(check?.temp.args ?? [])];
     // 개인 키 파일 / 점프 호스트(Bastion)
     if (s.key_path?.trim()) args.push('-i', s.key_path.trim(), '-o', 'IdentitiesOnly=yes');
     if (jump) args.push('-J', jump);
@@ -914,6 +1012,16 @@
     };
     host.addEventListener('wheel', onWheel, { passive: false, capture: true });
 
+    // AI 탭에서 앱이 맡은 누름(오른쪽 클릭은 붙여넣기, ⌘+클릭은 링크 열기)은 마우스를 쓰는 도구에 알리지 않는다. Codex는 스스로도 붙여넣고(Windows)
+    // 링크를 열어(터미널은 ⌘를 전하지 못해 그냥 누른 것으로 안다) 두 번씩 된다. xterm이 링크를 알아본 뒤, 단추 신호를 보내기 전에 막는다
+    if (isAi)
+      host.querySelector<HTMLElement>('.xterm-screen')?.addEventListener('mousedown', (e) => {
+        if (term.modes.mouseTrackingMode === 'none' || !(e.button === 2 || e.metaKey)) return;
+        e.preventDefault(); // 포커스는 xterm이 하던 대로 둔다
+        e.stopPropagation();
+        term.focus();
+      });
+
     // ── 한글 등의 조합 ──
     // 친 글자를 따라 보는 탭을 옮겨도 포커스는 조합이 끝난 뒤에 넘긴다 (app.typedAway).
     // 한글은 글자마다 조합이 끝났다가 같은 키로 바로 다시 시작되므로, 끝나고도 치지 않는 틈이 생길 때까지 기다린다
@@ -932,6 +1040,8 @@
       if (e.data) aim = app.aimInput(id, e.data, aim);
     }, true);
     host.addEventListener('keydown', (e) => {
+      // xterm은 ⌘를 누르면 조합이 끝난 것으로 보고 글자를 보내고, 입력기가 조합을 끝낼 때 또 보낸다 (⌘Q를 눌렀다가 취소하면 "안녕녕")
+      if (IS_MAC && e.isComposing && e.key === 'Meta') return e.stopImmediatePropagation();
       if (app.composing === id && !e.isComposing) composeDoneIn(100);
     }, true);
     host.addEventListener('focus', () => {

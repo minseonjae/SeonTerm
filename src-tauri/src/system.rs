@@ -188,7 +188,10 @@ pub fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
 
 /// SSH 서버 포트에 TCP 연결이 되는지만 확인한다 (ID 입력 화면을 띄우기 전에 사용, 5초 제한)
 #[tauri::command]
-pub async fn check_tcp(host: String, port: u16) -> Result<(), String> {
+pub async fn check_tcp(host: String, port: u16, jump: Option<String>) -> Result<(), String> {
+    // 점프 호스트를 거치면 첫 점프 서버로 확인한다. ~/.ssh/config에 적은 이름일 수 있다
+    let hop = jump.and_then(|j| crate::import::jump_hops(&j)?.into_iter().next());
+    let (host, port) = hop.map_or((host, port), |h| (h.host, h.port.unwrap_or(22)));
     let connect = tokio::net::TcpStream::connect((host.as_str(), port));
     match tokio::time::timeout(std::time::Duration::from_secs(5), connect).await {
         Ok(Ok(_)) => Ok(()),

@@ -1,4 +1,4 @@
-//! AI 코딩 도구(Claude Code 등)를 프로젝트 폴더에서 켜는 명령을 만든다.
+//! AI 코딩 도구(Claude Code, Codex)를 프로젝트 폴더에서 켜는 명령을 만든다.
 //!
 //! 도구를 바로 실행하지 않고 로그인 셸로 감싼다:
 //!  - Finder·Dock에서 켠 macOS 앱의 PATH에는 ~/.local/bin이나 Homebrew가 없다 (도구가 띄우는 npx 등도 찾지 못한다)
@@ -43,6 +43,13 @@ fn tool_args(o: &AiOptions) -> Option<(&'static str, Vec<String>)> {
             }
             Some(("claude", args))
         }
+        // 지난 대화는 이 폴더의 것이 먼저 보인다. 원격 제어는 켤 때 고르는 것이 아니라 Codex 안에서 /rc로 켠다
+        "codex" => {
+            if o.start == "pick" {
+                args.push("resume".to_string());
+            }
+            Some(("codex", args))
+        }
         _ => None,
     }
 }
@@ -55,9 +62,10 @@ pub async fn ai_command(options: AiOptions) -> Result<ShellInfo, String> {
     Ok(wrap(program, args, dir, options.missing))
 }
 
-/// Claude Code가 자기 안에서 실행한 프로그램에 넘기는 값들. 앱을 Claude Code 안에서 켰으면(개발할 때) AI 탭에도 넘어가서,
-/// 그 안에서 켠 것으로 알고 대화를 목록에 남기지 않는다. 사용자가 정하는 설정(CLAUDE_CONFIG_DIR 등)은 여기에 넣지 않는다
-pub const OUTER_SESSION: [&str; 11] = [
+/// Claude Code와 Codex가 자기 안에서 실행한 프로그램에 넘기는 값들. 앱을 그 안에서 켰으면(개발할 때) AI 탭에도 넘어가서,
+/// Claude Code는 그 안에서 켠 것으로 알고 대화를 목록에 남기지 않고, Codex는 설치한 방법을 잘못 알아 엉뚱한 업데이트 명령을 권한다.
+/// 사용자가 정하는 설정(CLAUDE_CONFIG_DIR, CODEX_HOME 등)은 여기에 넣지 않는다
+pub const OUTER_SESSION: [&str; 22] = [
     "CLAUDECODE",
     "CLAUDE_PID",
     "CLAUDE_CODE_SESSION_ID",
@@ -69,6 +77,17 @@ pub const OUTER_SESSION: [&str; 11] = [
     "CLAUDE_CODE_MESSAGING_TOKEN",
     "CLAUDE_CODE_CHILD_NOTES_DIR",
     "CLAUDE_CODE_SESSION_ATTENDED",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_TOOL_CALL_ID",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_MANAGED_PACKAGE_ROOT",
+    "CODEX_MANAGED_BY_NPM",
+    "CODEX_MANAGED_BY_BUN",
+    "CODEX_MANAGED_BY_PNPM",
+    "CODEX_MANAGED_BY_VITE_PLUS",
 ];
 
 /// 프로젝트 폴더의 전체 경로. 없는 폴더를 그대로 넘기면 portable-pty가 말없이 홈 폴더에서 켜므로 먼저 확인한다
@@ -143,7 +162,8 @@ fn wrap(program: &str, args: Vec<String>, dir: String, missing: String) -> Shell
     ShellInfo { command: runner, args: all, name: user.name }
 }
 
-/// Windows는 PowerShell로 감싼다. npm으로 설치한 claude.ps1은 실행 정책에 막힐 수 있어 실행 파일(.exe, .cmd)을 찾아 쓴다.
+/// Windows는 PowerShell로 감싼다. npm으로 설치한 claude.ps1·codex.ps1은 실행 정책에 막힐 수 있어 실행 파일(.exe, .cmd)을 찾아 쓴다.
+/// PATH: 앱을 켜 둔 채 설치하면 바뀐 PATH를 앱이 모르므로 두 도구의 기본 설치 위치를 뒤에 붙인다.
 /// WindowsApps의 것은 뺀다: Claude 데스크톱 앱의 예전 판이 같은 이름의 별칭을 두어, Claude Code 대신 그 앱이 켜진다
 #[cfg(windows)]
 fn wrap(program: &str, args: Vec<String>, dir: String, missing: String) -> ShellInfo {
@@ -159,12 +179,12 @@ fn wrap(program: &str, args: Vec<String>, dir: String, missing: String) -> Shell
         q.push('\'');
         q
     };
-    // 큰따옴표는 Windows PowerShell 5.1이 인자를 잘못 나누게 하고, 나머지는 npm 설치판(claude.cmd)을 거칠 때 cmd.exe가 명령 기호로 읽는다
+    // 큰따옴표는 Windows PowerShell 5.1이 인자를 잘못 나누게 하고, 나머지는 npm 설치판(claude.cmd, codex.cmd)을 거칠 때 cmd.exe가 명령 기호로 읽는다
     let plain = |a: &String| a.chars().map(|c| if "\"&|<>^%!".contains(c) { ' ' } else { c }).collect::<String>();
     let list = args.iter().map(|a| quote(&plain(a))).collect::<Vec<_>>().join(" ");
     let script = format!(
         "Set-Location -LiteralPath {dir}; \
-         $env:Path += ';' + $env:USERPROFILE + '\\.local\\bin'; \
+         $env:Path += ';' + $env:USERPROFILE + '\\.local\\bin;' + $env:LOCALAPPDATA + '\\Programs\\OpenAI\\Codex\\bin'; \
          $c = Get-Command {program} -All -CommandType Application -ErrorAction SilentlyContinue | Where-Object {{ $_.Source -notlike '*\\WindowsApps\\*' }} | Select-Object -First 1; \
          [Console]::Write('' + [char]27 + ']7501;state=idle:app=seonterm' + [char]7); \
          if ($c) {{ & $c.Source {list} }} else {{ Write-Host {missing} -ForegroundColor Yellow }}; \
