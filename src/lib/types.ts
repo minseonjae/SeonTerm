@@ -102,9 +102,9 @@ export interface Folder {
   id: string;
   name: string;
   /** 상위 폴더 id ('' = 최상위) */
-  parent?: string;
+  parent: string;
   /** 같은 상위 폴더 안에서의 순서 (0 = 이름순으로 뒤에) */
-  order?: number;
+  order: number;
 }
 
 export interface AppSettings {

@@ -69,8 +69,7 @@ impl Reader<'_> {
         for line in text.lines() {
             self.line += 1;
             let Some((key, raw)) = split_key(line) else { continue };
-            match split_args(raw) {
-                Some(args) if args.is_empty() => self.bad_lines += 1,
+            match split_args(raw).filter(|a| !a.is_empty()) {
                 Some(args) if key == "include" => out.push(Item::Include(args.iter().flat_map(|a| self.include(a)).collect())),
                 Some(args) => out.push(Item::Line { key, raw: raw.to_string(), args, line: self.line }),
                 None => self.bad_lines += 1,
@@ -185,7 +184,7 @@ fn collect_names(items: &[Item], out: &mut Vec<String>) {
 }
 
 /// 이름 하나에 적용되는 값들
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct Values {
     /// 한 번 정해지면 바뀌지 않는다 (먼저 적은 것이 이김)
     pub one: BTreeMap<String, String>,
@@ -318,14 +317,9 @@ impl Config {
         result
     }
 
-    fn host_of(&self, v: &Values, name: &str) -> String {
-        v.one.get("hostname").map_or(name.to_string(), |h| expand_tokens(h, &|c| (c == 'h').then(|| name.to_string())).unwrap_or_else(|| h.clone()))
-    }
-
     /// 실제 주소
-    #[allow(dead_code)] // 시험에서 ssh -G와 견줄 때 쓴다
-    pub fn real_host(&self, name: &str) -> String {
-        self.host_of(&self.lookup(name), name)
+    pub fn host_of(&self, v: &Values, name: &str) -> String {
+        v.one.get("hostname").map_or(name.to_string(), |h| expand_tokens(h, &|c| (c == 'h').then(|| name.to_string())).unwrap_or_else(|| h.clone()))
     }
 
     /// 가져올 후보 전부
@@ -345,17 +339,25 @@ impl Config {
         out.into_iter().map(|(_, f)| f).collect()
     }
 
-    fn session(&self, name: &str, v: &Values) -> Found {
-        let real = self.host_of(v, name);
-        let mut f = Found { name: name.to_string(), host: real.trim_matches(['[', ']']).to_string(), port: 22, ..Default::default() };
-        if let Some(p) = v.get("port") {
+    /// 주소, 포트, 사용자, 키. user와 port는 점프 호스트 칸에 이름과 함께 적은 것이고 설정의 값보다 앞선다
+    fn server(&self, name: &str, v: &Values, user: &str, port: Option<u16>) -> Found {
+        let host = self.host_of(v, name).trim_matches(['[', ']']).to_string();
+        let mut f = Found { name: name.to_string(), host, port: port.unwrap_or(22), username: user.to_string(), ..Default::default() };
+        if let (None, Some(p)) = (port, v.get("port")) {
             match port_number(p) {
                 Some(p) => f.port = p,
                 None => f.note("bad_port", p),
             }
         }
-        f.username = v.get("user").map(|u| self.fill(u, name, &f)).unwrap_or_default();
+        if user.is_empty() {
+            f.username = v.get("user").map(|u| self.fill(u, name, &f)).unwrap_or_default();
+        }
         self.pick_key(name, v, &mut f);
+        f
+    }
+
+    fn session(&self, name: &str, v: &Values) -> Found {
+        let mut f = self.server(name, v, "", None);
         self.pick_forwards(v, &mut f);
         if v.skipped_match {
             f.note("match_skipped", "");
@@ -451,26 +453,21 @@ impl Config {
         let mut seen = vec![from.to_string()];
         let mut out = Vec::new();
         let mut rest: Vec<Hop> = spec.split(',').map(parse_hop).collect::<Option<_>>()?;
-        while let Some(mut hop) = rest.pop() {
+        while let Some(hop) = rest.pop() {
             if seen.contains(&hop.host) || seen.len() > MAX_DEPTH {
                 return None;
             }
-            seen.push(hop.host.clone());
             let v = self.lookup(&hop.host);
+            let f = self.server(&hop.host, &v, &hop.user, hop.port);
             if rest.is_empty() {
                 match (v.get("proxyjump"), v.get("proxycommand")) {
-                    (Some(j), _) => rest = j.split(',').map(parse_hop).collect::<Option<_>>()?,
-                    (None, Some(cmd)) => rest = jump_from_command(cmd)?.0.split(',').map(parse_hop).collect::<Option<_>>()?,
+                    (Some(j), _) => rest = self.fill(j, &hop.host, &f).split(',').map(parse_hop).collect::<Option<_>>()?,
+                    (None, Some(cmd)) => rest = jump_from_command(&cmd.replace("%r", &f.username))?.0.split(',').map(parse_hop).collect::<Option<_>>()?,
                     _ => {}
                 }
             }
-            let mut f = Found { host: self.host_of(&v, &hop.host), ..Default::default() };
-            self.pick_key(&hop.host, &v, &mut f);
-            hop.user = if hop.user.is_empty() { v.get("user").unwrap_or_default().to_string() } else { hop.user };
-            hop.port = hop.port.or_else(|| v.get("port").and_then(port_number));
-            hop.key = f.key_path;
-            hop.host = f.host;
-            out.insert(0, hop);
+            seen.push(hop.host);
+            out.insert(0, Hop { user: f.username, host: f.host, port: Some(f.port), key: f.key_path });
         }
         Some(out)
     }
@@ -505,7 +502,7 @@ const LOST: &[&str] = &[
     "PreferredAuthentications", "ForwardAgent", "ForwardX11", "RemoteCommand", "LocalCommand", "SetEnv",
 ];
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug)]
 pub struct Hop {
     pub user: String,
     pub host: String,

@@ -1,15 +1,16 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
-use russh::client;
+use russh::client::Handle;
 use russh::ChannelMsg;
 use serde::Serialize;
 use tauri::Emitter;
 use tokio::task::JoinHandle;
 
-use crate::ssh_client::CheckingHandler as MonitorSshHandler;
+use crate::ssh_client::{self, CheckingHandler, ConnectOpts, HostKeyPolicy};
 use crate::AppState;
 
-#[derive(Clone, Serialize)]
+#[derive(Serialize)]
 pub struct MonitorData {
     pub session_id: String,
     pub cpu_percent: f64,
@@ -21,23 +22,11 @@ pub struct MonitorData {
     pub uptime: String,
 }
 
-pub struct MonitorManager {
-    pub tasks: HashMap<String, JoinHandle<()>>,
-}
+/// 모니터링 중인 세션 id → 작업
+pub type MonitorManager = HashMap<String, JoinHandle<()>>;
 
-impl MonitorManager {
-    pub fn new() -> Self {
-        MonitorManager {
-            tasks: HashMap::new(),
-        }
-    }
-}
-
-/// Execute a command over SSH and return the output
-async fn exec_command(
-    handle: &client::Handle<MonitorSshHandler>,
-    cmd: &str,
-) -> Result<String, anyhow::Error> {
+/// 서버에서 명령을 실행하고 출력을 돌려준다
+async fn exec_command(handle: &Handle<CheckingHandler>, cmd: &str) -> Result<String, russh::Error> {
     let mut channel = handle.channel_open_session().await?;
     channel.exec(true, cmd).await?;
 
@@ -46,6 +35,12 @@ async fn exec_command(
         match channel.wait().await {
             Some(ChannelMsg::Data { data }) => {
                 output.push_str(&String::from_utf8_lossy(&data));
+            }
+            // 명령 실행을 거절했다: 실행을 받지 않는 장비이거나, 서버가 잠깐 프로세스를 만들지 못한 것 → 실패 한 번으로 센다.
+            // 거절당한 채널은 서버가 닫지 않는다. 그대로 두면 쌓여서 서버의 채널 수 제한에 걸린다
+            Some(ChannelMsg::Failure) => {
+                let _ = channel.close().await;
+                return Err(russh::Error::RequestDenied);
             }
             Some(ChannelMsg::Eof) | None => break,
             _ => {}
@@ -63,79 +58,45 @@ cat /proc/uptime; echo @@SEONTERM@@; cat /proc/loadavg";
 
 /// /proc/stat의 cpu 줄 (user, nice, system, idle, iowait, irq, softirq, steal).
 /// 뒤의 guest·guest_nice는 이미 user·nice에 들어 있으므로 더하지 않는다
-fn parse_cpu_stats(stat_output: &str) -> Option<Vec<u64>> {
-    for line in stat_output.lines() {
-        if line.starts_with("cpu ") {
-            let parts: Vec<u64> = line
-                .split_whitespace()
-                .skip(1)
-                .take(8)
-                .filter_map(|s| s.parse().ok())
-                .collect();
-            if parts.len() >= 4 {
-                return Some(parts);
-            }
-        }
+fn parse_cpu_stats(stat: &str) -> Option<Vec<u64>> {
+    stat.lines()
+        .filter(|l| l.starts_with("cpu "))
+        .map(|l| l.split_whitespace().skip(1).take(8).filter_map(|s| s.parse().ok()).collect::<Vec<u64>>())
+        .find(|parts| parts.len() >= 4)
+}
+
+fn percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        return 0.0;
     }
-    None
+    (part as f64 / whole as f64 * 100.0).min(100.0)
 }
 
 fn calc_cpu_percent(prev: &[u64], curr: &[u64]) -> f64 {
-    let prev_idle = prev.get(3).unwrap_or(&0) + prev.get(4).unwrap_or(&0);
-    let curr_idle = curr.get(3).unwrap_or(&0) + curr.get(4).unwrap_or(&0);
-    let prev_total: u64 = prev.iter().sum();
-    let curr_total: u64 = curr.iter().sum();
-
-    let total_diff = curr_total.saturating_sub(prev_total) as f64;
-    let idle_diff = curr_idle.saturating_sub(prev_idle) as f64;
-
-    if total_diff == 0.0 {
-        return 0.0;
-    }
-    ((total_diff - idle_diff) / total_diff * 100.0).clamp(0.0, 100.0)
+    let total = |v: &[u64]| v.iter().sum::<u64>();
+    let idle = |v: &[u64]| v.iter().skip(3).take(2).sum::<u64>(); // idle + iowait
+    let diff = total(curr).saturating_sub(total(prev));
+    percent(diff.saturating_sub(idle(curr).saturating_sub(idle(prev))), diff)
 }
 
-fn parse_meminfo(meminfo: &str) -> (u64, u64) {
-    let mut total_kb = 0u64;
-    let mut available: Option<u64> = None;
-    let (mut free_kb, mut buffers_kb, mut cached_kb) = (0u64, 0u64, 0u64);
-    let value = |line: &str| line.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok());
-
-    for line in meminfo.lines() {
-        if line.starts_with("MemTotal:") {
-            total_kb = value(line).unwrap_or(0);
-        } else if line.starts_with("MemAvailable:") {
-            available = value(line);
-        } else if line.starts_with("MemFree:") {
-            free_kb = value(line).unwrap_or(0);
-        } else if line.starts_with("Buffers:") {
-            buffers_kb = value(line).unwrap_or(0);
-        } else if line.starts_with("Cached:") {
-            cached_kb = value(line).unwrap_or(0);
-        }
-    }
+fn parse_meminfo(meminfo: &str) -> f64 {
+    let kb = |name: &str| meminfo.lines().find_map(|l| l.strip_prefix(name)?.split_whitespace().next()?.parse::<u64>().ok());
+    let total = kb("MemTotal:").unwrap_or(0);
     // MemAvailable은 커널 3.14부터 있다. 없는 옛 커널(CentOS 6 등)은 free 명령처럼 MemFree + Buffers + Cached로 어림한다
     // (예전에는 0으로 읽혀 메모리가 항상 100%로 나왔음)
-    let available_kb = available.unwrap_or_else(|| free_kb.saturating_add(buffers_kb).saturating_add(cached_kb));
-    let total_mb = total_kb / 1024;
-    let used_mb = total_kb.saturating_sub(available_kb) / 1024;
-    (total_mb, used_mb)
+    let rough = || ["MemFree:", "Buffers:", "Cached:"].into_iter().filter_map(kb).fold(0, u64::saturating_add);
+    percent(total.saturating_sub(kb("MemAvailable:").unwrap_or_else(rough)), total)
 }
 
-/// `df -Pk /` 결과에서 (전체, 사용) 크기를 KB로 읽는다.
+/// `df -Pk /` 결과에서 디스크 사용률을 읽는다.
 /// -P(POSIX 형식)는 GNU·BusyBox 모두 받고 장치 이름이 길어도 한 줄로 나온다. KB 단위라 작은 디스크도 정확하다
 /// (예전의 -BG는 BusyBox에서 안 되고, GB로 올림해서 작은 디스크가 부정확했음)
-fn parse_df(df_output: &str) -> (f64, f64) {
+fn parse_df(df: &str) -> f64 {
     // Filesystem 1024-blocks Used Available Capacity Mounted on
-    for line in df_output.lines().skip(1) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 4 {
-            let total = parts[1].parse::<f64>().unwrap_or(0.0);
-            let used = parts[2].parse::<f64>().unwrap_or(0.0);
-            return (total, used);
-        }
-    }
-    (0.0, 0.0)
+    let kb = |s: &str| s.parse().unwrap_or(0);
+    let row = df.lines().skip(1).map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|p| p.len() >= 4);
+    // 전체가 아니라 쓴 것 + 쓸 수 있는 것으로 나눈다: ext4는 5%쯤을 관리자용으로 남겨 두므로, 전체로 나누면 가득 차도 95%로 나온다 (df의 Use%도 같다)
+    row.map_or(0.0, |p| percent(kb(p[2]), kb(p[2]) + kb(p[3])))
 }
 
 /// 네트워크 합산에서 뺄 가상 장치. 여기로 지나는 통신은 물리 장치에도 잡히므로 더하면 속도가 부풀려진다.
@@ -144,49 +105,29 @@ fn is_virtual_net(name: &str) -> bool {
     name == "lo" || ["docker", "br-", "veth", "virbr"].iter().any(|p| name.starts_with(p))
 }
 
-fn parse_net_dev(net_output: &str) -> (u64, u64) {
-    let mut rx_total = 0u64;
-    let mut tx_total = 0u64;
-
-    for line in net_output.lines() {
-        let line = line.trim();
-        if let Some(pos) = line.find(':') {
-            if is_virtual_net(line[..pos].trim()) {
-                continue;
-            }
-            let data = &line[pos + 1..];
-            let parts: Vec<&str> = data.split_whitespace().collect();
-            if parts.len() >= 9 {
-                rx_total += parts[0].parse::<u64>().unwrap_or(0);
-                tx_total += parts[8].parse::<u64>().unwrap_or(0);
-            }
+fn parse_net_dev(net_dev: &str) -> (u64, u64) {
+    let (mut rx, mut tx) = (0, 0);
+    for (name, data) in net_dev.lines().filter_map(|l| l.split_once(':')) {
+        let parts: Vec<&str> = data.split_whitespace().collect();
+        if parts.len() >= 9 && !is_virtual_net(name.trim()) {
+            rx += parts[0].parse::<u64>().unwrap_or(0);
+            tx += parts[8].parse::<u64>().unwrap_or(0);
         }
     }
-    (rx_total, tx_total)
+    (rx, tx)
 }
 
 /// /proc/uptime ("12345.67 98765.43") → "1d 2h 3m"
-fn parse_uptime(uptime_output: &str) -> String {
-    uptime_output
-        .lines()
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|secs| {
-            let days = secs as u64 / 86400;
-            let hours = (secs as u64 % 86400) / 3600;
-            let mins = (secs as u64 % 3600) / 60;
-            if days > 0 {
-                format!("{}d {}h {}m", days, hours, mins)
-            } else if hours > 0 {
-                format!("{}h {}m", hours, mins)
-            } else {
-                format!("{}m", mins)
-            }
-        })
-        .unwrap_or_else(|| "N/A".to_string())
+fn parse_uptime(uptime: &str) -> String {
+    let Some(secs) = uptime.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) else {
+        return "N/A".into();
+    };
+    let mins = secs as u64 / 60;
+    match (mins / 1440, mins / 60 % 24, mins % 60) {
+        (0, 0, m) => format!("{m}m"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, h, m) => format!("{d}d {h}h {m}m"),
+    }
 }
 
 #[tauri::command]
@@ -194,34 +135,30 @@ pub async fn start_monitor(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     session_id: String,
-    opts: crate::ssh_client::ConnectOpts,
+    opts: ConnectOpts,
 ) -> Result<(), String> {
     // 접속까지 모두 작업 안에서 하고, 작업은 접속을 기다리기 전에 바로 등록한다.
     // 그래야 접속하는 몇 초 사이에 탭이 닫혀도 stop_monitor가 이 작업을 찾아 멈출 수 있다.
     let mut manager = state.monitor_manager.lock().await;
-    if manager.tasks.get(&session_id).is_some_and(|t| !t.is_finished()) {
+    if manager.get(&session_id).is_some_and(|t| !t.is_finished()) {
         return Ok(()); // 이미 모니터링 중
     }
 
     let sid = session_id.clone();
-    let app_handle = app.clone();
-
     let task = tokio::spawn(async move {
-        run_monitor(&app_handle, &sid, &opts).await;
+        run_monitor(&app, &sid, &opts).await;
         // 어떤 이유로든 끝나면 화면에 알려서 굳은 값을 지우게 한다
-        let _ = app_handle.emit("monitor-stopped", &sid);
+        let _ = app.emit("monitor-stopped", &sid);
     });
-
-    manager.tasks.insert(session_id, task);
-
+    manager.insert(session_id, task);
     Ok(())
 }
 
 /// 모니터링 본체: 접속한 뒤 2초마다 값을 보낸다. 끊기거나 Linux가 아닌 서버면 돌아온다
-async fn run_monitor(app_handle: &tauri::AppHandle, sid: &str, opts: &crate::ssh_client::ConnectOpts) {
+async fn run_monitor(app: &tauri::AppHandle, sid: &str, opts: &ConnectOpts) {
     // 모니터링 전용 SSH 연결 (SFTP와 같은 호환 접속 모듈).
     // known_hosts에 이미 있는 서버만 접속한다 (터미널 로그인 때 사용자가 확인한 서버).
-    let conn = match crate::ssh_client::connect(opts, crate::ssh_client::HostKeyPolicy::KnownOnly).await {
+    let conn = match ssh_client::connect(opts, HostKeyPolicy::KnownOnly).await {
         Ok(c) => c,
         Err(e) => {
             dlog!("Monitor {}: {}", sid, e);
@@ -231,7 +168,7 @@ async fn run_monitor(app_handle: &tauri::AppHandle, sid: &str, opts: &crate::ssh
     let handle = &conn.handle;
     let mut prev_cpu: Option<Vec<u64>> = None;
     // 직전 네트워크 누적값과 잰 시각 (속도 = 차이 / 실제 경과 시간)
-    let mut prev_net: Option<(u64, u64, std::time::Instant)> = None;
+    let mut prev_net: Option<(u64, u64, Instant)> = None;
     // 연속으로 실패한 횟수. 서버 연결이 끊기면 명령이 계속 실패하므로 3번 연속이면 멈춘다
     // (예전에는 끊긴 뒤에도 2초마다 0% 값을 계속 보냈음)
     let mut failures = 0;
@@ -239,63 +176,35 @@ async fn run_monitor(app_handle: &tauri::AppHandle, sid: &str, opts: &crate::ssh
     loop {
         // 명령 하나로 모두 모은다 (예전에는 2초마다 채널 6개를 열었음)
         // 명령이 응답 없이 멈추면 값이 굳으므로 15초 제한을 둔다
-        let result = match tokio::time::timeout(std::time::Duration::from_secs(15), exec_command(handle, STATS_CMD)).await {
-            Ok(r) => r,
-            Err(_) => Err(anyhow::anyhow!("timed out")),
-        };
-        let out = match result {
-            Ok(s) => {
-                failures = 0;
-                s
-            }
-            Err(_) if handle.is_closed() => break,
-            Err(_) => {
+        let out = match tokio::time::timeout(Duration::from_secs(15), exec_command(handle, STATS_CMD)).await {
+            Ok(Ok(out)) => out,
+            _ if handle.is_closed() => break,
+            _ => {
                 failures += 1;
                 if failures >= 3 {
                     break;
                 }
-                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
+        failures = 0;
         // 구분 표시는 echo가 찍은 한 줄이라, 나누면 다음 부분 맨 앞에 그 줄바꿈이 남는다. 떼지 않으면 빈 줄이
-        // 첫 줄이 되어, 첫 줄로 읽는 가동 시간과 제목 한 줄을 건너뛰는 디스크 값을 읽지 못한다
+        // 첫 줄이 되어, 제목 한 줄을 건너뛰는 디스크 값을 읽지 못한다
         let mut parts = out.split(SECTION);
         let mut next = || parts.next().unwrap_or("").trim_start_matches(['\r', '\n']);
-        let (stat, meminfo, df, net_dev, uptime_raw, loadavg) = (next(), next(), next(), next(), next(), next());
+        let (stat, meminfo, df, net_dev, uptime, loadavg) = (next(), next(), next(), next(), next(), next());
 
-        // Parse CPU — /proc/stat이 없으면 Linux가 아닌 서버(macOS, BSD, 네트워크 장비)이므로 멈춘다
-        let curr_cpu = parse_cpu_stats(stat);
-        if curr_cpu.is_none() {
+        // /proc/stat이 없으면 Linux가 아닌 서버(macOS, BSD, 네트워크 장비)이므로 멈춘다
+        let Some(cpu) = parse_cpu_stats(stat) else {
             dlog!("Monitor {}: /proc/stat not available, stopping", sid);
             break;
-        }
-        let cpu_percent = if let (Some(prev), Some(curr)) = (&prev_cpu, &curr_cpu) {
-            calc_cpu_percent(prev, curr)
-        } else {
-            0.0
         };
-        prev_cpu = curr_cpu;
+        let cpu_percent = prev_cpu.as_ref().map_or(0.0, |prev| calc_cpu_percent(prev, &cpu));
+        prev_cpu = Some(cpu);
 
-        // Parse memory
-        let (mem_total_mb, mem_used_mb) = parse_meminfo(meminfo);
-        let mem_percent = if mem_total_mb > 0 {
-            (mem_used_mb as f64 / mem_total_mb as f64 * 100.0).min(100.0)
-        } else {
-            0.0
-        };
-
-        // Parse disk
-        let (disk_total_kb, disk_used_kb) = parse_df(df);
-        let disk_percent = if disk_total_kb > 0.0 {
-            (disk_used_kb / disk_total_kb * 100.0).min(100.0)
-        } else {
-            0.0
-        };
-
-        // Parse network
         let (rx, tx) = parse_net_dev(net_dev);
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let (net_rx_speed, net_tx_speed) = match prev_net {
             Some((prev_rx, prev_tx, at)) => {
                 let secs = now.duration_since(at).as_secs_f64().max(0.001);
@@ -305,29 +214,22 @@ async fn run_monitor(app_handle: &tauri::AppHandle, sid: &str, opts: &crate::ssh
         };
         prev_net = Some((rx, tx, now));
 
-        let uptime = parse_uptime(uptime_raw);
-        let load_avg = loadavg
-            .split_whitespace()
-            .take(3)
-            .collect::<Vec<&str>>()
-            .join(" ");
-
         let data = MonitorData {
             session_id: sid.to_string(),
             cpu_percent,
-            mem_percent,
-            disk_percent,
+            mem_percent: parse_meminfo(meminfo),
+            disk_percent: parse_df(df),
             net_rx_speed,
             net_tx_speed,
-            load_avg,
-            uptime,
+            load_avg: loadavg.split_whitespace().take(3).collect::<Vec<_>>().join(" "),
+            uptime: parse_uptime(uptime),
         };
 
-        if app_handle.emit("monitor-data", &data).is_err() {
+        if app.emit("monitor-data", &data).is_err() {
             break;
         }
 
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -337,7 +239,7 @@ pub async fn stop_monitor(
     session_id: String,
 ) -> Result<(), String> {
     let mut manager = state.monitor_manager.lock().await;
-    if let Some(task) = manager.tasks.remove(&session_id) {
+    if let Some(task) = manager.remove(&session_id) {
         task.abort();
     }
     Ok(())

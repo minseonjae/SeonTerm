@@ -8,8 +8,7 @@
   const tab = $derived(app.activeTab);
   // 긴 이름이 오른쪽의 동시 입력 버튼을 밀어내지 않게 줄인다
   const name = $derived(tab ? tabName(tab).replace(/^(.{24}).+$/u, '$1…') : '');
-  // 연결이 끊긴 탭에는 마지막 수치를 남기지 않는다
-  const stats = $derived(tab && tab.status === 'connected' ? app.monitor[tab.id] : undefined);
+  const stats = $derived(tab && app.monitor[tab.id]);
 
   // 연결된 SSH 탭의 포트 포워딩 (개수와 목록 풍선 도움말). 접속 때와 같이 잘못된 값은 빼고 센다
   const forwards = $derived(tab?.kind === 'ssh' && tab.status === 'connected' ? validForwards(tab.session?.forwards).valid : []);

@@ -6,13 +6,17 @@
     "main"
   ],
   "permissions": [
-    "core:default",
+    "core:app:default",
+    "core:event:default",
+    "core:webview:default",
+    "core:window:default",
     "core:window:allow-set-size",
     "core:window:allow-set-position",
     "core:window:allow-maximize",
     "core:window:allow-show",
     "core:window:allow-center",
     "core:window:allow-set-focus",
-    "dialog:default"
+    "dialog:allow-open",
+    "dialog:allow-save"
   ]
 }

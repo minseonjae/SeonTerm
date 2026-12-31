@@ -2,9 +2,9 @@
   import { app, type DialogState } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
   import { DEFAULT_PORTS, DEFAULT_RDP, FTPS_IMPLICIT_PORT, KIND_ICONS, SESSION_TYPES, kindOf, type PortForward, type RdpOptions, type Session, type SessionType } from '../lib/types';
-  import Modal from './Modal.svelte';
+  import Modal, { enterRuns } from './Modal.svelte';
   import { open as openFile } from '@tauri-apps/plugin-dialog';
-  import { checkForward, cleanHost } from '../lib/forward';
+  import { checkForward, cleanHost, portOk } from '../lib/forward';
 
   let { dlg }: { dlg: DialogState } = $props();
 
@@ -20,7 +20,7 @@
   let password = $state(init?.password ?? '');
   let folder = $state(init?.folder ?? (dlg.mode === 'new' ? dlg.folder : ''));
   let saveToList = $state(dlg.mode !== 'quick');
-  let rdp = $state<RdpOptions>({ ...DEFAULT_RDP, ...(init?.rdp ?? {}) });
+  let rdp = $state<RdpOptions>({ ...DEFAULT_RDP, ...init?.rdp });
   let tmux = $state(init?.tmux ?? false);
   let tmuxName = $state(init?.tmux_session ?? '');
   let keyPath = $state(init?.key_path ?? '');
@@ -44,12 +44,10 @@
     'ap-southeast-1', 'ap-southeast-2', 'ap-south-1', 'auto',
   ];
 
-  /** 엔드포인트 주소를 해석한다. 비어 있으면 AWS(null), 잘못된 주소면 'bad' */
-  function parseEndpoint(v: string): URL | null | 'bad' {
-    const raw = v.trim();
-    if (!raw) return null;
+  /** 엔드포인트 주소. 비어 있거나(AWS) 잘못됐으면 null */
+  const s3Url = $derived.by(() => {
     try {
-      const u = new URL(raw);
+      const u = new URL(s3Endpoint.trim());
       // Rust는 scheme·호스트·포트만 쓰므로 경로·쿼리·계정 정보가 있으면 조용히 버려지지 않게 거부한다
       const ok =
         (u.protocol === 'https:' || u.protocol === 'http:') &&
@@ -59,16 +57,14 @@
         !u.hash &&
         !u.username &&
         !u.password;
-      return ok ? u : 'bad';
+      return ok ? u : null;
     } catch {
-      return 'bad';
+      return null;
     }
-  }
-  /** 사이드바·탭에 보여 줄 S3 호스트 (실제 접속은 Rust가 엔드포인트·리전으로 한다) */
-  const s3Display = $derived.by(() => {
-    const u = parseEndpoint(s3Endpoint);
-    return u && u !== 'bad' ? u.host : 's3.amazonaws.com';
   });
+  const s3Bad = $derived(!s3Url && !!s3Endpoint.trim());
+  /** 사이드바·탭에 보여 줄 S3 호스트 (실제 접속은 Rust가 엔드포인트·리전으로 한다) */
+  const s3Display = $derived(s3Url?.host ?? 's3.amazonaws.com');
   const s3Plain = $derived(/^\s*http:\/\//i.test(s3Endpoint));
 
   function onEndpointInput() {
@@ -78,7 +74,7 @@
   // SSH 포트 포워딩 목록 (포트 칸은 비울 수 있게 null 허용)
   type FwdRow = { kind: PortForward['kind']; bind: string; port: number | null; dest_host: string; dest_port: number | null };
   let forwards = $state<FwdRow[]>((init?.forwards ?? []).map((f) => ({ ...f, dest_port: f.kind === 'D' ? null : f.dest_port })));
-  // 검사에 걸린 포워딩 줄 (-1 = 없음)
+  /** 검사에 걸린 포워딩 줄 (-1 = 없음). 안내(error)가 떠 있는 동안만 붉게 보인다 */
   let fwdErrRow = $state(-1);
 
   function addForward() {
@@ -87,7 +83,6 @@
 
   function removeForward(i: number) {
     forwards.splice(i, 1);
-    fwdErrRow = -1;
     error = '';
   }
 
@@ -99,9 +94,9 @@
       const f: PortForward = {
         kind: r.kind,
         bind: cleanHost(r.bind),
-        port: Number(r.port ?? 0),
+        port: r.port ?? 0,
         dest_host: isD ? '' : cleanHost(r.dest_host),
-        dest_port: isD ? 0 : Number(r.dest_port ?? 0),
+        dest_port: isD ? 0 : (r.dest_port ?? 0),
       };
       const bad = checkForward(f);
       if (bad) {
@@ -131,6 +126,7 @@
 
   // 창마다 한 종류의 항목만 보인다. 제목을 누르면 종류를 바꿀 수 있고, 적어 둔 값은 그대로 남는다 (같은 서버를 SSH와 SFTP로 둘 다 만들 때)
   const title = $derived(t(dlg.mode === 'quick' ? 'tb.quickTip' : dlg.mode === 'new' ? 'dlg.newOf' : 'dlg.editOf', { type }));
+  const viaSsh = $derived(type === 'SSH' || type === 'SFTP'); // 키 파일과 점프 호스트를 쓰는 종류
   function openTypes(e: MouseEvent) {
     app.dropMenu(
       e,
@@ -151,6 +147,7 @@
     // 포트를 직접 바꾸지 않았다면 기본 포트도 따라 바꾼다
     if (port === defaultPort(type)) port = defaultPort(next);
     type = next;
+    error = ''; // 앞 종류에만 있던 칸의 안내가 남지 않게
   }
 
   /** FTP 암호화 방식을 바꾸면 기본 포트도 따라 바꾼다 (21 ↔ 990, 직접 고친 포트는 그대로) */
@@ -159,31 +156,23 @@
     ftpSecurity = next;
   }
 
-  // 숫자 칸을 비우면 null(또는 빈 문자열)이 된다. 비운 칸은 기본값으로 채우고, 적은 값만 범위를 검사한다
-  const blank = (v: unknown) => v == null || v === '';
-  const inRange = (v: unknown, min: number, max: number) => Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max;
+  // 숫자 칸을 비우면 null이 된다. 비운 칸은 기본값으로 채우고, 적은 값만 범위를 검사한다
+  const inRange = (v: number, min: number, max: number) => Number.isInteger(v) && v >= min && v <= max;
   /** 포트 칸에 1~65535 정수가 아닌 값이 적혀 있는가 (S3는 포트 칸이 없다) */
-  const portBad = () => type !== 'S3' && !blank(port) && !inRange(port, 1, 65535);
+  const portBad = () => type !== 'S3' && port != null && !portOk(port);
   // RDP 해상도 직접 입력: Rust(rdp_client.rs)가 받는 범위와 같다 (너비 640~7680, 높이 480~4320)
   const rdpCustom = () => type === 'RDP' && rdp.resolution === 'custom';
-  const widthBad = () => rdpCustom() && !blank(rdp.width) && !inRange(rdp.width, 640, 7680);
-  const heightBad = () => rdpCustom() && !blank(rdp.height) && !inRange(rdp.height, 480, 4320);
-  /** 저장할 해상도 값. 직접 입력이 아닐 때 쓰이지 않는 값이 저장 형식(0~65535 정수)을 벗어나 있으면 기본값으로 바꾼다 */
-  const rdpSize = (v: unknown, def: number) => (inRange(v, 0, 65535) ? Number(v) || def : def);
+  const widthBad = () => rdpCustom() && rdp.width != null && !inRange(rdp.width, 640, 7680);
+  const heightBad = () => rdpCustom() && rdp.height != null && !inRange(rdp.height, 480, 4320);
+  /** 저장할 해상도 값. 비웠거나, 직접 입력이 아닐 때 쓰이지 않는 값이 1~65535 정수가 아니면 기본값으로 바꾼다 (Rust는 0~65535 정수만 읽는다) */
+  const rdpSize = (v: number, def: number) => (inRange(v, 1, 65535) ? v : def);
 
   function build(): Session | null {
+    fwdErrRow = -1;
     const isS3 = type === 'S3';
     // S3는 호스트 대신 엔드포인트(비우면 AWS)를 쓴다. host·port는 화면 표시용으로만 채운다
-    let s3Url: URL | null = null;
-    if (isS3) {
-      const u = parseEndpoint(s3Endpoint);
-      if (u === 'bad') {
-        error = t('s3.badEndpoint');
-        return null;
-      }
-      s3Url = u;
-    } else if (!host.trim()) {
-      error = t('dlg.hostRequired');
+    if (isS3 ? s3Bad : !host.trim()) {
+      error = t(isS3 ? 's3.badEndpoint' : 'dlg.hostRequired');
       return null;
     }
     if (portBad()) {
@@ -194,7 +183,6 @@
       error = t('rdp.badSize');
       return null;
     }
-    fwdErrRow = -1;
     const fwds = type === 'SSH' ? buildForwards() : [];
     if (!fwds) return null;
     const s3Port = s3Url ? Number(s3Url.port) || (s3Url.protocol === 'http:' ? 80 : 443) : DEFAULT_PORTS.S3;
@@ -204,17 +192,17 @@
       name: name.trim() || (isS3 && s3Bucket.trim()) || shownHost,
       session_type: type,
       host: shownHost,
-      port: isS3 ? s3Port : Number(port) || defaultPort(type),
+      port: isS3 ? s3Port : port || defaultPort(type),
       username: username.trim(),
       password,
       folder: saveToList ? folder : '',
       order: init?.order ?? 0,
       rdp: { ...rdp, width: rdpSize(rdp.width, 1600), height: rdpSize(rdp.height, 900) },
       tmux: type === 'SSH' && tmux,
-      key_path: type === 'SSH' || type === 'SFTP' ? keyPath.trim() : '',
-      jump_host: type === 'SSH' || type === 'SFTP' ? jumpHost.trim() : '',
+      key_path: viaSsh ? keyPath.trim() : '',
+      jump_host: viaSsh ? jumpHost.trim() : '',
       // 점프 호스트를 지웠으면 쓰이지 않는 점프 비밀번호도 남기지 않는다
-      jump_password: (type === 'SSH' || type === 'SFTP') && jumpHost.trim() ? jumpPassword : '',
+      jump_password: viaSsh && jumpHost.trim() ? jumpPassword : '',
       tmux_session: tmuxName.trim(),
       ftp_security: ftpSecurity,
       ftp_active: ftpActive,
@@ -236,9 +224,7 @@
     if (!s) return;
     saving = true;
     try {
-      let session = s;
-      if (saveToList) session = await app.saveSession(s);
-      else session = { ...s, id: `quick-${Date.now()}` };
+      const session = saveToList ? await app.saveSession(s) : { ...s, id: `quick-${Date.now()}` };
       app.dialog = null;
       if (connect) app.openSession(session);
     } catch (e) {
@@ -248,21 +234,18 @@
     }
   }
 
-  // Enter: 빠른 연결은 연결, 새로 만들기·편집은 저장만 한다 (Modal의 기본 Enter(주 버튼 = 저장 후 연결)보다 먼저 처리)
-  // 버튼·링크에 포커스가 있으면 그 버튼이 눌리게 두고, 줄바꿈 칸이 생겨도 막지 않는다
-  function onKeydown(e: KeyboardEvent) {
-    if (e.key !== 'Enter' || e.isComposing || e.defaultPrevented) return;
-    const el = e.target as HTMLElement;
-    if (el.closest('button, a, textarea')) return;
-    e.preventDefault();
-    if (e.repeat) return;
-    submit(dlg.mode === 'quick');
-  }
-
   function focusFirst(el: HTMLInputElement) {
     setTimeout(() => el.focus(), 30);
   }
 </script>
+
+<!-- 접었다 펴는 줄. badge: 접혀 있을 때 옆에 보이는 요약 -->
+{#snippet fold(open: boolean, label: string, badge: string, flip: () => void)}
+  <button class="adv-toggle" type="button" onclick={flip}>
+    <i class="ti {open ? 'ti-chevron-down' : 'ti-chevron-right'}"></i>{label}
+    {#if !open && badge}<span class="adv-badge">{badge}</span>{/if}
+  </button>
+{/snippet}
 
 <!-- 포트 포워딩 줄이 있으면 한 줄에 들어가도록 조금 넓힌다 -->
 <Modal
@@ -272,7 +255,8 @@
   width={type === 'SSH' && showFwd && forwards.length ? 580 : 480}
   onclose={() => (app.dialog = null)}
 >
-  <div class="form" role="presentation" onkeydown={onKeydown}>
+  <!-- Enter: 빠른 연결은 연결, 새로 만들기·편집은 저장만 (주 버튼은 저장 후 연결) -->
+  <div class="form" role="presentation" onkeydown={enterRuns(() => submit(dlg.mode === 'quick'))}>
     {#if type !== 'S3'}
     <div class="row">
       <label class="grow">
@@ -312,11 +296,8 @@
       </div>
     </label>
 
-    {#if type === 'SSH' || type === 'SFTP'}
-      <button class="adv-toggle" type="button" onclick={() => (showAdvanced = !showAdvanced)}>
-        <i class="ti {showAdvanced ? 'ti-chevron-down' : 'ti-chevron-right'}"></i>{t('adv.title')}
-        {#if !showAdvanced && (keyPath || jumpHost)}<span class="adv-badge">{[keyPath && t('adv.keyShort'), jumpHost && t('adv.jumpShort')].filter(Boolean).join(' · ')}</span>{/if}
-      </button>
+    {#if viaSsh}
+      {@render fold(showAdvanced, t('adv.title'), [keyPath && t('adv.keyShort'), jumpHost && t('adv.jumpShort')].filter(Boolean).join(' · '), () => (showAdvanced = !showAdvanced))}
       {#if showAdvanced}
         <fieldset class="opt">
           <label>
@@ -386,7 +367,7 @@
             bind:value={s3Endpoint}
             placeholder={t('s3.endpointPh')}
             spellcheck="false"
-            class:invalid={!!error && parseEndpoint(s3Endpoint) === 'bad'}
+            class:invalid={!!error && s3Bad}
             oninput={onEndpointInput}
           />
         </label>
@@ -403,10 +384,7 @@
     {/if}
 
     {#if type === 'SSH'}
-      <button class="adv-toggle" type="button" onclick={() => (showTmux = !showTmux)}>
-        <i class="ti {showTmux ? 'ti-chevron-down' : 'ti-chevron-right'}"></i>tmux
-        {#if !showTmux && tmux}<span class="adv-badge">{tmuxName.trim() || t('tmux.on')}</span>{/if}
-      </button>
+      {@render fold(showTmux, 'tmux', tmux ? tmuxName.trim() || t('tmux.on') : '', () => (showTmux = !showTmux))}
     {/if}
     {#if type === 'SSH' && showTmux}
       <fieldset class="opt">
@@ -425,22 +403,16 @@
     {/if}
 
     {#if type === 'SSH'}
-      <button class="adv-toggle" type="button" onclick={() => (showFwd = !showFwd)}>
-        <i class="ti {showFwd ? 'ti-chevron-down' : 'ti-chevron-right'}"></i>{t('fwd.title')}
-        {#if !showFwd && forwards.length}<span class="adv-badge">{t('fwd.count', { n: forwards.length })}</span>{/if}
-      </button>
+      {@render fold(showFwd, t('fwd.title'), forwards.length ? t('fwd.count', { n: forwards.length }) : '', () => (showFwd = !showFwd))}
     {/if}
     {#if type === 'SSH' && showFwd}
       <fieldset class="opt">
         {#each forwards as f, i}
           <div
             class="fwd"
-            class:invalid-row={fwdErrRow === i}
+            class:invalid-row={!!error && fwdErrRow === i}
             role="group"
-            oninput={() => {
-              error = '';
-              fwdErrRow = -1;
-            }}
+            oninput={() => (error = '')}
           >
             <select bind:value={f.kind} aria-label={t('fwd.kind')}>
               <option value="L">{t('fwd.kindL')}</option>
@@ -448,11 +420,11 @@
               <option value="D">{t('fwd.kindD')}</option>
             </select>
             <input class="f-bind" bind:value={f.bind} placeholder="127.0.0.1" spellcheck="false" title={t('fwd.bind')} aria-label={t('fwd.bind')} />
-            <input class="f-port" type="number" min="1" max="65535" bind:value={f.port} placeholder={t('fwd.port')} title={t('fwd.port')} aria-label={t('fwd.port')} />
+            <input class="f-port" type="number" min="1" max="65535" bind:value={f.port} placeholder={t('dlg.port')} title={t('dlg.port')} aria-label={t('dlg.port')} />
             {#if f.kind !== 'D'}
               <span class="arrow">→</span>
               <input class="f-host" bind:value={f.dest_host} placeholder={t('fwd.destHost')} spellcheck="false" title={t('fwd.destHost')} aria-label={t('fwd.destHost')} />
-              <input class="f-port" type="number" min="1" max="65535" bind:value={f.dest_port} placeholder={t('fwd.port')} title={t('fwd.destPort')} aria-label={t('fwd.destPort')} />
+              <input class="f-port" type="number" min="1" max="65535" bind:value={f.dest_port} placeholder={t('dlg.port')} title={t('fwd.destPort')} aria-label={t('fwd.destPort')} />
             {:else}
               <span class="grow"></span>
             {/if}
@@ -532,7 +504,6 @@
         <label class="grow">
           <span>{t('dlg.folder')}</span>
           <select bind:value={folder}>
-            <option value="">{t('sb.root')}</option>
             {#each app.folderOptions as f (f.id)}
               <option value={f.id}>{f.label}</option>
             {/each}
@@ -561,15 +532,6 @@
     flex-direction: column;
     gap: 12px;
   }
-  label {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-  label > span {
-    font-size: 12px;
-    color: var(--text-dim);
-  }
   .row {
     display: flex;
     gap: 10px;
@@ -594,16 +556,9 @@
     position: absolute;
     right: 4px;
   }
-  .check {
-    flex-direction: row;
-    align-items: center;
-    gap: 8px;
-  }
-  .check span {
-    color: var(--text);
-    font-size: 13px;
-  }
   .opt {
+    /* fieldset은 안의 칸들이 원래 너비를 요구하면 창보다 넓어진다 (포트 포워딩 줄) */
+    min-width: 0;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     padding: 10px 12px 12px;
@@ -649,14 +604,6 @@
     background: var(--accent-soft);
     border-radius: 4px;
     padding: 0 6px;
-  }
-  .inline {
-    display: flex;
-    gap: 6px;
-  }
-  .inline input {
-    flex: 1;
-    min-width: 0;
   }
   .fwd {
     display: flex;
@@ -708,13 +655,6 @@
   }
   .warn i {
     margin-top: 1px;
-  }
-  .opt small {
-    color: var(--text-mute);
-    font-size: 11.5px;
-  }
-  .invalid {
-    border-color: var(--danger) !important;
   }
   .error {
     margin: 0;

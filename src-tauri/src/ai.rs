@@ -104,7 +104,7 @@ fn project_dir(path: &str) -> Result<PathBuf, String> {
 
 /// project_dir를 작업 스레드에서. 끊긴 네트워크 폴더는 답이 늦어서 그대로 기다리면 다른 탭까지 멈칫한다
 pub async fn check_dir(path: String) -> Result<PathBuf, String> {
-    tauri::async_runtime::spawn_blocking(move || project_dir(&path)).await.map_err(|e| e.to_string())?
+    crate::local_fs::blocking(move || project_dir(&path)).await
 }
 
 /// 프로젝트 폴더가 있는지 확인한다 (세션을 저장할 때)
@@ -161,7 +161,7 @@ fn wrap(program: &str, args: Vec<String>, dir: String, missing: String) -> Shell
     };
     let login = user.args.first().cloned().unwrap_or_default();
     let script = SCRIPT.replace("RESUME\n", &RESUME.repeat(RESUME_TIMES));
-    let mut all: Vec<String> = ["-l", "-i", "-c", &script, "seonterm", program].map(String::from).to_vec();
+    let mut all: Vec<String> = ["-l", "-i", "-c", &script, "seonterm", program].map(String::from).into();
     all.extend([dir, missing, user.command, login]);
     all.extend(args);
     ShellInfo { command: runner, args: all, name: user.name }
@@ -198,5 +198,5 @@ fn wrap(program: &str, args: Vec<String>, dir: String, missing: String) -> Shell
         missing = quote(&missing),
     );
     let user = crate::system::default_shell();
-    ShellInfo { command: user.command, args: ["-NoLogo", "-NoExit", "-Command", &script].map(String::from).to_vec(), name: user.name }
+    ShellInfo { command: user.command, args: ["-NoLogo", "-NoExit", "-Command", &script].map(String::from).into(), name: user.name }
 }

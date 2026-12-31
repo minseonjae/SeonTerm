@@ -7,6 +7,7 @@
 //! 예전 줄을 먼저 지우고 다시 접속하는 방법(ssh-keygen -R)은 쓰지 않는다. 다시 접속하지 못하면 "처음 보는 서버"로 남아
 //! 다음에 정말 가로채는 것을 알아차리지 못하고, 사용자가 모르는 키를 묻지 않고 받는 설정이면 그대로 믿게 된다
 
+use crate::import::parse_hop;
 use crate::known_hosts::{self, SavedKey, State};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 /// 접속 정보와, ssh의 경고에서 꺼낸 것 (src/lib/hostkey.ts)
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct KeyRequest {
     host: String,
@@ -29,7 +30,7 @@ pub struct KeyRequest {
     fp: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct KeyInfo {
     server: String,
     /// 대상이 아니라 점프 서버의 키다
@@ -99,15 +100,10 @@ impl Hop {
 fn jumps(list: &str) -> Vec<Hop> {
     let items: Vec<&str> = list.split(',').map(str::trim).filter(|s| !s.is_empty() && *s != "none").collect();
     let hop = |(i, item): (usize, &&str)| {
-        let (user, rest) = item.rsplit_once('@').unwrap_or(("", item));
-        let bare_ipv6 = !rest.starts_with('[') && rest.matches(':').count() > 1;
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((h, p)) if !bare_ipv6 && rest.starts_with('[') == h.ends_with(']') => (h, p.parse().ok()),
-            _ => (rest, None),
-        };
-        Hop { user: user.into(), host: host.trim_matches(['[', ']']).into(), port, via: items[..i].join(","), target: false }
+        let h = parse_hop(item)?;
+        Some(Hop { user: h.user, host: h.host, port: h.port, via: items[..i].join(","), target: false })
     };
-    items.iter().enumerate().map(hop).collect()
+    items.iter().enumerate().filter_map(hop).collect()
 }
 
 /// ssh -G는 경로를 따옴표 없이 빈칸으로 이어 찍는다. 경로 안의 빈칸과 가리려고 다음 경로가 시작되는 모양일 때만 나눈다

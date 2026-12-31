@@ -1,4 +1,4 @@
-//! PuTTY와 KiTTY의 저장된 세션 읽기: 레지스트리에서 내보낸 .reg 파일과 유닉스판의 세션 파일
+//! PuTTY와 KiTTY의 저장된 세션 읽기: 이 PC의 레지스트리(Windows), 내보낸 .reg 파일, 유닉스판의 세션 파일
 
 use super::found::*;
 use super::ssh_config::jump_from_command;
@@ -6,7 +6,6 @@ use super::text::{decode_name, percent_decode};
 use std::collections::BTreeMap;
 
 /// 레지스트리 값. PuTTY가 쓰는 것은 REG_SZ와 REG_DWORD뿐이다
-#[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Text(String),
     Number(u32),
@@ -21,7 +20,7 @@ pub struct Saved {
     pub values: Values,
 }
 
-/// .reg 파일 → 키 경로와 값. 같은 키가 두 번 나오면 합치고 나중 값이 이긴다. 지우는 표시([-키], "값"=-)도 따른다
+/// .reg 파일 → 세션 키의 경로와 값. 같은 키가 두 번 나오면 합치고 나중 값이 이긴다. 지우는 표시([-키], "값"=-)도 따른다
 pub fn parse_reg(text: &str) -> Vec<(String, Values)> {
     let mut keys: Vec<(String, Values)> = Vec::new();
     let mut at: Option<usize> = None;
@@ -40,6 +39,8 @@ pub fn parse_reg(text: &str) -> Vec<(String, Values)> {
                 let (gone, below) = (gone.to_lowercase(), format!("{}\\", gone.to_lowercase()));
                 keys.retain(|(k, _)| k.to_lowercase() != gone && !k.to_lowercase().starts_with(&below));
                 at = None;
+            } else if session_key(path).is_none() {
+                at = None; // 레지스트리를 넓게 내보낸 파일에는 다른 키가 수만 개 있다
             } else {
                 at = Some(keys.iter().position(|(k, _)| k.eq_ignore_ascii_case(path)).unwrap_or_else(|| {
                     keys.push((path.to_string(), Values::new()));
@@ -214,6 +215,7 @@ fn session(s: &Saved, all: &[Saved]) -> Option<Found> {
         f.folder.clear();
     }
     if protocol != "ssh" {
+        f.kind = protocol.to_string();
         f.blocked = Some(("protocol", protocol.to_string()));
         return Some(f);
     }

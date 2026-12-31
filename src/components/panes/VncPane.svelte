@@ -43,13 +43,10 @@
   async function connect() {
     const s = tab.session!;
     closedReason = null;
+    lastClip = ''; // 새 연결에 내 PC 클립보드를 다시 알리게
     app.setStatus(id, 'connecting');
     askPw = null;
-    try {
-      rfb?.disconnect();
-    } catch {
-      /* ignore */
-    }
+    rfb?.disconnect();
     rfb = null;
     try {
       const endpoint = await api.startVncProxy(id, s.host, s.port);
@@ -58,80 +55,81 @@
         api.stopVncProxy(id).catch(() => {});
         return;
       }
-      await new Promise<void>((resolve, reject) => {
-        let connected = false;
-        const r = new RFB(screen, api.wsUrl(endpoint), { wsProtocols: ['binary'] });
-        // 10초 안에 접속되지 않으면 실패로 처리하고 연결도 끊는다 (나중에 뒤늦게 붙는 것 방지)
-        const stop = () => {
-          try {
-            r.disconnect();
-          } catch {
-            /* ignore */
-          }
-        };
-        const timer = setTimeout(() => {
-          stop();
-          reject(new Error(t('vnc.timeout')));
-        }, 10000);
-        rfb = r;
-        r.scaleViewport = true;
-        r.resizeSession = false;
-        r.addEventListener('connect', () => {
-          connected = true;
-          clearTimeout(timer);
-          app.setStatus(id, 'connected');
-          // 접속을 기다리는 사이 다른 탭·입력칸·대화상자로 옮겨 갔으면 포커스를 빼앗지 않는다
-          if (app.activeId === id && canTakeFocus()) r.focus();
-          resolve();
-        });
-        r.addEventListener('credentialsrequired', () => {
-          const pw = s.password || typedPw;
-          if (pw) r.sendCredentials({ username: s.username, password: pw, target: '' });
-          else {
-            // 사용자가 입력하는 동안은 시간 제한을 두지 않는다
-            clearTimeout(timer);
-            askPw = r;
-          }
-        });
-        r.addEventListener('securityfailure', (e: any) => {
-          clearTimeout(timer);
-          typedPw = ''; // 틀린 비밀번호는 다시 묻는다
-          stop();
-          reject(new Error(t('vnc.authFailed', { reason: e.detail?.reason || '?' })));
-        });
-        r.addEventListener('disconnect', async () => {
-          clearTimeout(timer);
-          if (askPw === r) askPw = null; // 앞 연결이 늦게 닫히며 새 연결의 비밀번호 칸을 지우지 않게
-          if (!connected) reject(new Error(await failReason(t('vnc.closed'))));
-          else {
-            app.setStatus(id, 'disconnected');
-            // 지금 쓰는 연결이 끊긴 것이면 안내를 띄운다 (탭을 닫는 중이거나 이미 다시 연결하는 중이면 띄우지 않음)
-            if (rfb === r && !disposed) closedReason = t('vnc.closed');
-          }
-        });
-        // 서버 클립보드 → 로컬
-        r.addEventListener('clipboard', (e: any) => {
-          if (e.detail?.text) api.clipboardWrite(e.detail.text).catch(() => {});
-        });
+      const r = new RFB(screen, api.wsUrl(endpoint));
+      rfb = r;
+      r.scaleViewport = true;
+      let connected = false;
+      /** 접속하지 못한 까닭 (이미 알 때) */
+      let why = '';
+      // 10초 안에 접속되지 않으면 실패로 처리하고 연결도 끊는다 (나중에 뒤늦게 붙는 것 방지)
+      const timer = setTimeout(() => {
+        why = t('vnc.timeout');
+        r.disconnect();
+      }, 10000);
+      r.addEventListener('connect', () => {
+        connected = true;
+        clearTimeout(timer);
+        app.setStatus(id, 'connected'); // 포커스는 아래 $effect가 준다
+        // 서버가 유니코드 클립보드를 쓴다고 알려 오기 전에 준 한글은 noVNC가 ?로 바꿔 보낸다 → 그사이 보냈을 만한 글이면 조금 뒤 한 번 더 보낸다
+        setTimeout(() => {
+          if (disposed || rfb !== r || lastClip !== sentClip || !/[^\x00-\xff]/.test(sentClip)) return;
+          lastClip = '';
+          if (screen.contains(document.activeElement)) syncClipboard();
+        }, 1000);
       });
-    } catch (e: any) {
-      if (disposed) return;
-      app.setStatus(id, 'error', e?.message ?? String(e));
+      r.addEventListener('credentialsrequired', () => {
+        const pw = s.password || typedPw;
+        if (pw) r.sendCredentials({ username: s.username, password: pw, target: '' });
+        else {
+          // 사용자가 입력하는 동안은 시간 제한을 두지 않는다
+          clearTimeout(timer);
+          askPw = r;
+        }
+      });
+      // 이 알림 바로 뒤에 noVNC가 연결을 끊는다
+      r.addEventListener('securityfailure', (e: any) => {
+        why = t('vnc.authFailed', { reason: e.detail.reason || '?' });
+        typedPw = ''; // 틀린 비밀번호는 다시 묻는다
+      });
+      r.addEventListener('disconnect', async () => {
+        clearTimeout(timer);
+        const gone = () => disposed || rfb !== r; // 탭을 닫았거나 이미 다시 연결하는 중이다
+        if (gone()) return;
+        askPw = null;
+        if (connected) {
+          app.setStatus(id, 'disconnected');
+          closedReason = t('vnc.closed');
+          return;
+        }
+        // 까닭을 이미 알면 서버에 또 붙어 보지 않는다 (접속을 세어 막는 서버는 비밀번호를 한 번 틀려도 두 번으로 센다)
+        const reason = why || (await failReason(t('vnc.closed')));
+        if (!gone()) app.setStatus(id, 'error', reason);
+      });
+      // 서버 클립보드 → 로컬
+      r.addEventListener('clipboard', (e: any) => {
+        if (!e.detail.text) return;
+        lastClip = e.detail.text; // 받은 글을 서버로 되보내지 않게
+        api.clipboardWrite(lastClip).catch(() => {});
+      });
+    } catch (e) {
+      if (!disposed) app.setStatus(id, 'error', String(e));
     }
   }
 
   // 로컬 클립보드 → 서버. Ctrl+V 키는 바로 서버로 가므로, 화면에 들어오거나 포커스를 받을 때 미리 보내 둔다
   // (키를 누른 뒤에 보내면 서버가 예전 클립보드를 붙여넣음)
   let lastClip = '';
+  /** 서버로 마지막에 보낸 글 (받은 글은 lastClip에만 적는다) */
+  let sentClip = '';
   /** 클립보드를 읽는 중 (포커스와 마우스 진입이 겹쳐도 한 번만 읽는다) */
   let syncing = false;
   async function syncClipboard() {
-    if (!rfb || syncing) return;
+    if (tab.status !== 'connected' || syncing) return; // 연결되기 전에 준 글은 noVNC가 말없이 버린다
     syncing = true;
     try {
       const text = await api.clipboardRead();
       if (text && text !== lastClip && rfb) {
-        lastClip = text;
+        lastClip = sentClip = text;
         rfb.clipboardPasteFrom(text);
       }
     } catch {
@@ -144,27 +142,23 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') syncClipboard();
   }
 
-  // 창의 다른 곳을 누른 뒤 친 키를 이 화면으로
-  onMount(() => {
-    app.registerFocus(id, () => rfb?.focus());
-    return () => app.unregisterFocus(id);
-  });
-
   onMount(() => {
     connect();
+    // 창의 다른 곳을 누른 뒤 친 키를 이 화면으로 (연결된 뒤에만)
+    app.registerFocus(id, () => {
+      if (tab.status === 'connected') rfb?.focus();
+    });
     return () => {
       disposed = true;
-      try {
-        rfb?.disconnect();
-      } catch {
-        /* ignore */
-      }
+      app.unregisterFocus(id);
+      rfb?.disconnect();
       api.stopVncProxy(id).catch(() => {});
     };
   });
 
   $effect(() => {
-    if (visible && rfb && app.activeId === id) {
+    // 입력 중이면 포커스를 빼앗지 않는다. rfb는 $state가 아니라 바뀌어도 다시 돌지 않으므로 상태로 본다
+    if (visible && app.activeId === id && tab.status === 'connected') {
       requestAnimationFrame(() => {
         if (canTakeFocus()) rfb?.focus();
       });

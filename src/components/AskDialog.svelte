@@ -13,11 +13,6 @@
     resolve(answer);
   }
 
-  /** 바뀐 서버 키는 취소에서 시작한다. 치던 중에 뜬 창을 Enter로 모르고 승인하지 않게 */
-  function safeFirst(el: HTMLElement) {
-    if (ask.key) setTimeout(() => el.focus(), 0);
-  }
-
   function select(el: HTMLInputElement) {
     setTimeout(() => {
       el.focus();
@@ -26,7 +21,7 @@
   }
 </script>
 
-<Modal title={ask.title ?? (ask.kind === 'prompt' ? ask.message : t('ok'))} width={ask.key ? 540 : ask.alt ? 440 : 400} icon={ask.key && 'ti-shield-exclamation kc-warn'} onclose={() => finish(null)}>
+<Modal title={ask.title ?? (ask.kind === 'prompt' ? ask.message : t('ok'))} width={ask.key ? 540 : ask.alt ? 440 : 400} icon={ask.key && 'ti-shield-exclamation kc-warn'} safe={!!ask.key} onclose={() => finish(null)}>
   {#if ask.kind === 'prompt'}
     <!-- Enter는 Modal이 확인 버튼을 누르는 것으로 처리한다 -->
     <input class="full" bind:value use:select spellcheck="false" />
@@ -37,7 +32,7 @@
   {/if}
 
   {#snippet footer()}
-    <button class="btn" use:safeFirst onclick={() => finish(null)}>{t(ask.key ? 'hostkey.keep' : 'dlg.cancel')}</button>
+    <button class="btn" onclick={() => finish(null)}>{t(ask.key ? 'hostkey.keep' : 'dlg.cancel')}</button>
     {#if ask.alt}<button class="btn" onclick={() => finish('alt')}>{ask.alt}</button>{/if}
     <button class="btn" class:primary={!ask.danger} class:danger={ask.danger} onclick={() => finish(value)}>
       {ask.okLabel ?? (ask.danger ? t('menu.delete') : t('ok'))}

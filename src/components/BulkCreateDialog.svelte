@@ -5,8 +5,9 @@
   import { DEFAULT_PORTS, DEFAULT_RDP, SESSION_TYPES, type Session, type SessionType } from '../lib/types';
   import Modal from './Modal.svelte';
   import * as api from '../lib/api';
+  import { portOk } from '../lib/forward';
 
-  let { folder: initFolder = '' }: { folder?: string } = $props();
+  let { folder: initFolder }: { folder: string } = $props();
 
   let type = $state<SessionType>('SSH');
   // svelte-ignore state_referenced_locally
@@ -48,7 +49,7 @@
     const list = [];
     for (let n = from, i = 0; n <= to; n++, i++) {
       const ip = toIp(n);
-      const no = Number(startNo) + i;
+      const no = startNo + i;
       const name = pattern
         .replaceAll('{ip}', ip)
         .replaceAll('{last}', String(n & 255))
@@ -59,21 +60,14 @@
     return { list, err: '' };
   });
 
-
   function pickType(next: SessionType) {
     if (port === DEFAULT_PORTS[type]) port = DEFAULT_PORTS[next];
     type = next;
   }
 
   async function create() {
-    if (!preview.list.length) {
-      error = preview.err || t('bulk.badStart');
-      return;
-    }
-    // 포트 칸을 비우면 기본 포트를 쓰고, 적은 값은 1~65535 정수여야 한다
-    const blank = port == null || (port as unknown) === '';
-    const p = Number(port);
-    if (!blank && !(Number.isInteger(p) && p >= 1 && p <= 65535)) {
+    // 포트 칸을 비우면(null) 기본 포트를 쓰고, 적은 값은 1~65535 정수여야 한다
+    if (port != null && !portOk(port)) {
       error = t('dlg.badPort');
       return;
     }
@@ -82,25 +76,24 @@
     try {
       // 파일은 한 번만 저장한다 (예전에는 세션마다 sessions.json 전체를 다시 씀)
       const list: Session[] = preview.list.map((x) => ({
-          id: '',
-          name: x.name,
-          session_type: type,
-          host: x.host,
-          port: Number(port) || DEFAULT_PORTS[type],
-          username: username.trim(),
-          password,
-          folder,
-          order: 0,
-          rdp: { ...DEFAULT_RDP },
-          tmux: type === 'SSH' && tmux,
-        }));
+        id: '',
+        name: x.name,
+        session_type: type,
+        host: x.host,
+        port: port || DEFAULT_PORTS[type],
+        username: username.trim(),
+        password,
+        folder,
+        order: 0,
+        rdp: { ...DEFAULT_RDP },
+        tmux: type === 'SSH' && tmux,
+      }));
       await api.saveSessions(list);
       await app.reloadSessions();
       app.toast(t('bulk.done', { n: preview.list.length }), 'success');
       app.bulkOpen = null;
     } catch (e) {
       error = String(e);
-      await app.reloadSessions();
     } finally {
       busy = false;
     }
@@ -109,15 +102,15 @@
 
 <Modal title={t('bulk.title')} width={560} onclose={() => (app.bulkOpen = null)}>
   <div class="form">
-    <div class="types" role="radiogroup">
+    <div class="seg" role="radiogroup">
       {#each BULK_TYPES as tp}
-        <button class="type" class:on={type === tp} role="radio" aria-checked={type === tp} onclick={() => pickType(tp)}>{tp}</button>
+        <button class:on={type === tp} role="radio" aria-checked={type === tp} onclick={() => pickType(tp)}>{tp}</button>
       {/each}
     </div>
     <div class="row">
       <label class="grow"><span>{t('bulk.start')}</span><input bind:value={startIp} placeholder="10.0.0.11" spellcheck="false" /></label>
       <label class="grow"><span>{t('bulk.end')}</span><input bind:value={endIp} placeholder="10.0.0.18" spellcheck="false" /></label>
-      <label class="port"><span>{t('dlg.port')}</span><input type="number" bind:value={port} min="1" max="65535" /></label>
+      <label class="port"><span>{t('dlg.port')}</span><input type="number" bind:value={port} min="1" max="65535" oninput={() => (error = '')} /></label>
     </div>
     <div class="row">
       <label class="grow">
@@ -135,12 +128,11 @@
       <label class="grow">
         <span>{t('dlg.folder')}</span>
         <select bind:value={folder}>
-          <option value="">{t('sb.root')}</option>
           {#each app.folderOptions as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
         </select>
       </label>
       {#if type === 'SSH'}
-        <label class="check"><input type="checkbox" bind:checked={tmux} /><span>tmux</span></label>
+        <label class="tmux"><input type="checkbox" bind:checked={tmux} /><span>tmux</span></label>
       {/if}
     </div>
 
@@ -174,39 +166,19 @@
     flex-direction: column;
     gap: 10px;
   }
-  .types {
+  .seg {
     display: grid;
     grid-template-columns: repeat(5, 1fr);
     gap: 6px;
   }
-  .type {
-    padding: 7px 0;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    color: var(--text-dim);
-  }
-  .type:focus-visible {
+  .seg button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
-  }
-  .type.on {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--text-strong);
   }
   .row {
     display: flex;
     gap: 10px;
     align-items: flex-end;
-  }
-  label {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-  label > span {
-    font-size: 12px;
-    color: var(--text-dim);
   }
   .grow {
     flex: 1;
@@ -215,15 +187,13 @@
   .port {
     width: 90px;
   }
-  .check {
+  .tmux {
     flex-direction: row;
     align-items: center;
     gap: 6px;
     padding-bottom: 8px;
   }
   small {
-    color: var(--text-mute);
-    font-size: 11.5px;
     margin-top: -4px;
   }
   .preview {

@@ -62,7 +62,7 @@
   function onWindowDown(e: MouseEvent) {
     // 목록 여는 버튼은 버튼의 클릭이 열고 닫기를 맡는다 (여기서 닫으면 클릭이 다시 연다)
     if ((e.target as Element | null)?.closest?.('[data-tablist-toggle]')) return;
-    if (el && !el.contains(e.target as Node)) onclose();
+    if (!el.contains(e.target as Node)) onclose();
   }
 
   function focus(node: HTMLInputElement) {
@@ -70,18 +70,16 @@
   }
   // 닫히면 보는 화면으로 돌려준다
   $effect(() => () => void setTimeout(() => app.returnFocus(null), 0));
-
-  // 화면 오른쪽 밖으로 나가지 않게
-  const left = $derived(Math.max(8, Math.min(x, window.innerWidth - 380)));
 </script>
 
 <svelte:window onmousedowncapture={onWindowDown} onblur={onclose} />
 
-<!-- 입력칸 밖을 눌러도 포커스가 입력칸에 남게 한다 (빠지면 Esc·Enter가 뒤의 터미널로 간다) -->
+<!-- 입력칸 밖을 눌러도 포커스가 입력칸에 남게 한다 (빠지면 Esc·Enter가 뒤의 터미널로 간다).
+     left: 화면 오른쪽 밖으로 나가지 않게 (연 채로 창을 줄여도) -->
 <div
   class="tablist"
   bind:this={el}
-  style:left="{left}px"
+  style:left="max(8px, min({x}px, 100vw - 380px))"
   style:top="{y}px"
   role="dialog"
   aria-label={t('tabs.all')}

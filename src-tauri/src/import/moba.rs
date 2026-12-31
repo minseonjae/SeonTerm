@@ -8,14 +8,14 @@
 //!
 //! 비밀번호는 다른 구역([Passwords], [Credentials])에 암호화되어 있고 읽지 않는다. [Credentials]에서는 사용자 이름만 꺼낸다.
 
-use super::found::{clean, jump_text, safe_host, safe_user, Found};
+use super::found::{clean, is_word, jump_text, safe_host, safe_user, Found, Note};
 use std::collections::HashMap;
 
 /// 종류 번호 (0부터)
 const KINDS: [&str; 15] =
     ["SSH", "Telnet", "Rsh", "XDMCP", "RDP", "VNC", "FTP", "SFTP", "Serial", "File", "Shell", "Browser", "Mosh", "S3", "WSL"];
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Parsed {
     pub items: Vec<Found>,
     /// [Bookmarks] 구역이나 세션 줄이 하나라도 있었는가. 없으면 MobaXterm 파일이 아니다
@@ -87,17 +87,16 @@ fn port_of(raw: &str, default: u16) -> (u16, Option<String>) {
 
 /// 저장된 로그인의 이름이 그대로 계정 이름으로 쓸 만한가 (root, ec2-user, CORP\hong)
 fn like_account(s: &str) -> bool {
-    let word = |v: &str| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     let user = match s.split_once('\\') {
-        Some((domain, user)) if word(domain) => user,
+        Some((domain, user)) if is_word(domain) => user,
         Some(_) => return false,
         None => s,
     };
-    word(user) && user.len() <= 64 && user.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+    is_word(user) && user.len() <= 64 && user.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
 }
 
 /// 사용자 칸 → 사용자 이름. "[이름]"은 MobaXterm에 저장된 로그인을 가리키고, 24.2부터는 "svc_[이름]"처럼 섞어 쓸 수도 있다
-fn user_of(raw: &str, env: &Env) -> (String, Option<(&'static str, String)>) {
+fn user_of(raw: &str, env: &Env) -> (String, Option<Note>) {
     if raw.eq_ignore_ascii_case("<default>") {
         return (env.default_user.clone(), None);
     }
@@ -129,7 +128,7 @@ fn bracket(s: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// SSH 게이트웨이 → ("user@host:port,…", 알릴 것). 설정이 없으면 빈 글, 옮길 수 없으면 Err(그 값)
-fn gateways(f: &[&str], at: [usize; 4], env: &Env) -> Result<(String, Vec<(&'static str, String)>), String> {
+fn gateways(f: &[&str], at: [usize; 4], env: &Env) -> Result<(String, Vec<Note>), String> {
     // 여러 단계면 주소·포트·사용자·키가 저마다 __PIPE__로 이어진 목록이다
     let list = |i: usize| -> Vec<String> { f.get(i).unwrap_or(&"").split("__PIPE__").map(|s| unescape(s).trim().to_string()).collect() };
     let [hosts, ports, users, keys] = at.map(list);
@@ -164,11 +163,10 @@ fn gateways(f: &[&str], at: [usize; 4], env: &Env) -> Result<(String, Vec<(&'sta
     Ok((hops.join(","), notes))
 }
 
-fn session(name: &str, value: Option<&str>, folder: &[String], line: usize, env: &Env) -> Found {
-    let mut it = Found { line, name: clean(&unescape(name)), folder: folder.to_vec(), ..Default::default() };
+fn session(name: &str, value: Option<&str>, folder: &[String], env: &Env) -> Found {
+    let mut it = Found { name: clean(&unescape(name)), folder: folder.to_vec(), ..Default::default() };
     // 가져올 수 없는 것: 이름과 주소만 남기고 까닭을 적는다
     let stop = |it: Found, why: &'static str, v: String| Found {
-        line: it.line,
         name: if it.name.is_empty() { it.host.clone() } else { it.name },
         kind: it.kind,
         folder: it.folder,
@@ -185,15 +183,16 @@ fn session(name: &str, value: Option<&str>, folder: &[String], line: usize, env:
     let get = |i: usize| unescape(f.get(i).unwrap_or(&"")).trim().to_string();
     let on = |i: usize| matches!(get(i).as_str(), "-1" | "1");
     let num = f[0].trim();
-    it.kind = num.parse::<usize>().ok().and_then(|n| KINDS.get(n)).map_or_else(|| format!("#{num}"), |k| k.to_string());
+    let kind = num.parse::<usize>().ok().and_then(|n| KINDS.get(n)).copied().unwrap_or_default();
+    it.kind = if kind.is_empty() { format!("#{num}") } else { kind.to_string() };
 
     // 종류마다 다른 자리. 사용자는 3 (VNC는 12), 게이트웨이는 [주소, 포트, 사용자, 키]
-    let (kind, default_port, gateway, proxy): (&'static str, u16, Option<[usize; 4]>, Option<usize>) = match it.kind.as_str() {
-        "SSH" => ("SSH", 22, Some([8, 9, 10, 15]), Some(19)),
-        "SFTP" => ("SFTP", 22, None, Some(10)),
-        "FTP" => ("FTP", 21, None, Some(9)),
-        "RDP" => ("RDP", 3389, Some([13, 14, 15, 18]), None),
-        "VNC" => ("VNC", 5900, Some([5, 6, 7, 8]), Some(13)),
+    let (mut default_port, gateway, proxy) = match kind {
+        "SSH" => (22, Some([8, 9, 10, 15]), Some(19)),
+        "SFTP" => (22, None, Some(10)),
+        "FTP" => (21, None, Some(9)),
+        "RDP" => (3389, Some([13, 14, 15, 18]), None),
+        "VNC" => (5900, Some([5, 6, 7, 8]), Some(13)),
         "S3" => {
             // MobaXterm의 S3 창에는 Access Key ID 칸 하나뿐이다
             let id = get(1);
@@ -230,7 +229,6 @@ fn session(name: &str, value: Option<&str>, folder: &[String], line: usize, env:
     }
     it.notes.extend(note);
 
-    let mut default_port = default_port;
     if kind == "FTP" {
         // FTPS(6)와 암묵적(14) 칸의 자리는 MobaXterm 창의 항목 순서로 짐작한 것이다.
         // 그래서 두 칸이 함께 켜졌거나 포트가 990일 때만 암묵적으로 본다
@@ -257,11 +255,10 @@ fn session(name: &str, value: Option<&str>, folder: &[String], line: usize, env:
             // 게이트웨이를 빼고 바로 접속하면 같은 사설 주소의 다른 서버로 갈 수 있다. 그래서 빼고 가져오지 않는다
             Err(v) => return stop(it, if kind == "SSH" { "jump_bad" } else { "gateway" }, v),
             Ok((jump, _)) if kind != "SSH" && !jump.is_empty() => return stop(it, "gateway", jump),
-            Ok((jump, notes)) if kind == "SSH" => {
+            Ok((jump, notes)) => {
                 it.jump_host = jump;
                 it.notes.extend(notes);
             }
-            Ok(_) => {}
         }
     }
     if kind == "RDP" {
@@ -295,9 +292,11 @@ fn session(name: &str, value: Option<&str>, folder: &[String], line: usize, env:
     it
 }
 
-/// 이름과 값을 나눈다: 이름에 "="가 그대로 들어 있어도 되게, 뒤에 "#"이 "="보다 먼저 오는 첫 "="를 찾는다
+/// 이름과 값을 나눈다: 이름에 "="가 그대로 들어 있어도 되게, 첫 "=" 뒤에 처음 나오는 "#"의 바로 앞 "="에서 나눈다
 fn split_line(line: &str) -> Option<(&str, &str)> {
-    line.match_indices('=').map(|(i, _)| (&line[..i], &line[i + 1..])).find(|(_, v)| v.find('#').is_some_and(|h| !v[..h].contains('=')))
+    let first = line.find('=')?;
+    let hash = first + line[first..].find('#')?;
+    line[..hash].rsplit_once('=').map(|(name, _)| (name, &line[name.len() + 1..]))
 }
 
 /// "#숫자#숫자%…"가 들어 있는가 (다른 형식의 파일을 MobaXterm으로 잘못 보지 않게)
@@ -315,27 +314,24 @@ pub fn parse(text: &str) -> Parsed {
     let mut env = Env::default();
     // 구역 이름이 없는 앞부분도 세션으로 본다: .moba 파일은 구역 없이 세션 한 줄뿐이다
     let mut section = String::new();
-    let mut blocks: Vec<(String, Vec<(&str, Option<&str>, usize)>)> = vec![Default::default()];
-    let is_books = |s: &str| {
-        let s = s.to_ascii_lowercase();
-        s.is_empty() || s == "bookmarks" || s.strip_prefix("bookmarks_").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
+    let mut blocks = vec![("", Vec::new())];
+    let is_books = |s: &str| s.is_empty() || s == "bookmarks" || s.strip_prefix("bookmarks_").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    for (i, line) in lines(text).enumerate() {
+    for line in text.split(['\n', '\r']) {
         let line = line.trim();
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
         let cut = line.split_once('=');
         // "="가 있으면 구역이 아니라 세션이다 (이름이 [운영]으로 시작하고 줄이 ]로 끝날 수 있다)
-        if line.len() > 1 && line.starts_with('[') && line.ends_with(']') && cut.is_none() {
-            section = line[1..line.len() - 1].trim().to_string();
+        if let (None, Some(name)) = (cut, line.strip_prefix('[').and_then(|x| x.strip_suffix(']'))) {
+            section = name.trim().to_ascii_lowercase();
             blocks.push(Default::default());
             out.recognized |= is_books(&section);
             continue;
         }
         let key = cut.map_or(line, |(k, _)| k.trim());
-        match section.to_ascii_lowercase().as_str() {
+        match section.as_str() {
             "passwords" => out.secrets += usize::from(!key.is_empty() && cut.is_some()),
             "credentials" => {
                 if let Some((_, v)) = cut.filter(|_| !key.is_empty()) {
@@ -355,14 +351,14 @@ pub fn parse(text: &str) -> Parsed {
             s if is_books(s) => {
                 let block = blocks.last_mut().unwrap();
                 match cut {
-                    Some((_, v)) if key.eq_ignore_ascii_case("SubRep") => block.0 = v.trim().to_string(),
+                    Some((_, v)) if key.eq_ignore_ascii_case("SubRep") => block.0 = v.trim(),
                     Some(_) if key.eq_ignore_ascii_case("ImgNum") => {}
                     _ => match split_line(line) {
                         Some((name, v)) => {
                             out.recognized |= looks_like_session(v);
-                            block.1.push((name, Some(v), i + 1));
+                            block.1.push((name, Some(v)));
                         }
-                        None if !s.is_empty() => block.1.push((key, None, i + 1)),
+                        None if !s.is_empty() => block.1.push((key, None)),
                         None => {}
                     },
                 }
@@ -373,17 +369,12 @@ pub fn parse(text: &str) -> Parsed {
     // 사용자 이름을 알려 주는 구역이 뒤에 올 수 있으므로 다 읽은 뒤에 풀어 낸다
     for (sub, rows) in &blocks {
         let folder: Vec<String> = sub.split('\\').map(|p| clean(&unescape(p))).filter(|p| !p.is_empty()).collect();
-        out.items.extend(rows.iter().map(|(n, v, l)| session(n, *v, &folder, *l, &env)));
+        out.items.extend(rows.iter().map(|(n, v)| session(n, *v, &folder, &env)));
     }
     out
 }
 
-/// \r\n, \n, \r 어느 것으로든 나눈다
-fn lines(text: &str) -> impl Iterator<Item = &str> {
-    text.split('\n').flat_map(|l| l.strip_suffix('\r').unwrap_or(l).split('\r'))
-}
-
-/// 이 PC의 폴더들. Mac에서는 home만 쓴다
+/// 이 PC의 폴더들. Windows에서만 쓴다
 pub struct Places {
     pub home: String,
     pub documents: String,
@@ -417,7 +408,7 @@ pub fn key_file(raw: &str, here: &Places, windows: bool) -> String {
     if windows {
         return path;
     }
-    let lower = path.to_lowercase();
+    let lower = path.to_ascii_lowercase(); // 길이가 그대로여야 아래에서 path를 자를 수 있다
     let in_ssh = |p: &str| p.strip_prefix(r"\.ssh\").is_some_and(|f| !f.is_empty() && !f.contains(['\\', '/']));
     let tail = lower.strip_prefix("%userprofile%").or_else(|| lower.strip_prefix(r"c:\users\").and_then(|p| p.find('\\').map(|i| &p[i..])));
     match tail.filter(|t| in_ssh(t)) {

@@ -15,13 +15,14 @@
   let pressEnter = $state(false);
   let error = $state('');
 
-  const count = $derived(terms.filter((x) => checked[x.id]).length);
+  const picked = $derived(terms.filter((x) => checked[x.id]).map((x) => x.id));
   const lines = $derived(text ? text.split(/\r?\n/).length : 0);
 
   onMount(async () => {
     if (!terms.length) return; // 보낼 터미널이 없으면 클립보드도 읽지 않는다
     try {
-      text = (await api.clipboardRead()) ?? '';
+      const clip = await api.clipboardRead();
+      text ||= clip; // 기다리는 사이 친 글을 덮지 않는다
     } catch {
       /* 클립보드 읽기 불가 → 직접 입력 */
     }
@@ -36,15 +37,14 @@
       error = t('mp.empty');
       return;
     }
-    const ids = terms.filter((x) => checked[x.id]).map((x) => x.id);
-    if (!ids.length) {
+    if (!picked.length) {
       error = t('mp.noTarget');
       return;
     }
     let body = text.replace(/\r?\n$/, '');
     if (pressEnter) body += '\n';
-    app.pasteTo(ids, body);
-    app.toast(t('mp.sent', { n: ids.length }), 'success');
+    app.pasteTo(picked, body);
+    app.toast(t('mp.sent', { n: picked.length }), 'success');
     app.multiPasteOpen = false;
   }
 
@@ -58,7 +58,7 @@
   }
 </script>
 
-<Modal title={t('mp.title')} width={560} onclose={() => (app.multiPasteOpen = false)}>
+<Modal title={t('tb.multiPaste')} width={560} onclose={() => (app.multiPasteOpen = false)}>
   {#if terms.length === 0}
     <p class="hint">{t('mp.noTerminals')}</p>
   {:else}
@@ -72,7 +72,7 @@
     </label>
     <div class="targets">
       <div class="thead">
-        <span>{t('mp.targets')} ({count}/{terms.length})</span>
+        <span>{t('mp.targets')} ({picked.length}/{terms.length})</span>
         <button class="link" onclick={() => setAll(true)}>{t('mp.all')}</button>
         <button class="link" onclick={() => setAll(false)}>{t('mp.none')}</button>
       </div>
@@ -93,7 +93,7 @@
   {#snippet footer()}
     <button class="btn" onclick={() => (app.multiPasteOpen = false)}>{t('dlg.cancel')}</button>
     {#if terms.length}
-      <button class="btn primary" onclick={send}><i class="ti ti-clipboard-list"></i>{t('mp.send', { n: count })}</button>
+      <button class="btn primary" onclick={send}><i class="ti ti-clipboard-list"></i>{t('mp.send', { n: picked.length })}</button>
     {/if}
   {/snippet}
 </Modal>

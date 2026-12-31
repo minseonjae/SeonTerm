@@ -6,7 +6,7 @@
   import { t } from '../lib/i18n';
   import { app, type DialogState } from '../lib/state.svelte';
   import { AI_TOOLS, baseName } from '../lib/types';
-  import Modal from './Modal.svelte';
+  import Modal, { enterRuns } from './Modal.svelte';
 
   let { dlg }: { dlg: DialogState } = $props();
 
@@ -82,17 +82,6 @@
       saving = false;
     }
   }
-
-  // Enter는 저장만 한다 (Modal의 기본 Enter(주 버튼 = 저장 후 켜기)보다 먼저 처리)
-  function onKeydown(e: KeyboardEvent) {
-    if (e.key !== 'Enter' || e.isComposing || e.defaultPrevented || (e.target as HTMLElement).closest('button')) return;
-    e.preventDefault();
-    if (!e.repeat) submit(false);
-  }
-
-  function focusFirst(el: HTMLInputElement) {
-    setTimeout(() => el.focus(), 30);
-  }
 </script>
 
 <Modal
@@ -102,11 +91,12 @@
   width={480}
   onclose={() => (app.dialog = null)}
 >
-  <div class="form" role="presentation" onkeydown={onKeydown}>
+  <!-- Enter는 저장만 (주 버튼은 저장 후 켜기) -->
+  <div class="form" role="presentation" onkeydown={enterRuns(() => submit(false))}>
     <label>
       <span>{t('ai.dir')}</span>
       <div class="inline">
-        <input bind:value={dir} use:focusFirst placeholder={t('ai.dirHint')} spellcheck="false" class:invalid={!!error} oninput={() => (error = '')} />
+        <input bind:value={dir} placeholder={t('ai.dirHint')} spellcheck="false" class:invalid={!!error} oninput={() => (error = '')} />
         <button class="btn" type="button" onclick={browse}><i class="ti ti-folder-search"></i>{t('set.browse')}</button>
       </div>
     </label>
@@ -133,7 +123,6 @@
       <label>
         <span>{t('ai.listFolder')}</span>
         <select bind:value={folder}>
-          <option value="">{t('sb.root')}</option>
           {#each app.folderOptions as f (f.id)}
             <option value={f.id}>{f.label}</option>
           {/each}
@@ -156,25 +145,6 @@
     flex-direction: column;
     gap: 12px;
   }
-  label,
-  .group {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-  label > span,
-  .group > span {
-    font-size: 12px;
-    color: var(--text-dim);
-  }
-  .inline {
-    display: flex;
-    gap: 6px;
-  }
-  .inline input {
-    flex: 1;
-    min-width: 0;
-  }
   .inline .btn {
     height: auto;
   }
@@ -183,39 +153,13 @@
     grid-template-columns: 1fr 1fr;
     gap: 6px;
   }
-  .seg button {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 7px 0;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    color: var(--text-dim);
-  }
-  .seg button.on {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--text-strong);
-  }
   .seg button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
   }
-  .check {
-    flex-direction: row;
-    align-items: center;
-    gap: 8px;
-  }
-  .check span {
-    color: var(--text);
-    font-size: 13px;
-  }
   small {
     margin-top: -6px;
     padding-left: 23px;
-    color: var(--text-mute);
-    font-size: 11.5px;
   }
   .row {
     display: grid;
@@ -226,9 +170,6 @@
   .row select {
     min-width: 0;
     width: 100%;
-  }
-  .invalid {
-    border-color: var(--danger) !important;
   }
   .error {
     margin: 0;

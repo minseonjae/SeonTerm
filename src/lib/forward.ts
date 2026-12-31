@@ -42,14 +42,14 @@ export function validForwards(list: PortForward[] | undefined): { valid: PortFor
   const valid: PortForward[] = [];
   let skipped = 0;
   for (const raw of list ?? []) {
-    const f: PortForward = { ...raw, bind: cleanHost(raw.bind ?? ''), dest_host: cleanHost(raw.dest_host ?? '') };
+    const f: PortForward = { ...raw, bind: cleanHost(raw.bind), dest_host: cleanHost(raw.dest_host) };
     if (checkForward(f)) skipped++;
     else valid.push(f);
   }
   return { valid, skipped };
 }
 
-const portOk = (p: number) => Number.isInteger(p) && p >= 1 && p <= 65535;
+export const portOk = (p: number) => Number.isInteger(p) && p >= 1 && p <= 65535;
 
 /** 포워딩 하나를 검사한다 (값은 cleanHost로 다듬은 뒤 넘긴다). 문제 없으면 null */
 export function checkForward(f: PortForward): ForwardError | null {

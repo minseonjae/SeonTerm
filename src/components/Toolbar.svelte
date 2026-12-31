@@ -65,6 +65,13 @@
     );
   }
 
+  function dropSplitTabs(e: MouseEvent) {
+    e.preventDefault();
+    if (!app.tabs.length) return;
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    openSplitTabsMenu(r.left, r.bottom + 4);
+  }
+
   /** 오른쪽 클릭: 분할 화면에 보일 탭 고르기. 고를 때마다 메뉴를 다시 열어 여러 개를 이어서 고를 수 있다 */
   function openSplitTabsMenu(x: number, y: number) {
     const hidden = app.splitHidden;
@@ -72,14 +79,13 @@
       x,
       y,
       items: [
-        ...app.splitPool.map((tab) => ({
-          label: tabName(tab),
+        ...app.splitPool.map((tab) => {
+          const rest = hidden.filter((id) => id !== tab.id);
           // 뺀 탭이라도 지금 화면에 있으면 체크로 보인다 (보고 있는 탭 등)
-          icon: hidden.includes(tab.id) && !app.visibleIds.includes(tab.id) ? 'ti-square' : 'ti-square-check',
-          action: () => {
-            if (hidden.includes(tab.id) && !app.visibleIds.includes(tab.id)) {
-              app.splitHidden = hidden.filter((id) => id !== tab.id);
-            } else {
+          const off = hidden.includes(tab.id) && !app.visibleIds.includes(tab.id);
+          const action = () => {
+            if (off) app.splitHidden = rest;
+            else {
               // 보고 있는 탭을 빼면 남은 탭 중 첫 번째로 옮겨 간다 (남는 탭이 없으면 뺄 수 없음)
               const next = app.splitPool.find((o) => o.id !== tab.id && !hidden.includes(o.id));
               if (!next) {
@@ -87,14 +93,15 @@
                 openSplitTabsMenu(x, y);
                 return;
               }
-              app.splitHidden = [...hidden.filter((id) => id !== tab.id), tab.id];
+              app.splitHidden = [...rest, tab.id];
               if (app.activeId === tab.id) app.activeId = next.id;
             }
             // 단일 화면이었다면 고른 탭이 보이게 격자로 나눈다
             if (app.layout === 'single') app.layout = 'grid';
             openSplitTabsMenu(x, y);
-          },
-        })),
+          };
+          return { label: tabName(tab), icon: off ? 'ti-square' : 'ti-square-check', action };
+        }),
         { divider: true },
         { label: t('split.showAll'), icon: 'ti-eye', action: () => (app.splitHidden = []) },
       ],
@@ -109,8 +116,8 @@
 </script>
 
 <!-- 눌러서 드롭다운을 여는 단추 -->
-{#snippet drop(key: string, icon: string, label: string, title: string, onclick: (e: MouseEvent) => void)}
-  <button class="tool drop" class:open={app.menu?.key === key} {title} aria-haspopup="menu" aria-expanded={app.menu?.key === key} data-drop={key} onmousedown={keepFocus} {onclick}>
+{#snippet drop(key: string, icon: string, label: string, title: string, onclick: (e: MouseEvent) => void, on = false, oncontextmenu?: (e: MouseEvent) => void)}
+  <button class="tool drop" class:on class:open={app.menu?.key === key} {title} aria-haspopup="menu" aria-expanded={app.menu?.key === key} data-drop={key} onmousedown={keepFocus} {onclick} {oncontextmenu}>
     <span class="face"><i class="ti {icon}"></i><span>{label}</span></span>
     <i class="ti ti-chevron-down"></i>
   </button>
@@ -161,26 +168,7 @@
     {@render drop(g.id, `${g.icon} kc-${g.tone}`, t(`tb.${g.id}`), t('tb.quickTip', { type: g.types.join(' · ') }), (e) => dropGroup(e, g))}
   {/each}
   <div class="sep"></div>
-  <button
-    class="tool drop"
-    class:on={app.effectiveLayout !== 'single'}
-    class:open={app.menu?.key === 'split'}
-    title={t('tb.splitTip')}
-    aria-haspopup="menu"
-    aria-expanded={app.menu?.key === 'split'}
-    data-drop="split"
-    onmousedown={keepFocus}
-    onclick={dropSplit}
-    oncontextmenu={(e) => {
-      e.preventDefault();
-      if (!app.tabs.length) return;
-      const r = e.currentTarget.getBoundingClientRect();
-      openSplitTabsMenu(r.left, r.bottom + 4);
-    }}
-  >
-    <span class="face"><i class="ti {layoutIcon}"></i><span>{t('tb.split')}</span></span>
-    <i class="ti ti-chevron-down"></i>
-  </button>
+  {@render drop('split', layoutIcon, t('tb.split'), t('tb.splitTip'), dropSplit, app.effectiveLayout !== 'single', dropSplitTabs)}
   <button class="tool" class:on={app.broadcast} title={t('tb.multiTip')} onclick={() => app.toggleBroadcast()}>
     <i class="ti ti-broadcast"></i><span>{t('tb.multi')}</span>
   </button>

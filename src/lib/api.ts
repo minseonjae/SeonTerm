@@ -9,13 +9,12 @@ export const getSessions = () => invoke<Session[]>('get_sessions');
 export const saveSession = (session: Session) => invoke<Session>('save_session', { session });
 /** 여러 세션을 한 번에 저장 (파일은 한 번만 씀) */
 export const saveSessions = (sessions: Session[]) => invoke<void>('save_sessions', { sessions });
-export const deleteSession = (id: string) => invoke<boolean>('delete_session', { id });
 export const deleteSessions = (ids: string[]) => invoke<void>('delete_sessions', { ids });
 /** sessions.json을 다 읽지 못했을 때의 안내 (한 번만) */
 export const takeLoadWarning = () => invoke<string | null>('take_load_warning');
 export const getFolders = () => invoke<Folder[]>('get_folders');
-export const saveFolder = (folder: Folder) => invoke<Folder>('save_folder', { folder });
-export const deleteFolder = (id: string) => invoke<boolean>('delete_folder', { id });
+export const saveFolders = (folders: Folder[]) => invoke<void>('save_folders', { folders });
+export const deleteFolder = (id: string) => invoke<void>('delete_folder', { id });
 export const getSettings = () => invoke<AppSettings>('get_settings');
 export const saveSettings = (settings: AppSettings) => invoke<void>('save_settings', { settings });
 
@@ -50,6 +49,22 @@ export function parseHostKeyError(e: unknown): { changed: boolean; host: string;
 /** 사용자가 승인한 서버 키를 ~/.ssh/known_hosts에 등록 */
 export const trustHostKey = (host: string, port: number, fingerprint: string) =>
   invoke<void>('trust_host_key', { host, port, fingerprint });
+
+/** 처음 보는 / 바뀐 서버 인증서 (FTPS, RDP) */
+export interface CertAsk {
+  kind: 'ftp' | 'rdp';
+  changed: boolean;
+  host: string;
+  port: number;
+  fp: string;
+}
+/** 서버 인증서 확인 오류: "FTPCERT_UNKNOWN|host|port|fingerprint" / "RDPCERT_CHANGED|..." */
+export function parseCertError(e: unknown): CertAsk | null {
+  const m = String(e).match(/(FTP|RDP)CERT_(UNKNOWN|CHANGED)\|([^|]+)\|(\d+)\|([0-9A-F:]+)/);
+  return m ? { kind: m[1] === 'FTP' ? 'ftp' : 'rdp', changed: m[2] === 'CHANGED', host: m[3], port: Number(m[4]), fp: m[5] } : null;
+}
+/** 사용자가 승인한 서버 인증서 지문을 저장 (trust_ftp_cert, trust_rdp_cert. Rust가 받은 지문과 같을 때만) */
+export const trustCert = (c: CertAsk) => invoke<void>(`trust_${c.kind}_cert`, { host: c.host, port: c.port, fingerprint: c.fp });
 
 /** 저장돼 있던 서버 키 (known_hosts의 한 줄) */
 export interface SavedKey {
@@ -99,7 +114,6 @@ export function spawnPty(
     cols: number;
     host?: string;
     username?: string;
-    port?: number;
     /** AI 세션의 프로젝트 폴더 (없으면 홈 폴더) */
     cwd?: string;
   },
@@ -110,9 +124,9 @@ export function spawnPty(
   return invoke<void>('spawn_pty', { ...opts, output });
 }
 
-const encoder = new TextEncoder();
+/** 글자 그대로 보낸다: 바이트로 바꾸면 JSON 숫자 목록이 되어 큰 붙여넣기에서 화면이 멎는다. 짝이 없는 서로게이트는 Rust가 받지 못하므로 대체 문자로 바꾼다 */
 export const writePty = (sessionId: string, data: string) =>
-  invoke<void>('write_pty', { sessionId, data: Array.from(encoder.encode(data)) });
+  invoke<void>('write_pty', { sessionId, data: data.replace(/[\ud800-\udfff]/gu, '\ufffd') });
 export const resizePty = (sessionId: string, rows: number, cols: number) =>
   invoke<void>('resize_pty', { sessionId, rows, cols });
 export const closePty = (sessionId: string) => invoke<void>('close_pty', { sessionId });
@@ -126,8 +140,8 @@ export const onPtyExit = (sessionId: string, cb: () => void): Promise<UnlistenFn
 /** 반환값: 시작 폴더(원격 홈 디렉터리) */
 export const connectSftp = (sessionId: string, opts: ConnectOpts) => invoke<string>('connect_sftp', { sessionId, opts });
 
-// ── FTP (파일 작업은 위의 sftp* 명령을 그대로 쓴다. Rust가 세션 종류에 따라 나눠 처리) ──
-/** Rust ftp_client::FtpConnectOpts */
+// ── FTP (파일 작업은 아래의 sftp* 명령을 그대로 쓴다. Rust가 세션 종류에 따라 나눠 처리) ──
+/** Rust ftp::FtpConnectOpts */
 export interface FtpConnectOpts {
   host: string;
   port: number;
@@ -144,18 +158,10 @@ export function ftpConnectOpts(s: Session, username: string, password: string): 
 }
 /** 반환값: 시작 폴더 (서버의 현재 폴더) */
 export const connectFtp = (sessionId: string, opts: FtpConnectOpts) => invoke<string>('connect_ftp', { sessionId, opts });
-/** 사용자가 승인한 FTPS 서버 인증서 지문을 저장 (Rust가 받은 지문과 같을 때만) */
-export const trustFtpCert = (host: string, port: number, fingerprint: string) =>
-  invoke<void>('trust_ftp_cert', { host, port, fingerprint });
-/** FTPS 인증서 확인 오류: "FTPCERT_UNKNOWN|host|port|fingerprint" / "FTPCERT_CHANGED|..." */
-export function parseFtpCertError(e: unknown): { changed: boolean; host: string; port: number; fp: string } | null {
-  const m = String(e).match(/FTPCERT_(UNKNOWN|CHANGED)\|([^|]+)\|(\d+)\|([0-9A-Fa-f:]+)/);
-  return m ? { changed: m[1] === 'CHANGED', host: m[2], port: Number(m[3]), fp: m[4] } : null;
-}
 /** 서버가 SITE CHMOD를 지원하지 않음 */
 export const isFtpNoChmod = (e: unknown) => String(e).includes('FTP_NO_CHMOD');
 
-// ── S3 (파일 작업은 위의 sftp* 명령을 그대로 쓴다. Rust가 세션 종류에 따라 나눠 처리) ──
+// ── S3 (파일 작업은 아래의 sftp* 명령을 그대로 쓴다. Rust가 세션 종류에 따라 나눠 처리) ──
 /** Rust S3ConnectOpts */
 export interface S3ConnectOpts {
   access_key: string;
@@ -182,11 +188,8 @@ export function s3ConnectOpts(s: Session, accessKey: string, secretKey: string):
 }
 /** 반환값: 시작 경로 ("/" = 버킷 목록, "/버킷/") */
 export const connectS3 = (sessionId: string, opts: S3ConnectOpts) => invoke<string>('connect_s3', { sessionId, opts });
-/** S3에는 권한(chmod) 개념이 없음 */
-export const isS3NoChmod = (e: unknown) => String(e).includes('S3_NO_CHMOD');
 
 export interface SftpProgress {
-  session_id: string;
   transfer_id: string;
   /** 지금 전송 중인 파일 */
   name: string;
@@ -195,12 +198,10 @@ export interface SftpProgress {
   total: number;
   files_done: number;
   files_total: number;
-  upload: boolean;
 }
 export interface TransferResult {
   files: number;
-  bytes: number;
-  /** 읽을 수 없어서 건너뛴 항목 수 */
+  /** 옮길 수 없어서 건너뛴 항목 수 */
   skipped: number;
 }
 /** 같은 이름이 있어서 전송하지 않음: "SFTP_EXISTS|개수|이름들" */
@@ -218,7 +219,7 @@ export const sftpListDir = (sessionId: string, path: string) =>
 export const sftpDownload = (opts: {
   sessionId: string;
   transferId: string;
-  items: { path: string; is_dir: boolean }[];
+  items: { path: string; is_dir: boolean; size: number }[];
   localDir?: string;
   localFile?: string;
   /** false면 같은 이름이 있을 때 보내지 않고 SFTP_EXISTS 오류 */
@@ -230,7 +231,8 @@ export const sftpUpload = (sessionId: string, transferId: string, localPaths: st
 export const sftpCancel = (transferId: string) => invoke<void>('sftp_cancel', { transferId });
 export const sftpChmod = (sessionId: string, path: string, mode: number) =>
   invoke<void>('sftp_chmod', { sessionId, path, mode });
-export const isCancelled = (e: unknown) => String(e).includes('CANCELLED');
+/** 취소해서 멈춘 것인지. 앞머리만 본다 (다른 오류에는 파일 이름이 들어 있어, 이름에 CANCELLED가 있으면 취소로 보인다) */
+export const isCancelled = (e: unknown) => String(e).startsWith('CANCELLED');
 export const sftpDelete = (sessionId: string, path: string, isDir: boolean) =>
   invoke<void>('sftp_delete', { sessionId, path, isDir });
 export const sftpMkdir = (sessionId: string, path: string) => invoke<void>('sftp_mkdir', { sessionId, path });
@@ -246,10 +248,10 @@ export const localListDir = (path: string) => invoke<LocalEntry[]>('local_list_d
 export const localParent = (path: string) => invoke<string | null>('local_parent', { path });
 /** Windows: 있는 드라이브 목록 ("C:\\" 등), 그 외: ["/"] */
 export const localRoots = () => invoke<string[]>('local_roots');
-/** dir 아래에 새 폴더. 반환값: 만든 폴더의 전체 경로 */
-export const localMkdir = (dir: string, name: string) => invoke<string>('local_mkdir', { dir, name });
-/** 같은 폴더 안에서 이름 바꾸기. 반환값: 새 전체 경로 */
-export const localRename = (path: string, newName: string) => invoke<string>('local_rename', { path, newName });
+/** dir 아래에 새 폴더 */
+export const localMkdir = (dir: string, name: string) => invoke<void>('local_mkdir', { dir, name });
+/** 같은 폴더 안에서 이름 바꾸기 */
+export const localRename = (path: string, newName: string) => invoke<void>('local_rename', { path, newName });
 
 // ── VNC / RDP ─────────────────────────────────────
 /** RDP·VNC 중계용 로컬 WebSocket 접속 정보. 주소는 wsUrl()로 만든다 (토큰이 맞아야 Rust가 받아 줌) */
@@ -333,20 +335,13 @@ export const importAdd = (items: { session: Session; folder: string[] }[], into:
 export const importSessions = (path: string) => invoke<ImportResult>('import_sessions', { path });
 
 // ── 기타 ──────────────────────────────────────────
-/** dir: 설정 창에서 고쳤지만 아직 저장하지 않은 폴더 */
-export const openLogDirectory = (kind: 'ssh' | 'sftp', dir?: string) => invoke<string>('open_log_directory', { kind, dir });
+/** dir: 설정 창에 적힌 폴더 (아직 저장하지 않았어도) */
+export const openLogDirectory = (dir: string) => invoke<void>('open_log_directory', { dir });
 export const openNotices = () => invoke<void>('open_notices');
 /** 링크를 기본 브라우저로 열기 (http·https만) */
 export const openUrl = (url: string) => invoke<void>('open_url', { url });
 /** 이 PC의 시간대를 Rust에 알린다 (로그 파일 이름·SFTP 수정 시각용, 분 단위) */
 export const setUtcOffset = () => invoke<void>('set_utc_offset', { minutes: -new Date().getTimezoneOffset() });
-export const trustRdpCert = (host: string, port: number, fingerprint: string) =>
-  invoke<void>('trust_rdp_cert', { host, port, fingerprint });
-/** RDP 인증서 확인 오류: "RDPCERT_UNKNOWN|host|port|fingerprint" / "RDPCERT_CHANGED|..." */
-export function parseRdpCertError(e: unknown): { changed: boolean; host: string; port: number; fp: string } | null {
-  const m = String(e).match(/RDPCERT_(UNKNOWN|CHANGED)\|([^|]+)\|(\d+)\|([0-9A-F:]+)/);
-  return m ? { changed: m[1] === 'CHANGED', host: m[2], port: Number(m[3]), fp: m[4] } : null;
-}
 
 // ── 클립보드 (웹뷰 권한 창 없이 Rust에서 직접) ──────
 export const clipboardRead = () => invoke<string>('clipboard_read');

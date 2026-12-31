@@ -1,6 +1,6 @@
 //! 어느 앱에서 읽었든 같은 모양으로 화면에 넘기는 후보 하나
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub struct Forward {
     pub kind: char, // L, R, D
     pub bind: String,
@@ -28,10 +28,11 @@ impl Forward {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+/// 화면이 문장으로 바꿀 것: (종류, 덧붙일 값)
+pub type Note = (&'static str, String);
+
+#[derive(Default)]
 pub struct Found {
-    /// 파일의 몇 번째 줄인가 (MobaXterm)
-    pub line: usize,
     /// 화면에 보이는 종류. 앱에 없는 종류도 적는다 ("Telnet")
     pub kind: String,
     /// 앱의 세션 종류 (session.rs의 SessionType). 비어 있으면 SSH
@@ -49,12 +50,10 @@ pub struct Found {
     pub key_path: String,
     pub jump_host: String,
     pub forwards: Vec<Forward>,
-    /// 화면이 문장으로 바꿀 주의 사항: (종류, 덧붙일 값)
-    pub notes: Vec<(&'static str, String)>,
+    /// 주의 사항
+    pub notes: Vec<Note>,
     /// 가져올 수 없는 까닭 (있으면 고를 수 없다)
-    pub blocked: Option<(&'static str, String)>,
-    /// 처음에 골라 둘지
-    pub checked: bool,
+    pub blocked: Option<Note>,
 }
 
 impl Found {
@@ -66,10 +65,13 @@ impl Found {
     pub fn check_key(&mut self, file: &std::path::Path, putty: bool) {
         let path = self.key_path.clone();
         let lower = path.to_lowercase();
-        if !file.is_file() {
+        let there = file.is_file();
+        if !there {
             self.note("key_missing", path.clone());
         }
-        if is_ppk(file) || (!file.is_file() && (putty || lower.ends_with(".ppk"))) {
+        // 없는 파일은 이름으로 짐작한다
+        let ppk = if there { is_ppk(file) } else { putty || lower.ends_with(".ppk") };
+        if ppk {
             self.note("key_ppk", path);
         } else if lower.ends_with(".pub") {
             self.note("key_pub", path);
@@ -78,7 +80,7 @@ impl Found {
 
     /// 이름을 다듬고, 터미널이 거부하는 값인지 본다 (src/lib/forward.ts의 isSafeHost·isSafeUser와 같은 규칙)
     pub fn check(&mut self) {
-        self.name = self.name.replace(|c: char| c.is_control(), " ").trim().to_string();
+        self.name = clean(&self.name);
         if self.name.is_empty() {
             self.name = self.host.clone();
         }
@@ -87,8 +89,6 @@ impl Found {
         } else if !self.username.is_empty() && !safe_user(&self.username) {
             self.note("bad_user", self.username.clone());
         }
-        // GitHub 같은 git 전용 계정은 터미널로 쓸 일이 없다
-        self.checked = self.blocked.is_none() && self.username != "git";
     }
 
     pub fn same_server(&self, o: &Found) -> bool {
@@ -101,7 +101,7 @@ pub fn is_ipv6(v: &str) -> bool {
     addr.matches(':').count() >= 2 && addr.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') && is_word(zone)
 }
 
-fn is_word(v: &str) -> bool {
+pub fn is_word(v: &str) -> bool {
     !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
@@ -162,15 +162,6 @@ pub fn is_ppk(path: &std::path::Path) -> bool {
 /// 한글을 합치는 것(NFC)은 화면이 한다: Windows가 저장한 이름은 이미 합쳐져 있다
 pub fn clean(s: &str) -> String {
     let bad = |c: char| c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    let mut out = String::new();
-    let mut in_bad = false;
-    for c in s.chars() {
-        match bad(c) {
-            false => out.push(c),
-            true if !in_bad => out.push(' '), // 이어진 것은 빈칸 하나로
-            true => {}
-        }
-        in_bad = bad(c);
-    }
-    out.trim().to_string()
+    // 이어진 것은 빈칸 하나로
+    s.split(bad).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ").trim().to_string()
 }

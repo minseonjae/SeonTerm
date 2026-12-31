@@ -8,22 +8,23 @@
 //!     * Strict(SFTP): 처음 보는 서버 → HOSTKEY_UNKNOWN 오류(프런트가 지문을 보여주고 승인받음)
 //!     * KnownOnly(모니터링): known_hosts에 이미 있는 서버만 접속 (처음 보거나 바뀐 키면 확인창 없이 실패)
 //!     * 둘 다: 등록된 키와 다르면 HOSTKEY_CHANGED 오류로 거부
-//! - 연결 10초 제한(점프 터널 열기 포함), 점프 서버 인증 30초 제한, 30초 keepalive
+//! - 연결 10초 제한(주소마다, 점프 터널 열기와 SSH 시작도 각각), 점프 서버 인증 30초 제한, 15초 keepalive
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{Algorithm, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{cipher, kex, mac, Preferred};
 use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::known_hosts::{self, State};
 
 /// 프런트에서 넘어오는 접속 정보
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct ConnectOpts {
     pub host: String,
@@ -47,10 +48,7 @@ pub enum HostKeyPolicy {
 }
 
 /// 승인 대기 중인 호스트 키 (known_hosts에 적는 이름 → 키)
-fn pending() -> &'static Mutex<HashMap<String, PublicKey>> {
-    static P: OnceLock<Mutex<HashMap<String, PublicKey>>> = OnceLock::new();
-    P.get_or_init(Default::default)
-}
+static PENDING: LazyLock<Mutex<HashMap<String, PublicKey>>> = LazyLock::new(Default::default);
 
 /// 화면에 보여 주는 SHA-256 지문 ("SHA256:" 없이)
 fn key_fingerprint(key: &PublicKey) -> String {
@@ -85,7 +83,7 @@ impl client::Handler for CheckingHandler {
             anyhow::bail!("Host key of {} {}", id, if changed { "has changed" } else { "is not in known_hosts" });
         }
         let (fp, algo) = (key_fingerprint(&server_key), known_hosts::algo_label(&server_key.algorithm()));
-        pending().lock().unwrap().insert(name, server_key);
+        PENDING.lock().unwrap().insert(name, server_key);
         anyhow::bail!("HOSTKEY_{}|{}|{}|{}|{}", if changed { "CHANGED" } else { "UNKNOWN" }, self.host, self.port, fp, algo)
     }
 }
@@ -96,7 +94,7 @@ pub fn trust_host_key(host: String, port: u16, fingerprint: String) -> Result<()
     let name = known_hosts::host_name(&host, port);
     // 사용자가 본 지문과 지금 대기 중인 키가 같을 때만 등록 (그사이 다른 접속이 바꿔 놓았으면 거부).
     // 대기 중인 키는 지우지 않는다: 같은 서버의 탭 둘이 함께 기다릴 때 두 번째 승인이 실패하지 않게
-    let key = pending().lock().unwrap().get(&name).cloned().ok_or("No pending host key — connect again first")?;
+    let key = PENDING.lock().unwrap().get(&name).cloned().ok_or("No pending host key — connect again first")?;
     if key_fingerprint(&key) != fingerprint {
         return Err("The host key changed while waiting for confirmation — connect again".into());
     }
@@ -163,9 +161,9 @@ fn config(host: &str, port: u16) -> Arc<client::Config> {
     };
     Arc::new(client::Config {
         preferred,
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        inactivity_timeout: None,
+        // 받은 것이 없으면 15초마다 물어보고, 세 번(keepalive_max) 답이 없으면 끊는다 → 1분 동안 아무것도 오지 않으면 끊긴 것으로 안다.
+        // SFTP로 옮기는 동안에는 요청의 제한 시간이 길어서 이것으로 안다 (sftp의 WAIT_MOVING. 올리기는 step도 있다)
+        keepalive_interval: Some(Duration::from_secs(15)),
         ..Default::default()
     })
 }
@@ -188,17 +186,16 @@ pub(crate) fn expand_home(path: &str) -> std::path::PathBuf {
 }
 
 /// key_optional: 키 파일을 읽지 못해도(암호가 맞지 않음 등) 멈추지 않고 비밀번호 인증으로 넘어간다.
-/// 점프 서버 비밀번호를 따로 적은 경우에 쓴다: 그 값은 키 암호가 아니라 점프 서버 비밀번호다
+/// 점프 서버에만 쓴다: 비밀번호를 따로 적었거나 키를 ~/.ssh/config에서 찾았으면, 그 비밀번호가 이 키의 암호가 아닐 수 있다
 async fn authenticate(
     handle: &mut client::Handle<CheckingHandler>,
     username: &str,
-    password: &str,
+    mut password: &str,
     key_path: &str,
     key_optional: bool,
 ) -> Result<(), String> {
     // 1) 개인 키 (암호가 걸린 키면 password를 키 암호로 시도)
     //    password가 키 암호로 쓰였으면 그 값을 서버 비밀번호로 다시 보내지 않는다 (키 암호가 서버로 새지 않게)
-    let mut password = password;
     if !key_path.trim().is_empty() {
         let path = expand_home(key_path.trim());
         // 키 파일 읽기와 암호 풀기(일부러 느리게 만든 계산)는 별도 스레드에서 한다. 돌려주는 것: (키, password를 키 암호로 썼는지)
@@ -221,8 +218,8 @@ async fn authenticate(
             Err(e) => return Err(format!("Cannot read key file {}: {}", key_path, e)),
         };
         if let Some(key) = key {
-            // RSA 키는 서버가 지원하는 가장 좋은 해시(SHA-512/256)로 서명
-            let hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
+            // RSA 키는 서버가 지원하는 가장 좋은 해시(SHA-512/256)로 서명. 다른 키에는 쓰이지 않으므로 묻지 않는다 (알려 주지 않는 옛 서버는 1초를 기다린다)
+            let hash = if key.algorithm().is_rsa() { handle.best_supported_rsa_hash().await.ok().flatten().flatten() } else { None };
             let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
             match handle.authenticate_publickey(username, key).await {
                 Ok(AuthResult::Success) => return Ok(()),
@@ -283,13 +280,21 @@ fn connect_error(target: &str, e: anyhow::Error) -> String {
     format!("Cannot connect to {}: {}", target, msg)
 }
 
-async fn open(host: &str, port: u16, policy: HostKeyPolicy) -> Result<client::Handle<CheckingHandler>, String> {
+/// 이어진 통로(TCP 연결, 점프 서버의 터널) 위에서 SSH를 시작하고 호스트 키를 확인한다
+async fn handshake<S>(stream: S, host: &str, port: u16, policy: HostKeyPolicy) -> Result<client::Handle<CheckingHandler>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let handler = CheckingHandler { host: host.to_string(), port, policy };
-    match tokio::time::timeout(Duration::from_secs(10), client::connect(config(host, port), (host, port), handler)).await {
-        Err(_) => Err(format!("Connection to {}:{} timed out (10s)", host, port)),
-        Ok(Err(e)) => Err(connect_error(&format!("{}:{}", host, port), e)),
-        Ok(Ok(h)) => Ok(h),
-    }
+    tokio::time::timeout(Duration::from_secs(10), client::connect_stream(config(host, port), stream, handler))
+        .await
+        .map_err(|_| format!("Connection to {host}:{port} timed out (10s)"))?
+        .map_err(|e| connect_error(&format!("{host}:{port}"), e))
+}
+
+async fn open(host: &str, port: u16, policy: HostKeyPolicy) -> Result<client::Handle<CheckingHandler>, String> {
+    let tcp = crate::system::connect_tcp(host, port, 10).await.map_err(|e| format!("Cannot connect to {host}:{port}: {e}"))?;
+    handshake(tcp, host, port, policy).await
 }
 
 /// 접속 + 인증. 실패 시 사람이 읽을 수 있는 메시지 (또는 HOSTKEY_* 형식).
@@ -310,13 +315,13 @@ pub async fn connect(o: &ConnectOpts, policy: HostKeyPolicy) -> Result<SshConn, 
     let [hop] = hops.as_slice() else {
         return Err("Multi-hop jump hosts are only supported in the terminal".into());
     };
-    let (jh, jp) = (hop.host.clone(), hop.port.unwrap_or(22));
+    let (jh, jp) = (&hop.host, hop.port.unwrap_or(22));
     let ju = if hop.user.is_empty() { &o.username } else { &hop.user };
     // 점프 서버의 키가 ~/.ssh/config에 따로 적혀 있으면 그것을 쓴다 (시스템 ssh와 같음)
     let jkey = if hop.key.is_empty() { &o.key_path } else { &hop.key };
-    let mut jump = open(&jh, jp, policy).await?;
+    let mut jump = open(jh, jp, policy).await?;
     let jpw = if o.jump_password.is_empty() { &o.password } else { &o.jump_password };
-    // 점프 비밀번호를 따로 적었으면 그 값으로 키가 안 풀려도(대상 서버용 키 암호가 다름) 비밀번호 인증을 시도한다
+    // 점프 비밀번호를 따로 적었거나 키를 ~/.ssh/config에서 찾았으면, 그 값으로 키가 안 풀려도(그 키의 암호가 아님) 비밀번호 인증을 시도한다
     tokio::time::timeout(JUMP_AUTH_TIMEOUT, authenticate(&mut jump, ju, jpw, jkey, !o.jump_password.is_empty() || !hop.key.is_empty()))
         .await
         .map_err(|_| format!("Jump host {}: authentication timed out ({}s)", jh, JUMP_AUTH_TIMEOUT.as_secs()))?
@@ -326,11 +331,7 @@ pub async fn connect(o: &ConnectOpts, policy: HostKeyPolicy) -> Result<SshConn, 
         .await
         .map_err(|_| format!("Jump host {} could not reach {}:{}: timed out (10s)", jh, o.host, o.port))?
         .map_err(|e| format!("Jump host {} could not reach {}:{}: {}", jh, o.host, o.port, e))?;
-    let handler = CheckingHandler { host: o.host.clone(), port: o.port, policy };
-    let mut handle = tokio::time::timeout(Duration::from_secs(10), client::connect_stream(config(&o.host, o.port), channel.into_stream(), handler))
-        .await
-        .map_err(|_| format!("Connection to {}:{} via {} timed out", o.host, o.port, jh))?
-        .map_err(|e| connect_error(&format!("{}:{}", o.host, o.port), e))?;
+    let mut handle = handshake(channel.into_stream(), &o.host, o.port, policy).await?;
     authenticate(&mut handle, &o.username, &o.password, &o.key_path, false).await?;
     Ok(SshConn { handle, _jump: Some(jump) })
 }

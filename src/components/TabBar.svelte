@@ -161,11 +161,6 @@
   function pressTab(e: PointerEvent, tab: Tab) {
     if (e.button !== 0 || press || app.tabs.length < 2 || (e.target as Element).closest('button, input')) return;
     press = { id: tab.id, x: e.clientX, y: e.clientY, pointerId: e.pointerId, el: e.currentTarget as HTMLElement };
-    window.addEventListener('pointermove', onDragMove);
-    window.addEventListener('pointerup', onDragUp);
-    window.addEventListener('pointercancel', cancelDrag);
-    window.addEventListener('keydown', onDragKey, true);
-    window.addEventListener('blur', cancelDrag);
   }
 
   function onDragMove(e: PointerEvent) {
@@ -232,11 +227,6 @@
 
   function endDrag(apply: boolean) {
     if (!press) return;
-    window.removeEventListener('pointermove', onDragMove);
-    window.removeEventListener('pointerup', onDragUp);
-    window.removeEventListener('pointercancel', cancelDrag);
-    window.removeEventListener('keydown', onDragKey, true);
-    window.removeEventListener('blur', cancelDrag);
     cancelAnimationFrame(scrollRaf);
     const [id, to] = [dragId, drop];
     press = dragId = drop = null;
@@ -344,7 +334,12 @@
 {/snippet}
 
 <!-- 다른 앱에 다녀오면 첫 누름을 잊는다: Mac은 창을 앞으로 가져오는 클릭을 앱에 주지 않고, 이어서 누른 것을 두 번째로 센다 -->
-<svelte:window onpointerdowncapture={onPointer} onmousedowncapture={onDown} onclickcapture={onClick} ondblclickcapture={onDouble} onblur={() => (start = null)} />
+<!-- 끌기 처리기(둘째 줄)는 탭을 누르지 않았으면 아무 일도 하지 않는다 -->
+<svelte:window
+  onpointerdowncapture={onPointer} onmousedowncapture={onDown} onclickcapture={onClick} ondblclickcapture={onDouble}
+  onpointermove={onDragMove} onpointerup={onDragUp} onpointercancel={cancelDrag} onkeydowncapture={onDragKey}
+  onblur={() => ((start = null), cancelDrag())}
+/>
 
 <div class="tabbar {side ? `side ${side}` : 'top'}" style:width={side ? `${width}px` : undefined}>
   {#if side}

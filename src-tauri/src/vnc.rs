@@ -1,100 +1,64 @@
-use tokio::net::{TcpListener, TcpStream};
-use tauri::{AppHandle, Manager};
 use std::collections::HashMap;
 
-// A simple structure to hold the active VNC proxy listener tasks
-pub struct VncManager {
-    proxies: HashMap<String, tokio::task::JoinHandle<()>>,
-}
+use tokio::net::TcpStream;
+use tokio::task::{JoinHandle, JoinSet};
 
-impl VncManager {
-    pub fn new() -> Self {
-        Self {
-            proxies: HashMap::new(),
-        }
-    }
+use crate::AppState;
 
-    pub fn add_proxy(&mut self, session_id: String, handle: tokio::task::JoinHandle<()>) {
-        if let Some(old) = self.proxies.insert(session_id, handle) {
-            old.abort();
-        }
-    }
-
-    pub fn remove_proxy(&mut self, session_id: &str) {
-        if let Some(handle) = self.proxies.remove(session_id) {
-            handle.abort();
-        }
-    }
-}
+/// 탭마다 열어 둔 중계 작업
+pub type VncManager = HashMap<String, JoinHandle<()>>;
 
 /// Start a local WebSocket server that forwards traffic to the remote VNC TCP port.
 /// 반환값: 접속할 로컬 포트와 토큰 (ws://127.0.0.1:{port}/{token} 으로만 접속 가능)
 #[tauri::command]
 pub async fn start_vnc_proxy(
-    app: AppHandle,
+    state: tauri::State<'_, AppState>,
     session_id: String,
     host: String,
     port: u16,
 ) -> Result<crate::ws_auth::WsEndpoint, String> {
     dlog!("Starting VNC proxy for session {} to {}:{}", session_id, host, port);
 
-    // Bind to any available local port
-    let listener = TcpListener::bind("127.0.0.1:0").await
-        .map_err(|e| format!("Failed to bind local port: {}", e))?;
-
-    let local_port = listener.local_addr()
-        .map_err(|e| format!("Failed to get local port: {}", e))?.port();
-
-    let target = (host, port);
-    let session_id_clone = session_id.clone();
-    let token = crate::ws_auth::new_token();
-    let token_clone = token.clone();
+    let (listener, endpoint) = crate::ws_auth::listen().await?;
+    let (id, token) = (session_id.clone(), endpoint.token.clone());
 
     let handle = tokio::spawn(async move {
         // 중계 작업을 JoinSet에 모아 둔다. 프록시를 멈추면(이 작업이 abort되면) JoinSet이 버려지면서
         // 이미 맺은 중계 연결도 함께 끝난다.
-        let mut relays = tokio::task::JoinSet::new();
+        let mut relays = JoinSet::new();
         loop {
             // 끝난 중계 작업은 치운다
             while relays.try_join_next().is_some() {}
             match listener.accept().await {
                 Ok((client_stream, _)) => {
-                    dlog!("VNC Proxy: Accepted local connection for session {}", session_id_clone);
-
-                    let target_clone = target.clone();
-                    let sid = session_id_clone.clone();
-                    let token = token_clone.clone();
-
+                    dlog!("VNC Proxy: Accepted local connection for session {}", id);
+                    let (target, id, token) = ((host.clone(), port), id.clone(), token.clone());
                     relays.spawn(async move {
-                        if let Err(e) = handle_proxy_client(client_stream, target_clone, token).await {
-                            dlog!("VNC Proxy error for {}: {}", sid, e);
+                        if let Err(e) = handle_proxy_client(client_stream, target, token).await {
+                            dlog!("VNC Proxy error for {}: {}", id, e);
                         }
                     });
                 }
                 Err(e) => {
-                    dlog!("VNC Proxy listener error for {}: {}", session_id_clone, e);
+                    dlog!("VNC Proxy listener error for {}: {}", id, e);
                     break;
                 }
             }
         }
     });
 
-    let state = app.state::<crate::AppState>();
-    let mut vnc_manager = state.vnc_manager.lock().await;
-    vnc_manager.add_proxy(session_id, handle);
-
-    Ok(crate::ws_auth::WsEndpoint { port: local_port, token })
+    if let Some(old) = state.vnc_manager.lock().await.insert(session_id, handle) {
+        old.abort();
+    }
+    Ok(endpoint)
 }
 
 #[tauri::command]
-pub async fn stop_vnc_proxy(
-    app: AppHandle,
-    session_id: String,
-) -> Result<(), String> {
+pub async fn stop_vnc_proxy(state: tauri::State<'_, AppState>, session_id: String) -> Result<(), String> {
     dlog!("Stopping VNC proxy for session {}", session_id);
-    let state = app.state::<crate::AppState>();
-    let mut vnc_manager = state.vnc_manager.lock().await;
-    vnc_manager.remove_proxy(&session_id);
+    if let Some(handle) = state.vnc_manager.lock().await.remove(&session_id) {
+        handle.abort();
+    }
     Ok(())
 }
 
@@ -107,41 +71,26 @@ async fn handle_proxy_client(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    // 1. WebSocket 핸드셰이크 (토큰이 맞는 요청만, noVNC의 "binary" 하위 프로토콜 지원)
+    // 1. WebSocket 핸드셰이크 (토큰이 맞는 요청만)
     //    붙기만 하고 요청을 보내지 않는 연결이 작업을 계속 붙잡지 않게 5초까지만 기다린다
     let mut ws_stream = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        crate::ws_auth::accept(client_stream, &token, true),
+        crate::ws_auth::accept(client_stream, &token),
     )
     .await
     .map_err(|_| "WebSocket handshake timed out (5s)")??;
     dlog!("VNC Proxy: WebSocket handshake completed");
     let target_addr = format!("{}:{}", host, port);
 
-    // 2. VNC 서버에 TCP 연결 (5초 타임아웃). (host, port)로 넘겨야 IPv6 주소도 된다
-    let failure = match tokio::time::timeout(std::time::Duration::from_secs(5), TcpStream::connect((host.as_str(), port))).await {
-        Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(e)) => Err(format!("Cannot connect to {}: {}", target_addr, e)),
-        Err(_) => Err(format!("Connection to {} timed out (5s)", target_addr)),
-    };
-    let target_stream = match failure {
-        Ok(s) => s,
-        Err(reason) => {
-            dlog!("VNC Proxy: {}", reason);
-            // 끊긴 이유를 화면에 전한다 (WebSocket 닫기 사유는 123바이트까지)
-            let mut short = reason.clone();
-            while short.len() > 120 {
-                short.pop();
-            }
-            let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Error,
-                reason: short.into(),
-            };
-            let _ = ws_stream.close(Some(frame)).await;
-            return Err(reason.into());
+    // 2. VNC 서버에 TCP 연결 (주소마다 5초 제한)
+    let target_stream = match crate::system::connect_tcp(&host, port, 5).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            // noVNC는 닫힌 까닭을 화면에 알려 주지 않으므로 그냥 닫는다. 까닭은 화면이 따로 알아낸다 (VncPane의 failReason)
+            let _ = ws_stream.close(None).await;
+            return Err(format!("Cannot connect to {target_addr}: {e}").into());
         }
     };
-    target_stream.set_nodelay(true).ok();
     dlog!("VNC Proxy: Connected to remote VNC server at {}", target_addr);
 
     // 3. WebSocket ↔ TCP 양방향 포워딩. 한쪽이 끝나면 다른 쪽도 끝낸다.
@@ -157,8 +106,7 @@ async fn handle_proxy_client(
                         break;
                     }
                 }
-                Ok(Message::Close(_)) => break,
-                Err(_) => break,
+                Ok(Message::Close(_)) | Err(_) => break,
                 _ => {}
             }
         }

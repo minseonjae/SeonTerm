@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// 예전 키가 적힌 줄 (확인창에 보여 준다)
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Serialize)]
 pub struct SavedKey {
     pub file: PathBuf,
     /// 1부터. 주석과 빈 줄까지 센다
@@ -27,7 +27,6 @@ pub struct SavedKey {
     pub pattern: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub enum State {
     Known,
     New,
@@ -199,11 +198,9 @@ pub fn replace(files: &[PathBuf], name: &str, new_line: &str) -> io::Result<usiz
         names.extend(new.hosts.split(',').map(str::to_lowercase));
     }
     let (mut removed, mut have) = (0, false);
-    let mut out: Vec<(PathBuf, Vec<u8>, bool)> = vec![];
+    let mut out: Vec<(&PathBuf, Vec<u8>, bool)> = vec![];
     for file in files {
-        // 심볼릭 링크면 가리키는 실제 파일을 고친다 (링크 자리에 일반 파일을 바꿔 넣지 않게)
-        let path = std::fs::canonicalize(file).unwrap_or_else(|_| file.clone());
-        let data = read(&path)?;
+        let data = read(file)?;
         let (mut kept, before) = (Vec::with_capacity(data.len() + 256), removed);
         for raw in data.split_inclusive(|b| *b == b'\n') {
             let line = raw.strip_suffix(b"\n").unwrap_or(raw);
@@ -212,21 +209,10 @@ pub fn replace(files: &[PathBuf], name: &str, new_line: &str) -> io::Result<usiz
                 kept.extend_from_slice(raw);
                 continue;
             };
-            if saved == key {
-                have |= hit(&hosts, name) != Hit::No;
-                kept.extend_from_slice(raw);
-                continue;
-            }
-            if hosts.starts_with('|') {
-                if names.iter().any(|n| hit(&hosts, n) == Hit::Exact) {
-                    removed += 1;
-                } else {
-                    kept.extend_from_slice(raw);
-                }
-                continue;
-            }
-            let left: Vec<&str> = hosts.split(',').filter(|h| !names.contains(&h.to_lowercase())).collect();
-            if hosts.contains(['*', '?', '!']) || left.len() == hosts.split(',').count() {
+            let all: Vec<&str> = if hosts.starts_with('|') { vec![&hosts] } else { hosts.split(',').collect() };
+            let left: Vec<&str> = all.iter().copied().filter(|h| !names.iter().any(|n| hit(h, n) == Hit::Exact)).collect();
+            have |= saved == key && hit(&hosts, name) != Hit::No;
+            if saved == key || hosts.contains(['*', '?', '!']) || left.len() == all.len() {
                 kept.extend_from_slice(raw);
                 continue;
             }
@@ -238,7 +224,7 @@ pub fn replace(files: &[PathBuf], name: &str, new_line: &str) -> io::Result<usiz
                 kept.extend_from_slice(&raw[at + hosts.len()..]);
             }
         }
-        out.push((path, kept, removed > before));
+        out.push((file, kept, removed > before));
     }
     if !have {
         let (_, data, changed) = out.first_mut().ok_or_else(bad)?;
@@ -258,9 +244,9 @@ pub fn replace(files: &[PathBuf], name: &str, new_line: &str) -> io::Result<usiz
             // ssh와 ssh-keygen -R처럼 고치기 전의 것을 known_hosts.old로 남긴다
             let mut old = path.clone().into_os_string();
             old.push(".old");
-            let _ = std::fs::copy(&path, old);
+            let _ = std::fs::copy(path, old);
         }
-        crate::session::write_atomic(&path, &data)?;
+        crate::session::write_atomic(path, &data)?;
     }
     Ok(removed)
 }

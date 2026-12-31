@@ -1,8 +1,8 @@
 <script lang="ts">
   // RDP 화면. Rust(IronRDP)가 화면 조각을 WebSocket으로 보내고, 여기서 canvas에 그린다.
   //  - 첫 메시지: JSON {"type":"init","width","height"}
-  //  - 이후: 바이너리 "FRME" + x,y,w,h,totalW,totalH(u16 LE) + RGBA 픽셀
-  //  - 입력: JSON {type:'mouse'|'mouse_down'|'mouse_up'|'wheel'|'key'|'release_all', ...}
+  //  - 이후: 바이너리 "FRME" + x,y,w,h(u16 LE) + RGBA 픽셀
+  //  - 입력: JSON {type:'mouse'|'mouse_down'|'mouse_up'|'wheel'|'key'|'caps'|'release_all', ...}
   //  - 끊김 사유: JSON {"type":"closed","message"}
   import { onMount } from 'svelte';
   import { app } from '../../lib/state.svelte';
@@ -64,12 +64,13 @@
     clip = null;
     pendingOffer = null;
     lastClip = '';
+    caps = null;
     app.setStatus(id, 'connecting');
     // 이전 연결을 먼저 떼어 놓고 닫는다 (닫힘 이벤트가 새 접속의 상태를 "끊김"으로 덮어쓰지 않게)
     const prev = ws;
     ws = null;
     prev?.close();
-    const options = { ...DEFAULT_RDP, ...(s.rdp ?? {}) };
+    const options = { ...DEFAULT_RDP, ...s.rdp };
     try {
       const endpoint = await api.startRdpSession({
         targetHost: s.host,
@@ -81,36 +82,24 @@
       });
       // 세션을 여는 사이에 탭이 닫혔으면 화면 연결을 하지 않는다 (Rust 쪽은 30초 뒤 스스로 정리됨)
       if (disposed) return;
-      await new Promise<void>((resolve, reject) => {
-        const sock = new WebSocket(api.wsUrl(endpoint));
-        sock.binaryType = 'arraybuffer';
-        ws = sock;
-        let opened = false;
-        sock.onopen = () => {
-          opened = true;
-          resolve();
-        };
-        sock.onmessage = onMessage;
-        sock.onerror = () => {
-          if (!opened) reject(new Error(t('rdp.bridgeFailed')));
-        };
-        sock.onclose = (ev) => {
-          if (ws !== sock || failed) return;
-          const reason = serverReason || ev.reason || t('rdp.closed');
-          // 끊기면 Rust가 받던 파일을 지우므로 받기 안내도 내린다
-          clip = null;
-          pendingOffer = null;
-          if (tab.status === 'connected') {
-            app.setStatus(id, 'disconnected');
-            closedReason = reason;
-          } else if (opened) {
-            app.setStatus(id, 'error', reason);
-          }
-        };
-      });
-    } catch (e: any) {
-      if (disposed) return;
-      app.setStatus(id, 'error', e?.message ?? String(e));
+      const sock = new WebSocket(api.wsUrl(endpoint));
+      sock.binaryType = 'arraybuffer';
+      ws = sock;
+      let opened = false;
+      sock.onopen = () => (opened = true);
+      sock.onmessage = onMessage;
+      sock.onclose = () => {
+        if (ws !== sock || failed) return;
+        // 끊기면 Rust가 받던 파일을 지우므로 받기 안내도 내린다
+        clip = pendingOffer = null;
+        const reason = opened ? serverReason || t('rdp.closed') : t('rdp.bridgeFailed');
+        if (tab.status === 'connected') {
+          app.setStatus(id, 'disconnected');
+          closedReason = reason;
+        } else app.setStatus(id, 'error', reason);
+      };
+    } catch (e) {
+      if (!disposed) app.setStatus(id, 'error', String(e));
     }
   }
 
@@ -138,7 +127,7 @@
         } else if (msg.type === 'error') {
           // Rust에서 보낸 접속 실패 사유 (인증서 확인 필요, 인증 실패, 포트 막힘 등)
           failed = true;
-          const cert = api.parseRdpCertError(msg.message);
+          const cert = api.parseCertError(msg.message);
           if (cert) {
             app.setStatus(id, 'error', t('hostkey.waiting'));
             confirmCert(cert);
@@ -156,15 +145,14 @@
     if (buf.byteLength < 12) return;
     const v = new DataView(buf);
     if (v.getUint32(0, false) === 0x43555253) return setCursor(v, buf); // "CURS"
-    if (buf.byteLength < 16 || v.getUint32(0, false) !== 0x46524d45) return; // "FRME"
+    if (v.getUint32(0, false) !== 0x46524d45) return; // "FRME"
     const x = v.getUint16(4, true);
     const y = v.getUint16(6, true);
     const w = v.getUint16(8, true);
     const h = v.getUint16(10, true);
     // 본문이 헤더에 적힌 크기보다 짧으면 버린다 (ImageData를 만들 때 예외가 나지 않게)
-    if (!w || !h || buf.byteLength < 16 + w * h * 4) return;
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(buf, 16, w * h * 4), w, h), x, y);
-    if (tab.status !== 'connected') app.setStatus(id, 'connected');
+    if (!w || !h || buf.byteLength < 12 + w * h * 4) return;
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(buf, 12, w * h * 4), w, h), x, y);
   }
 
   // 원격 커서 모양 (커서를 내 PC에서 그릴 때 서버가 보내 줌)
@@ -189,17 +177,11 @@
   }
 
   /** 처음 보는 / 바뀐 RDP 서버 인증서 → 지문 확인 후 승인하면 다시 접속 (비밀번호는 승인 후에만 전송) */
-  async function confirmCert(c: { changed: boolean; host: string; port: number; fp: string }) {
-    const msg = t(c.changed ? 'rdpcert.changed' : 'rdpcert.unknown', { host: `${c.host}:${c.port}`, fp: c.fp });
-    if (!(await app.confirm(msg, c.changed, t(c.changed ? 'hostkey.replace' : 'hostkey.trust')))) {
-      app.setStatus(id, 'error', t('hostkey.rejected'));
-      return;
-    }
+  async function confirmCert(cert: api.CertAsk) {
     try {
-      await api.trustRdpCert(c.host, c.port, c.fp);
+      if (!(await app.confirmCert(cert))) app.setStatus(id, 'error', t('hostkey.rejected'));
       // 확인창을 기다리는 사이 탭이 닫혔으면 다시 접속하지 않는다 (비밀번호 전송 방지)
-      if (disposed) return;
-      connect();
+      else if (!disposed) connect();
     } catch (e) {
       app.setStatus(id, 'error', String(e));
     }
@@ -260,8 +242,6 @@
         return t('rdpclip.nothing');
       case 'RDP_CLIP_REMOTE_FAILED':
         return t('rdpclip.remoteFailed', { name: arg });
-      case 'RDP_CLIP_BAD_SIZE':
-        return t('rdpclip.badSize');
       case 'RDP_CLIP_TOO_LARGE':
         return t('rdpclip.tooLarge');
       case 'RDP_CLIP_NO_FOLDER':
@@ -368,12 +348,21 @@
     send({ ...msg, ...pos(e) });
   }
 
+  /** 원격에 알린 CapsLock 상태 (macOS만). null: 이번 연결에서 아직 알리지 않았다 */
+  let caps: boolean | null = null;
   function onKey(e: KeyboardEvent, down: boolean) {
     // 연결된 동안에만 키를 원격으로 보낸다. 끊겼거나 접속 중이면 삼키지 않고 앱으로 넘긴다 (탭 닫기 단축키 등이 듣게)
     if (tab.status !== 'connected') return;
     e.preventDefault();
     e.stopPropagation();
-    send({ type: 'key', code: e.code, down });
+    // macOS는 CapsLock을 켤 때 keydown, 끌 때 keyup 하나만 준다. 그대로 보내면 껐을 때 원격은 켜진 채 남으므로, 누름·뗌 대신 켜졌는지를 알린다
+    if (IS_MAC) {
+      const on = e.getModifierState('CapsLock');
+      if (on !== caps) send({ type: 'caps', on });
+      caps = on;
+      if (e.code === 'CapsLock') return;
+    }
+    send({ type: 'key', code: e.code, down, repeat: e.repeat });
   }
 
   // 휠: Windows 단위(한 칸 = 120, 위로 굴리면 +)로 바꿔 보낸다. 터치패드의 작은 값은 모았다가 보낸다
@@ -395,17 +384,20 @@
 
   onMount(() => {
     ctx = canvas.getContext('2d')!;
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
     connect();
     app.moving.set(id, () =>
       clip?.kind === 'progress'
         ? [{ upload: false, label: t('sftp.nItems', { n: clip.filesTotal }), percent: clip.total ? Math.min(100, Math.round((clip.done / clip.total) * 100)) : 0 }]
         : [],
     );
+    // 창의 다른 곳을 누른 뒤 친 키를 이 화면으로 (연결된 뒤에만)
+    app.registerFocus(id, () => {
+      if (tab.status === 'connected') canvas.focus();
+    });
     return () => {
       disposed = true;
       app.moving.delete(id);
+      app.unregisterFocus(id);
       const s = ws;
       ws = null;
       // 맺는 중에 닫으면 WebKit(macOS)이 로컬 연결을 놓지 않아, Rust가 탭이 닫힌 줄 모르고 RDP 접속을 계속 붙든다
@@ -426,10 +418,7 @@
 
   // 연결되면 탭 줄에 RDP 도구 버튼 등록 (이 탭을 선택했을 때만 보임)
   $effect(() => {
-    if (tab.status !== 'connected') {
-      delete app.paneActions[id];
-      return;
-    }
+    if (tab.status !== 'connected') return;
     app.paneActions[id] = [
       { id: 'cad', label: 'Ctrl+Alt+Del', icon: 'ti-keyboard', title: t('rdp.cad'), run: () => sendCombo(['ControlLeft', 'AltLeft', 'Delete']) },
       { id: 'win', label: 'Win', icon: 'ti-brand-windows', title: t('rdp.win'), run: () => sendCombo(['MetaLeft']) },
@@ -441,31 +430,16 @@
         run: toggleFull,
       },
     ];
-  });
-  onMount(() => {
-    // 창의 다른 곳을 누른 뒤 친 키를 이 화면으로 (연결된 뒤에만)
-    app.registerFocus(id, () => {
-      if (tab.status === 'connected') canvas.focus();
-    });
-    return () => {
-      delete app.paneActions[id];
-      app.unregisterFocus(id);
-    };
-  });
-
-  // 전체 화면 상태 (Esc로 빠져나온 경우도 반영)
-  $effect(() => {
-    const onFs = () => (isFull = document.fullscreenElement === box);
-    document.addEventListener('fullscreenchange', onFs);
-    return () => document.removeEventListener('fullscreenchange', onFs);
+    return () => delete app.paneActions[id];
   });
 </script>
+
+<!-- 전체 화면 상태 (Esc로 빠져나온 경우도 반영) -->
+<svelte:document onfullscreenchange={() => (isFull = document.fullscreenElement === box)} />
 
 <div class="rdp" bind:this={box}>
   <canvas
     bind:this={canvas}
-    width="1600"
-    height="900"
     tabindex="0"
     style:cursor={cursorCss}
     onfocus={syncLocalClipboard}
@@ -552,7 +526,6 @@
     height: 100%;
     object-fit: contain;
     outline: none;
-    cursor: default;
   }
   /* 파일 받기 안내 (원격 화면 위쪽 가운데) */
   .clipbar {

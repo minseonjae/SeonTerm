@@ -7,26 +7,28 @@
 //!
 //! 파일 이름·경로는 원격이 보낸 값이므로 믿지 않는다: 받기 폴더 밖으로 나가는 경로는 거른다.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use ironrdp_cliprdr::pdu::{ClipboardFileAttributes, FileContentsFlags, FileContentsRequest, FileDescriptor};
+use ironrdp_cliprdr::pdu::{
+    ClipboardFileAttributes, FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor,
+};
 
 /// 한 번에 요청하는 파일 조각 크기
-pub const CHUNK: u32 = 1 << 20;
+const CHUNK: u32 = 1 << 20;
 /// 원격 요청 한 번에 읽어 주는 최대 크기 (원격이 아주 큰 조각을 요청해도 메모리를 지키고 화면이 멈추지 않게).
 /// 원격은 짧게 받으면 나머지를 다시 요청한다
 const MAX_SERVE: u32 = CHUNK;
 /// 원격이 알려 주는 파일 하나의 최대 크기 (거짓 크기로 디스크를 채우는 것 방지)
 const MAX_FILE: u64 = 1 << 40;
 /// 내 PC → 원격으로 알릴 수 있는 최대 항목 수 (폴더 안 파일 포함)
-pub const MAX_LOCAL_ITEMS: usize = 20_000;
-/// CLIPRDR 파일 이름 최대 길이 (경로\이름, 문자 수). ironrdp가 이보다 긴 항목을 빼면
-/// 번호가 밀리므로 여기서 먼저 같은 기준으로 거른다
+const MAX_LOCAL_ITEMS: usize = 20_000;
+/// CLIPRDR 파일 이름 최대 길이 (경로\이름, UTF-16 단위). 이보다 길면 ironrdp가 항목을 빼서 번호가 밀리거나
+/// 목록을 보내지 못해 연결이 끊기므로 여기서 먼저 거른다
 const MAX_WIRE_NAME: usize = 259;
 
 /// 받기 stream id (연결이 바뀌거나 받기를 다시 시작해도 겹치지 않게 프로세스 전체에서 늘린다)
@@ -63,27 +65,23 @@ fn wire_absolute(s: &str) -> bool {
 }
 
 /// macOS 파일 이름은 한글이 자모로 풀린(NFD) 형태라, 원격(Windows)에서 글자가 깨져 보이지 않게 한글 음절만 합친다
-fn compose_hangul(s: &str) -> String {
-    let mut out: Vec<char> = Vec::with_capacity(s.len());
+pub(crate) fn compose_hangul(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        let u = c as u32;
-        if let Some(&last) = out.last() {
-            let l = last as u32;
+        let last = out.chars().next_back().map_or(0, u32::from);
+        let joined = match (last, u32::from(c)) {
             // 초성 + 중성
-            if (0x1100..=0x1112).contains(&l) && (0x1161..=0x1175).contains(&u) {
-                let syl = 0xAC00 + ((l - 0x1100) * 21 + (u - 0x1161)) * 28;
-                *out.last_mut().unwrap() = char::from_u32(syl).unwrap_or(c);
-                continue;
-            }
+            (l @ 0x1100..=0x1112, v @ 0x1161..=0x1175) => char::from_u32(0xAC00 + ((l - 0x1100) * 21 + (v - 0x1161)) * 28),
             // 받침 없는 음절 + 종성
-            if (0xAC00..=0xD7A3).contains(&l) && (l - 0xAC00).is_multiple_of(28) && (0x11A8..=0x11C2).contains(&u) {
-                *out.last_mut().unwrap() = char::from_u32(l + (u - 0x11A7)).unwrap_or(c);
-                continue;
-            }
+            (s @ 0xAC00..=0xD7A3, t @ 0x11A8..=0x11C2) if (s - 0xAC00).is_multiple_of(28) => char::from_u32(s + (t - 0x11A7)),
+            _ => None,
+        };
+        if joined.is_some() {
+            out.pop();
         }
-        out.push(c);
+        out.push(joined.unwrap_or(c));
     }
-    out.into_iter().collect()
+    out
 }
 
 /// Windows FILETIME (1601-01-01부터 100ns 단위)
@@ -105,36 +103,32 @@ pub fn build_local_list(roots: &[PathBuf]) -> Result<(Vec<FileDescriptor>, Local
     let mut descs = Vec::new();
     let mut list = LocalList::default();
     for root in roots {
-        let Some(name) = root.file_name().and_then(|n| n.to_str()).map(compose_hangul) else { continue };
-        // 맨 위 이름이 걸리면 ironrdp가 그 아래 항목까지 모두 빼므로 통째로 건너뛴다
-        if wire_absolute(&name) {
-            continue;
-        }
-        add_entry(root, &name, None, &mut descs, &mut list)?;
+        add_entry(root, None, &mut descs, &mut list)?;
     }
     Ok((descs, list))
 }
 
 fn add_entry(
     path: &Path,
-    name: &str,
     rel: Option<&str>,
     descs: &mut Vec<FileDescriptor>,
     list: &mut LocalList,
 ) -> Result<(), String> {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return Ok(()) };
-    if meta.file_type().is_symlink() {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()).map(compose_hangul) else { return Ok(()) };
+    let wire = rel.map_or_else(|| name.clone(), |r| format!("{r}\\{name}"));
+    // ironrdp가 목록에서 빼는 이름은 여기서 먼저 뺀다 (맨 위 이름이 걸리면 그 아래 항목도 모두 빠진다).
+    // 길이는 UTF-16으로 잰다 (이모지 등은 2단위). ironrdp는 문자 수로 거르므로 이쪽이 항상 더 엄격해 번호가 어긋나지 않는다
+    if wire_absolute(&wire) || wire.encode_utf16().count() > MAX_WIRE_NAME {
         return Ok(());
     }
-    // UTF-16 길이로 잰다 (이모지 등은 2단위). ironrdp는 문자 수로 거르므로 이쪽이 항상 더 엄격해 번호가 어긋나지 않는다
-    let wire_len = rel.map(|r| r.encode_utf16().count() + 1).unwrap_or(0) + name.encode_utf16().count();
-    if name.is_empty() || wire_len > MAX_WIRE_NAME {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return Ok(()) };
+    if meta.file_type().is_symlink() {
         return Ok(());
     }
     if descs.len() >= MAX_LOCAL_ITEMS {
         return Err("RDP_CLIP_TOO_MANY".into());
     }
-    let mut d = FileDescriptor::new(name);
+    let mut d = FileDescriptor::new(&name);
     if let Some(r) = rel {
         d = d.with_relative_path(r);
     }
@@ -144,17 +138,11 @@ fn add_entry(
     if meta.is_dir() {
         descs.push(d.with_attributes(ClipboardFileAttributes::DIRECTORY).with_file_size(0));
         list.paths.push(path.to_path_buf());
-        let child_rel = match rel {
-            Some(r) => format!("{r}\\{name}"),
-            None => name.to_string(),
-        };
         let Ok(rd) = std::fs::read_dir(path) else { return Ok(()) };
-        let mut children: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-        children.sort_by_key(|e| e.file_name());
-        for c in children {
-            let p = c.path();
-            let Some(n) = p.file_name().and_then(|n| n.to_str()).map(compose_hangul) else { continue };
-            add_entry(&p, &n, Some(&child_rel), descs, list)?;
+        let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for child in &children {
+            add_entry(child, Some(&wire), descs, list)?;
         }
     } else if meta.is_file() {
         descs.push(d.with_attributes(ClipboardFileAttributes::ARCHIVE).with_file_size(meta.len()));
@@ -163,13 +151,8 @@ fn add_entry(
     Ok(())
 }
 
-/// 원격이 요청한 크기·내용을 읽는다. Err면 오류 응답을 보낸다.
-pub enum Served {
-    Size(u64),
-    Data(Vec<u8>),
-}
-
-pub fn serve(list: &LocalList, req: &FileContentsRequest) -> Result<Served, String> {
+/// 원격이 요청한 크기·내용을 읽어 응답을 만든다. Err면 부르는 쪽이 오류 응답을 보낸다
+pub fn serve(list: &LocalList, req: &FileContentsRequest) -> Result<FileContentsResponse<'static>, String> {
     let idx = usize::try_from(req.index).map_err(|_| "bad index")?;
     let path = list.paths.get(idx).ok_or("index out of range")?;
     // 복사한 뒤 바로가기(심볼릭 링크)로 바뀐 경우 링크 대상을 주지 않는다
@@ -178,26 +161,17 @@ pub fn serve(list: &LocalList, req: &FileContentsRequest) -> Result<Served, Stri
         return Err("symlink".into());
     }
     if req.flags.contains(FileContentsFlags::SIZE) {
-        return Ok(Served::Size(if meta.is_dir() { 0 } else { meta.len() }));
+        return Ok(FileContentsResponse::new_size_response(req.stream_id, if meta.is_dir() { 0 } else { meta.len() }));
     }
     if meta.is_dir() {
         return Err("directory has no contents".into());
     }
-    let want = req.requested_size.min(MAX_SERVE) as usize;
+    let want = req.requested_size.min(MAX_SERVE);
+    let mut buf = Vec::with_capacity(want as usize);
     let mut f = File::open(path).map_err(|e| e.to_string())?;
     f.seek(SeekFrom::Start(req.position)).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; want];
-    let mut got = 0;
-    while got < want {
-        match f.read(&mut buf[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    buf.truncate(got);
-    Ok(Served::Data(buf))
+    f.take(want.into()).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    Ok(FileContentsResponse::new_data_response(req.stream_id, buf))
 }
 
 // ─── 원격 → 내 PC 받기 ───────────────────────────────────────────────────────
@@ -205,36 +179,21 @@ pub fn serve(list: &LocalList, req: &FileContentsRequest) -> Result<Served, Stri
 /// 원격 파일 이름 하나를 받기 폴더 안의 안전한 상대 경로로 바꾼다. 안전하지 않으면 None
 fn safe_rel(desc: &FileDescriptor) -> Option<PathBuf> {
     let mut out = PathBuf::new();
-    let parts = desc
-        .relative_path
-        .iter()
-        .flat_map(|r| r.split('\\'))
-        .chain(std::iter::once(desc.name.as_str()));
+    let parts = desc.relative_path.iter().flat_map(|r| r.split('\\')).chain(std::iter::once(desc.name.as_str()));
     for part in parts {
+        // 끝의 공백과 점은 Windows가 떼어 낸다. "."과 ".."은 여기서 빈 이름이 된다
         let part = part.trim_end_matches([' ', '.']);
-        if part.is_empty()
-            || part == "."
-            || part == ".."
-            || part.chars().any(|c| c < ' ' || "/\\:<>\"|?*".contains(c))
-            || is_device_name(part)
-        {
+        if part.is_empty() || part.chars().any(|c| c < ' ' || "/\\:<>\"|?*".contains(c)) || is_device_name(part) {
             return None;
         }
         out.push(part);
     }
     // 한 번 더: 절대 경로나 상위 폴더 이동이 끼면 버린다
-    if out.components().all(|c| matches!(c, Component::Normal(_))) {
-        Some(out)
-    } else {
-        None
-    }
+    out.components().all(|c| matches!(c, Component::Normal(_))).then_some(out)
 }
 
 /// Windows 예약 장치 이름 (확장자·끝 공백과 상관없이: "CON.txt", "con ", "COM¹", "CONIN$" 등)
 fn is_device_name(part: &str) -> bool {
-    if ironrdp_cliprdr::is_windows_device_name(part) {
-        return true;
-    }
     let stem = part.split('.').next().unwrap_or(part).trim_end().to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ["COM", "LPT"].iter().any(|p| {
@@ -245,7 +204,6 @@ fn is_device_name(part: &str) -> bool {
 }
 
 /// 원격에서 복사한 파일 목록 (받기 전)
-#[derive(Debug, Clone)]
 pub struct RemoteList {
     pub files: Vec<FileDescriptor>,
     pub clip_data_id: Option<u32>,
@@ -257,11 +215,18 @@ impl RemoteList {
     }
     /// 화면에 보여 줄 요약: (맨 위 항목 이름들, 전체 크기, 크기를 모르는 파일이 있는지)
     pub fn summary(&self) -> (Vec<String>, u64, bool) {
+        // 폴더 없이 그 안의 것만 온 목록이면 경로의 첫 이름을 하나로 센다
+        let mut known = std::collections::HashSet::new();
         let tops = self
             .files
             .iter()
-            .filter(|d| d.relative_path.as_deref().is_none_or(str::is_empty))
-            .map(|d| d.name.clone())
+            .filter_map(|d| match d.relative_path.as_deref().and_then(|r| r.split('\\').next()).filter(|top| !top.is_empty()) {
+                Some(top) => known.insert(top).then(|| top.to_string()),
+                None => {
+                    known.insert(&d.name);
+                    Some(d.name.clone())
+                }
+            })
             .collect();
         let files = self.files.iter().filter(|d| !Self::is_dir(d));
         let total = files.clone().filter_map(|d| d.file_size).fold(0u64, u64::saturating_add);
@@ -285,9 +250,12 @@ pub struct Download {
     dir: PathBuf,
     /// 다 받으면 옮길 곳 (다운로드 폴더)
     out: PathBuf,
+    /// 받기를 시작할 때의 클립보드 일련번호 (받는 중에 무엇이든 새로 복사했으면 다 받아도 클립보드를 덮어쓰지 않는다)
+    pub serial: i64,
     /// 받기 안내에 쓰던 목록을 그대로 함께 쓴다 (복제하지 않음)
     list: Arc<RemoteList>,
-    queue: std::collections::VecDeque<usize>,
+    /// 받을 파일들 (목록의 번호, 받기 폴더 안의 경로)
+    queue: std::collections::VecDeque<(usize, PathBuf)>,
     cur: Option<Current>,
     tops: Vec<PathBuf>,
     /// 받지 못한 항목 이름 (내 PC에서 쓸 수 없는 이름)
@@ -296,8 +264,6 @@ pub struct Download {
     pub total: u64,
     pub files_done: usize,
     pub files_total: usize,
-    /// 이미 쓴 경로 (대소문자 무시) — 같은 이름이 두 번 오면 덮어쓰지 않고 이름을 바꾼다
-    used: HashSet<String>,
 }
 
 /// 응답을 처리한 결과
@@ -318,6 +284,11 @@ fn numbered(path: &Path, n: u32, is_dir: bool) -> std::ffi::OsString {
         (Some(stem), Some(ext)) if !is_dir => format!("{} ({n}).{}", stem.to_string_lossy(), ext.to_string_lossy()).into(),
         _ => format!("{} ({n})", name.to_string_lossy()).into(),
     }
+}
+
+/// 같은 이름이 이미 있으면 "이름 (2).확장자"처럼 바꾼다 (받은 파일은 바로 만들어지므로 있는지만 보면 된다)
+fn unique(path: PathBuf) -> PathBuf {
+    (1..).map(|n| path.with_file_name(numbered(&path, n, false))).find(|p| !p.exists()).unwrap_or_default()
 }
 
 /// 받은 항목 하나를 out 폴더로 옮긴다. 같은 이름이 있으면 덮어쓰지 않고 다음 이름을 쓴다
@@ -409,7 +380,8 @@ fn sweep(root: &Path, now: u128) {
 
 impl Download {
     /// 다운로드 폴더 안에 받는 동안 쓸 새 폴더를 만들고, 폴더 항목을 먼저 만든다
-    pub fn start(list: Arc<RemoteList>, stamp: u128) -> Result<Self, String> {
+    pub fn start(list: Arc<RemoteList>) -> Result<Self, String> {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
         if list.files.iter().any(|d| d.file_size.is_some_and(|n| n > MAX_FILE)) {
             return Err("RDP_CLIP_TOO_LARGE".into());
         }
@@ -436,6 +408,7 @@ impl Download {
         let mut dl = Self {
             dir: dir.clone(),
             out,
+            serial: crate::system::clipboard_serial(),
             list: Arc::clone(&list),
             queue: std::collections::VecDeque::new(),
             cur: None,
@@ -445,7 +418,6 @@ impl Download {
             total: 0,
             files_done: 0,
             files_total: 0,
-            used: HashSet::new(),
         };
         for (i, d) in list.files.iter().enumerate() {
             let Some(rel) = safe_rel(d) else {
@@ -453,16 +425,13 @@ impl Download {
                 continue;
             };
             if RemoteList::is_dir(d) {
-                let path = dir.join(&rel);
-                if let Err(e) = std::fs::create_dir_all(&path) {
+                dl.note_top(&rel);
+                if let Err(e) = std::fs::create_dir_all(dir.join(&rel)) {
                     discard(&dir);
                     return Err(e.to_string());
                 }
-                if rel.components().count() == 1 && !dl.tops.contains(&path) {
-                    dl.tops.push(path);
-                }
             } else {
-                dl.queue.push_back(i);
+                dl.queue.push_back((i, rel));
                 dl.total = dl.total.saturating_add(d.file_size.unwrap_or(0));
                 dl.files_total += 1;
             }
@@ -476,75 +445,58 @@ impl Download {
         Ok(dl)
     }
 
-    fn request(&mut self, flags: FileContentsFlags, position: u64, size: u32) -> FileContentsRequest {
-        let cur = self.cur.as_mut().expect("current file");
-        cur.stream_id = STREAM_SEQ.fetch_add(1, Ordering::Relaxed).max(1);
-        FileContentsRequest {
-            stream_id: cur.stream_id,
-            index: i32::try_from(cur.index).unwrap_or(i32::MAX),
-            flags,
-            position,
-            requested_size: size,
-            data_id: self.list.clip_data_id,
+    /// 맨 위 폴더를 옮길 것으로 적는다. 그 폴더를 만들기 전에 부른다.
+    /// 목록에 맨 위 폴더 없이 그 안의 폴더나 파일만 오기도 한다 (적어 두지 않으면 옮겨지지 않고 지워진다)
+    fn note_top(&mut self, rel: &Path) {
+        let top = self.dir.join(rel.iter().next().unwrap_or_default());
+        if !top.exists() {
+            self.tops.push(top);
         }
     }
 
     /// 다음에 보낼 요청 (지금 파일을 이어 받거나, 다음 파일을 시작)
     pub fn next(&mut self) -> Result<Step, String> {
         loop {
-            if let Some(cur) = &self.cur {
-                match cur.size {
-                    None => return Ok(Step::Request(self.request(FileContentsFlags::SIZE, 0, 8))),
-                    Some(size) if cur.offset < size => {
-                        let want = (size - cur.offset).min(u64::from(CHUNK)) as u32;
-                        let off = cur.offset;
-                        return Ok(Step::Request(self.request(FileContentsFlags::RANGE, off, want)));
-                    }
-                    Some(_) => {
-                        // 이 파일은 끝 (fsync는 하지 않는다: macOS에서 아주 느림)
-                        drop(self.cur.take());
-                        self.files_done += 1;
-                    }
+            if let Some(cur) = &mut self.cur {
+                // 크기를 모르면 크기부터, 알면 남은 내용을 조각으로 요청한다
+                let (flags, position, requested_size) = match cur.size {
+                    None => (FileContentsFlags::SIZE, 0, 8),
+                    Some(size) => (FileContentsFlags::RANGE, cur.offset, (size - cur.offset).min(u64::from(CHUNK)) as u32),
+                };
+                if requested_size > 0 {
+                    cur.stream_id = STREAM_SEQ.fetch_add(1, Ordering::Relaxed).max(1);
+                    return Ok(Step::Request(FileContentsRequest {
+                        stream_id: cur.stream_id,
+                        index: i32::try_from(cur.index).unwrap_or(i32::MAX),
+                        flags,
+                        position,
+                        requested_size,
+                        data_id: self.list.clip_data_id,
+                    }));
                 }
+                // 이 파일은 끝 (fsync는 하지 않는다: macOS에서 아주 느림)
+                self.cur = None;
+                self.files_done += 1;
             }
-            let Some(index) = self.queue.pop_front() else {
+            let Some((index, rel)) = self.queue.pop_front() else {
                 return Ok(Step::Finished);
             };
             if QUITTING.load(Ordering::Relaxed) {
                 return Err("quitting".into());
             }
-            let d = &self.list.files[index];
-            let size = d.file_size;
-            let Some(rel) = safe_rel(d) else { continue };
-            let path = self.unique(self.dir.join(&rel));
-            if let Some(parent) = path.parent().filter(|p| *p != self.dir) {
-                // 폴더는 목록에 없고 그 안의 파일만 온 경우: 여기서 만드는 폴더도 맨 위 항목으로 적어 둬야 옮겨진다
-                let top = self.dir.join(rel.iter().next().unwrap_or_default());
-                if !top.exists() {
-                    self.tops.push(top);
+            let size = self.list.files[index].file_size;
+            let path = unique(self.dir.join(&rel));
+            match path.parent() {
+                Some(parent) if parent != self.dir => {
+                    self.note_top(&rel);
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                _ => self.tops.push(path.clone()),
             }
             // 새 파일로만 만든다 (이미 있는 파일이나 링크를 따라가 덮어쓰지 않게)
             let file = File::options().write(true).create_new(true).open(&path).map_err(|e| e.to_string())?;
-            if path.parent() == Some(self.dir.as_path()) {
-                self.tops.push(path.clone());
-            }
             self.cur = Some(Current { index, path, file, size, offset: 0, stream_id: 0 });
         }
-    }
-
-    /// 같은 이름(대소문자 무시)이 이미 있으면 "이름 (2).확장자"처럼 바꾼다
-    fn unique(&mut self, path: PathBuf) -> PathBuf {
-        let key = |p: &Path| p.to_string_lossy().to_lowercase();
-        let mut candidate = path.clone();
-        let mut n = 2;
-        while self.used.contains(&key(&candidate)) || candidate.exists() {
-            candidate = path.with_file_name(numbered(&path, n, false));
-            n += 1;
-        }
-        self.used.insert(key(&candidate));
-        candidate
     }
 
     /// 잠금을 지원하지 않는 서버(xrdp 등)는 파일을 목록의 번호로만 찾는다. 받는 중에 원격이 다른 것을 복사하면
@@ -567,11 +519,13 @@ impl Download {
         let name = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let tops = std::mem::take(&mut self.tops);
         let mut missed = std::mem::take(&mut self.missed);
-        // 이미 사라진 것은 옮기기 전에 적는다. 대소문자만 다른 두 폴더는 디스크에서 하나라, 옮기는 도중에 없어지는 것은 정상이다
-        missed.extend(tops.iter().filter(|p| !p.exists()).map(name));
         let mut placed = Vec::with_capacity(tops.len());
         let mut failed = None;
-        for p in tops.iter().filter(|p| p.exists()) {
+        for p in &tops {
+            if !p.exists() {
+                missed.push(name(p)); // 받은 뒤에 백신이 지움 등
+                continue;
+            }
             match place(p, &self.out) {
                 Ok(to) => placed.push(to),
                 Err(e) => {
@@ -592,19 +546,15 @@ impl Download {
 
     /// 원격 응답 하나를 처리한다. 지금 기다리는 요청의 응답이 아니면 None
     pub fn on_response(&mut self, stream_id: u32, data: Option<&[u8]>) -> Option<Result<Step, String>> {
-        let cur = self.cur.as_mut()?;
-        if cur.stream_id != stream_id {
-            return None;
-        }
-        let Some(data) = data else {
+        let cur = self.cur.as_mut().filter(|c| c.stream_id == stream_id)?;
+        // 크기를 물었으면 8바이트, 내용을 물었으면 적어도 한 바이트가 와야 한다
+        let need = if cur.size.is_none() { 8 } else { 1 };
+        let Some(data) = data.filter(|d| d.len() >= need) else {
             return Some(Err(format!("RDP_CLIP_REMOTE_FAILED|{}", cur.path.file_name()?.to_string_lossy())));
         };
         match cur.size {
             None => {
-                let Some(bytes) = data.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()) else {
-                    return Some(Err("RDP_CLIP_BAD_SIZE".into()));
-                };
-                let size = u64::from_le_bytes(bytes);
+                let size = u64::from_le_bytes(*data.first_chunk()?);
                 if size > MAX_FILE {
                     return Some(Err("RDP_CLIP_TOO_LARGE".into()));
                 }
@@ -614,9 +564,6 @@ impl Download {
             Some(size) => {
                 let left = size - cur.offset;
                 let take = &data[..data.len().min(usize::try_from(left).unwrap_or(usize::MAX))];
-                if take.is_empty() {
-                    return Some(Err(format!("RDP_CLIP_REMOTE_FAILED|{}", cur.path.file_name()?.to_string_lossy())));
-                }
                 if let Err(e) = cur.file.write_all(take) {
                     return Some(Err(e.to_string()));
                 }

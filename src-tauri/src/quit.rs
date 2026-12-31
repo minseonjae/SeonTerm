@@ -75,7 +75,8 @@ fn ask_with_os(app: AppHandle) {
     if OPEN.swap(true, SeqCst) {
         return;
     }
-    let english = app.state::<crate::AppState>().session_store.blocking_lock().get_settings().language == "en";
+    // 저장소가 잠긴 채 멎었어도 창은 떠야 하므로 기다리지 않는다
+    let english = app.state::<crate::AppState>().session_store.try_lock().is_ok_and(|s| s.settings.language == "en");
     let (text, quit, cancel) = if english {
         ("SeonTerm is not responding. Quit anyway? Every open connection will be closed.", "Quit", "Cancel")
     } else {
@@ -87,7 +88,6 @@ fn ask_with_os(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         dialog = dialog.parent(&win);
     }
-    let app = app.clone();
     dialog.show(move |yes| {
         OPEN.store(false, SeqCst);
         if yes {
@@ -150,11 +150,11 @@ pub mod mac {
     }
 
     /// `[object name]`. 받는 것이 nil이면 0이나 nil이 나온다
-    unsafe fn send<R>(object: Id, name: &CStr) -> R {
+    pub unsafe fn send<R>(object: Id, name: &CStr) -> R {
         let f: extern "C" fn(Id, Sel) -> R = std::mem::transmute(objc_msgSend as *const ());
         f(object, sel_registerName(name.as_ptr()))
     }
-    unsafe fn class(name: &CStr) -> Id {
+    pub unsafe fn class(name: &CStr) -> Id {
         objc_getClass(name.as_ptr())
     }
 

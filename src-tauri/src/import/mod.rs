@@ -11,10 +11,11 @@ mod text;
 use crate::session::{Folder, PortForward, Session, SessionStore, SessionType};
 use crate::transfer::{key_of, ImportResult};
 use crate::AppState;
-use found::Found;
-pub use ssh_config::matches_glob;
+use found::{Found, Note};
+pub use ssh_config::{matches_glob, parse_hop};
+pub use text::percent_decode;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize)]
@@ -37,8 +38,8 @@ struct Item {
     folder: Vec<String>,
     kind: String,
     aliases: Vec<String>,
-    notes: Vec<(&'static str, String)>,
-    blocked: Option<(&'static str, String)>,
+    notes: Vec<Note>,
+    blocked: Option<Note>,
     /// 이름까지 같은 세션이 이미 있다
     have: bool,
     /// 이름만 다르고 주소가 같은 세션이 있으면 그 이름
@@ -66,7 +67,6 @@ fn default_config() -> PathBuf {
 
 fn source(app: &'static str, place: String, found: Vec<Found>) -> Source {
     let item = |f: Found| {
-        let blocked = f.blocked.is_some();
         let session_type = match f.session_type {
             Some("SFTP") => SessionType::SFTP,
             Some("FTP") => SessionType::FTP,
@@ -75,16 +75,12 @@ fn source(app: &'static str, place: String, found: Vec<Found>) -> Source {
             Some("S3") => SessionType::S3,
             _ => SessionType::SSH,
         };
-        let kind = match (&f.blocked, f.kind.is_empty()) {
-            (Some(("protocol", name)), _) => name.clone(),
-            (_, true) => "SSH".into(),
-            _ => f.kind.clone(),
-        };
-        let forwards = f.forwards.iter().map(|w| PortForward {
+        let kind = if f.kind.is_empty() { "SSH".into() } else { f.kind };
+        let forwards = f.forwards.into_iter().map(|w| PortForward {
             kind: w.kind.to_string(),
-            bind: w.bind.clone(),
+            bind: w.bind,
             port: w.port,
-            dest_host: w.dest_host.clone(),
+            dest_host: w.dest_host,
             dest_port: w.dest_port,
         });
         let mut session = Session {
@@ -102,7 +98,7 @@ fn source(app: &'static str, place: String, found: Vec<Found>) -> Source {
         };
         session.rdp.domain = f.domain;
         // SSH 설정의 GitHub 같은 항목은 터미널로 쓸 일이 없어 골라 두지 않는다
-        let checked = !blocked && session.username != "git";
+        let checked = f.blocked.is_none() && session.username != "git";
         Item { session, folder: f.folder, kind, aliases: f.aliases, notes: f.notes, blocked: f.blocked, have: false, same: String::new(), checked }
     };
     Source { app, place, items: found.into_iter().map(item).collect(), missing: vec![], bad_lines: 0, secrets: 0 }
@@ -136,8 +132,7 @@ fn places() -> moba::Places {
 
 /// MobaXterm 파일이 아니면 None
 fn from_moba(path: &Path, bytes: &[u8], korean: bool) -> Option<Source> {
-    let page = text::default_page(&[if korean { "ko" } else { "en" }]);
-    let parsed = moba::parse(&text::decode(bytes, None, page).text);
+    let parsed = moba::parse(&text::decode(bytes, korean));
     if !parsed.recognized {
         return None;
     }
@@ -158,17 +153,22 @@ fn mark(sources: &mut [Source], store: &SessionStore) {
     let all = store.get_all();
     let have: HashSet<_> = all.iter().map(key_of).collect();
     let address = |s: &Session| (format!("{:?}", s.session_type), s.host.to_lowercase(), s.port, s.username.clone());
+    let mut names = HashMap::new();
+    for s in &all {
+        names.entry(address(s)).or_insert(&s.name);
+    }
     for item in sources.iter_mut().flat_map(|s| &mut s.items) {
         item.have = have.contains(&key_of(&item.session));
-        let same = all.iter().find(|s| !item.have && item.blocked.is_none() && address(s) == address(&item.session));
-        item.same = same.map(|s| s.name.clone()).unwrap_or_default();
+        if let Some(name) = names.get(&address(&item.session)).filter(|_| !item.have && item.blocked.is_none()) {
+            item.same = name.to_string();
+        }
         item.checked &= !item.have && item.same.is_empty();
     }
 }
 
 async fn finish(state: &AppState, read: impl FnOnce(bool) -> Result<Vec<Source>, String> + Send + 'static) -> Result<Vec<Source>, String> {
     let korean = state.session_store.lock().await.settings.language != "en";
-    let mut sources = tauri::async_runtime::spawn_blocking(move || read(korean)).await.map_err(|e| e.to_string())??;
+    let mut sources = crate::local_fs::blocking(move || read(korean)).await?;
     mark(&mut sources, &*state.session_store.lock().await);
     Ok(sources)
 }
@@ -244,7 +244,7 @@ pub async fn import_add(state: tauri::State<'_, AppState>, items: Vec<Picked>, i
 }
 
 fn add(store: &mut SessionStore, items: Vec<Picked>, into: String, new_folder: String) -> ImportResult {
-    let mut result = ImportResult { added: 0, skipped: 0, invalid: 0, folders_added: 0 };
+    let mut result = ImportResult::default();
     // 그사이 지운 폴더면 맨 위에 넣는다
     let into = if store.get_folders().iter().any(|f| f.id == into) { into } else { String::new() };
     let mut have: HashSet<_> = store.get_all().iter().map(key_of).collect();

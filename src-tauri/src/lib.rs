@@ -1,3 +1,6 @@
+// 화면이 부르는 명령은 인자를 이름으로 받으므로 많아도 헷갈리지 않는다
+#![allow(clippy::too_many_arguments)]
+
 /// 개발 빌드에서만 터미널(표준 오류)에 진단 메시지를 낸다. 배포판에서는 아무것도 하지 않는다
 macro_rules! dlog {
     ($($arg:tt)*) => {
@@ -30,24 +33,21 @@ mod transfer;
 mod vnc;
 mod ws_auth;
 
-use monitor::MonitorManager;
 use session::SessionStore;
-use sftp::SftpManager;
 use ssh_logger::SshLogManager;
 use tokio::sync::Mutex;
-use vnc::VncManager;
 
 pub struct AppState {
-    pub sftp_manager: Mutex<SftpManager>,
+    pub sftp_manager: sftp::Conns<sftp::SftpConn>,
     pub session_store: Mutex<SessionStore>,
     pub ssh_log_manager: Mutex<SshLogManager>,
-    pub monitor_manager: Mutex<MonitorManager>,
-    pub vnc_manager: Mutex<VncManager>,
+    pub monitor_manager: Mutex<monitor::MonitorManager>,
+    pub vnc_manager: Mutex<vnc::VncManager>,
     pub pty_manager: pty::PtyManager,
     /// FTP 연결 (SFTP 명령이 세션 id로 찾아 FTP로 처리)
-    pub ftp_manager: ftp::FtpManager,
+    pub ftp_manager: sftp::Conns<ftp::FtpConn>,
     /// S3 연결 (SFTP 명령이 세션 id로 찾아 S3로 처리)
-    pub s3_manager: s3::S3Manager,
+    pub s3_manager: sftp::Conns<s3::S3Conn>,
 }
 
 /// macOS 메뉴: 앱(정보·숨기기·종료), 편집(복사·붙여넣기 — 입력칸에 필요), 윈도우(최소화·확대·전체 화면)
@@ -109,9 +109,7 @@ pub fn run() {
                 quit::mac::install(app.handle());
             }
             // 로그 실패를 화면에 알릴 수 있게 앱 핸들을 넘긴다
-            tauri::async_runtime::block_on(async {
-                tauri::Manager::state::<AppState>(app.handle()).ssh_log_manager.lock().await.set_app(handle.clone());
-            });
+            tauri::Manager::state::<AppState>(app.handle()).ssh_log_manager.blocking_lock().set_app(handle.clone());
             // 창은 숨긴 채로 시작하고 화면 코드(App.svelte)가 크기를 맞춘 뒤 보여 준다.
             // 화면 코드가 실패해도 창이 계속 숨어 있지 않도록 3초 뒤에 안 보이면 여기서 띄운다.
             std::thread::spawn(move || {
@@ -126,14 +124,14 @@ pub fn run() {
             Ok(())
         })
         .manage(AppState {
-            sftp_manager: Mutex::new(SftpManager::new()),
+            sftp_manager: Default::default(),
             session_store: Mutex::new(SessionStore::new()),
-            ssh_log_manager: Mutex::new(SshLogManager::new()),
-            monitor_manager: Mutex::new(MonitorManager::new()),
-            vnc_manager: Mutex::new(VncManager::new()),
-            pty_manager: pty::PtyManager::new(),
-            ftp_manager: ftp::FtpManager::new(),
-            s3_manager: s3::S3Manager::new(),
+            ssh_log_manager: Default::default(),
+            monitor_manager: Default::default(),
+            vnc_manager: Default::default(),
+            pty_manager: Default::default(),
+            ftp_manager: Default::default(),
+            s3_manager: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
             // Terminal (SSH는 시스템 ssh를 PTY로 실행)
@@ -167,12 +165,11 @@ pub fn run() {
             // Sessions / folders / settings
             session::get_sessions,
             session::save_session,
-            session::delete_session,
             session::save_sessions,
             session::delete_sessions,
             session::take_load_warning,
             session::get_folders,
-            session::save_folder,
+            session::save_folders,
             session::delete_folder,
             session::get_settings,
             session::save_settings,

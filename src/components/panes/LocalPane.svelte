@@ -8,6 +8,7 @@
   import * as api from '../../lib/api';
   import type { LocalEntry } from '../../lib/types';
   import FileList from './FileList.svelte';
+  import PaneBar from './PaneBar.svelte';
 
   let {
     canSend,
@@ -33,6 +34,7 @@
   let showHidden = $state(false);
   let loading = $state(false);
   let roots = $state<string[]>([]);
+  let fileList: FileList<LocalEntry>;
 
   const visibleFiles = $derived(showHidden ? files : files.filter((f) => !f.hidden));
   const selectedEntries = $derived(visibleFiles.filter((f) => selected.has(f.path)));
@@ -106,7 +108,7 @@
   }
 
   function send(items: LocalEntry[]) {
-    if (items.length && canSend) onsend(items.map((f) => f.path));
+    if (canSend) onsend(items.map((f) => f.path));
   }
 
   async function mkdir() {
@@ -115,7 +117,7 @@
     if (!name?.trim()) return;
     try {
       await api.localMkdir(path, name.trim());
-      await load(path);
+      await load(going);
     } catch (e) {
       app.toast(String(e), 'error');
     }
@@ -126,7 +128,7 @@
     if (!name?.trim() || name === f.name) return;
     try {
       await api.localRename(f.path, name.trim());
-      await load(path);
+      await load(going);
     } catch (e) {
       app.toast(String(e), 'error');
     }
@@ -142,7 +144,8 @@
       if (menu.length) menu.push({ divider: true });
       menu.push({ label: t('menu.rename'), icon: 'ti-edit', action: () => rename(f) });
     }
-    app.openMenu(e, menu);
+    if (menu.length) app.openMenu(e, menu);
+    else bgMenu(e); // 연결되지 않았을 때 여러 개를 골랐으면 넣을 것이 없다
   }
 
   function bgMenu(e: MouseEvent) {
@@ -157,7 +160,7 @@
   /** 끌기 시작: 누른 행이 선택에 없으면 그 행만 고른다 */
   function press(e: PointerEvent, f: LocalEntry) {
     onpress(e, () => {
-      if (!selected.has(f.path)) selected = new Set([f.path]);
+      if (!selected.has(f.path)) fileList.pickOne(f);
       return selectedEntries.length;
     });
   }
@@ -172,37 +175,36 @@
 </script>
 
 <div class="pane">
-  <div class="bar">
-    <span class="title"><i class="ti ti-device-desktop"></i>{t('sftp.localPane')}</span>
-    {#if multiRoot}
-      <select class="drive" title={t('sftp.drive')} value={currentRoot} onchange={async (e) => {
-          const sel = e.currentTarget;
-          // 드라이브를 읽지 못하면 선택 상자를 지금 드라이브로 되돌린다
-          if (!(await load(sel.value))) sel.value = currentRoot;
-        }}>
-        {#if !currentRoot}<option value="" disabled></option>{/if}
-        {#each roots as r}<option value={r}>{r.replace(/\\$/, '')}</option>{/each}
-      </select>
-    {/if}
-    <button class="icon-btn" title={t('sftp.up')} onclick={up} disabled={!parentPath}><i class="ti ti-arrow-up"></i></button>
-    <button class="icon-btn" title={t('sftp.home')} onclick={goHome}><i class="ti ti-home"></i></button>
-    <button class="icon-btn" title={t('sftp.refresh')} onclick={() => load(path)} disabled={!path}><i class="ti ti-refresh"></i></button>
-    <div class="path">
-      <i class="ti ti-folder"></i>
-      <input bind:value={pathInput} spellcheck="false" onkeydown={(e) => e.key === 'Enter' && !e.isComposing && pathInput.trim() && load(pathInput.trim())} />
-    </div>
-    <button class="icon-btn" class:on={showHidden} title={showHidden ? t('sftp.hideHidden') : t('sftp.showHidden')} onclick={() => (showHidden = !showHidden)}>
-      <i class="ti {showHidden ? 'ti-eye' : 'ti-eye-off'}"></i>
-    </button>
-    <button class="icon-btn" title={t('sftp.newFolder')} onclick={mkdir} disabled={!path}><i class="ti ti-folder-plus"></i></button>
-    <button class="btn small" disabled={!canSend || !selectedEntries.length} title={t('sftp.toRemote')} onclick={() => send(selectedEntries)}>
-      {t('sftp.sendRight')}{selectedEntries.length > 1 ? ` (${selectedEntries.length})` : ''}<i class="ti ti-arrow-right"></i>
-    </button>
-  </div>
+  <PaneBar bind:pathInput bind:showHidden {loading} ongo={(p) => p && load(p)}>
+    {#snippet lead()}
+      <span class="title"><i class="ti ti-device-desktop"></i>{t('sftp.localPane')}</span>
+      {#if multiRoot}
+        <select class="drive" title={t('sftp.drive')} value={currentRoot} onchange={async (e) => {
+            const sel = e.currentTarget;
+            // 드라이브를 읽지 못하면 선택 상자를 지금 드라이브로 되돌린다
+            if (!(await load(sel.value))) sel.value = currentRoot;
+          }}>
+          {#if !currentRoot}<option value="" disabled></option>{/if}
+          {#each roots as r}<option value={r}>{r.replace(/\\$/, '')}</option>{/each}
+        </select>
+      {/if}
+      <button class="icon-btn" title={t('sftp.up')} onclick={up} disabled={!parentPath}><i class="ti ti-arrow-up"></i></button>
+      <button class="icon-btn" title={t('sftp.home')} onclick={goHome}><i class="ti ti-home"></i></button>
+      <button class="icon-btn" title={t('sftp.refresh')} onclick={() => load(path)} disabled={!path}><i class="ti ti-refresh"></i></button>
+    {/snippet}
+    {#snippet tail()}
+      <button class="icon-btn" title={t('sftp.newFolder')} onclick={mkdir} disabled={!path}><i class="ti ti-folder-plus"></i></button>
+      <button class="btn small" disabled={!canSend || !selectedEntries.length} title={t('sftp.toRemote')} onclick={() => send(selectedEntries)}>
+        {t('sftp.sendRight')}{selectedEntries.length > 1 ? ` (${selectedEntries.length})` : ''}<i class="ti ti-arrow-right"></i>
+      </button>
+    {/snippet}
+  </PaneBar>
 
   <FileList
+    bind:this={fileList}
     entries={visibleFiles}
     bind:selected
+    folder={path}
     showUp={!!parentPath}
     compact
     showEmpty={!loading && !!path}
@@ -215,10 +217,6 @@
     onbgmenu={bgMenu}
     onpress={press}
   />
-
-  {#if loading}
-    <div class="busy"><div class="spinner small"></div></div>
-  {/if}
 </div>
 
 <style>
@@ -228,85 +226,10 @@
     flex-direction: column;
     min-width: 0;
     min-height: 0;
-    position: relative;
-  }
-  .bar {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 8px;
-    border-bottom: 1px solid var(--border);
-    flex-wrap: wrap;
-  }
-  .title {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 12px;
-    color: var(--text-dim);
-    margin-right: 4px;
-    white-space: nowrap;
   }
   .drive {
     height: 28px;
     padding: 0 4px;
     font-size: 12px;
-  }
-  .path {
-    flex: 1;
-    min-width: 120px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    background: var(--bg-input);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding-left: 8px;
-    color: var(--warn);
-    margin: 0 4px;
-  }
-  .path:focus-within {
-    border-color: var(--accent);
-  }
-  .path input {
-    flex: 1;
-    min-width: 0;
-    border: none;
-    background: none;
-    font-family: var(--font-mono);
-    font-size: 12px;
-    padding: 6px 8px 6px 0;
-  }
-  .icon-btn.on {
-    color: var(--accent);
-  }
-  .icon-btn:disabled {
-    opacity: 0.45;
-    cursor: default;
-  }
-  .btn.small {
-    height: 28px;
-    padding: 0 10px;
-    font-size: 12px;
-  }
-  .btn:disabled {
-    opacity: 0.45;
-    cursor: default;
-  }
-  .busy {
-    position: absolute;
-    right: 12px;
-    top: 52px;
-    display: flex;
-    align-items: center;
-    padding: 6px;
-    background: var(--bg-bar);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-  }
-  .spinner.small {
-    width: 14px;
-    height: 14px;
-    border-width: 2px;
   }
 </style>

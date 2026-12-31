@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Serialize)]
 pub struct LocalEntry {
     pub name: String,
     /// 전체 경로 (이 PC 형식 그대로)
@@ -22,27 +22,20 @@ pub struct LocalEntry {
     pub hidden: bool,
 }
 
-/// 파일 작업을 별도 스레드에서 실행
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+/// 파일 작업처럼 오래 걸리는 일을 별도 스레드에서 실행
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| format!("Internal error: {}", e))?
 }
 
-/// 입력한 경로를 정리한다. Windows에서 "C:"만 쓰면 그 드라이브의 루트("C:\")로 본다.
-/// 상대 경로는 어디를 가리킬지 알 수 없으므로 받지 않는다.
-fn normalize(path: &str) -> Result<PathBuf, String> {
-    let p = path.trim();
-    if p.is_empty() {
-        return Err("Empty path".into());
+/// 화면이 준 경로. 상대 경로(Windows의 "C:"도)는 어디를 가리킬지 알 수 없으므로 받지 않는다.
+/// 앞뒤 빈칸은 이름의 일부일 수 있어 그대로 둔다 (입력칸에 친 것은 화면이 다듬어 보낸다)
+fn absolute(path: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(path);
+    if p.is_absolute() {
+        Ok(p)
+    } else {
+        Err(format!("Not an absolute path: {}", path))
     }
-    #[cfg(windows)]
-    let owned = if p.len() == 2 && p.ends_with(':') { format!("{}\\", p) } else { p.to_string() };
-    #[cfg(not(windows))]
-    let owned = p.to_string();
-    let pb = PathBuf::from(owned);
-    if !pb.is_absolute() {
-        return Err(format!("Not an absolute path: {}", p));
-    }
-    Ok(pb)
 }
 
 /// 새 이름이 경로 조각 하나인지 확인 (폴더 구분자나 ".." 금지)
@@ -57,10 +50,7 @@ fn check_name(name: &str) -> Result<&str, String> {
 }
 
 fn format_time(t: std::time::SystemTime) -> String {
-    match t.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => crate::sftp::format_time(d.as_secs() as i64),
-        Err(_) => String::new(),
-    }
+    t.duration_since(std::time::UNIX_EPOCH).map(|d| crate::sftp::format_time(d.as_secs() as i64)).unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -99,7 +89,7 @@ pub fn local_home() -> Result<String, String> {
 /// 폴더 안 목록. 정보를 읽을 수 없는 항목은 목록 전체를 실패시키지 않고 건너뛴다.
 #[tauri::command]
 pub async fn local_list_dir(path: String) -> Result<Vec<LocalEntry>, String> {
-    let dir = normalize(&path)?;
+    let dir = absolute(&path)?;
     blocking(move || {
         let rd = std::fs::read_dir(&dir).map_err(|e| format!("Failed to list {}: {}", dir.display(), e))?;
         let mut out = Vec::new();
@@ -107,8 +97,10 @@ pub async fn local_list_dir(path: String) -> Result<Vec<LocalEntry>, String> {
             let full = e.path();
             // 링크 정보 (숨김 속성은 링크 자신의 것)
             let Ok(own) = e.metadata() else { continue };
-            // 링크는 대상까지 따라가서 폴더인지 정한다. 대상이 없는 링크는 링크 자체를 파일로 보여 준다
-            let meta = std::fs::metadata(&full).unwrap_or_else(|_| own.clone());
+            // 링크는 대상까지 따라가서 폴더인지 정한다. 대상이 없는 링크는 링크 자체를 파일로 보여 준다.
+            // 링크가 아니면 다시 읽지 않는다 (Windows는 다시 읽을 때 파일을 하나씩 열어, 네트워크 드라이브에서는 오래 걸린다)
+            let target = if own.is_symlink() { std::fs::metadata(&full).ok() } else { None };
+            let meta = target.as_ref().unwrap_or(&own);
             let name = e.file_name().to_string_lossy().to_string();
             out.push(LocalEntry {
                 hidden: name.starts_with('.') || hidden_attr(&own),
@@ -129,8 +121,7 @@ pub async fn local_list_dir(path: String) -> Result<Vec<LocalEntry>, String> {
 /// 상위 폴더 (드라이브·파일 시스템의 루트면 None)
 #[tauri::command]
 pub fn local_parent(path: String) -> Option<String> {
-    let p = normalize(&path).ok()?;
-    p.parent().filter(|x| !x.as_os_str().is_empty()).map(|x| x.to_string_lossy().to_string())
+    absolute(&path).ok()?.parent().map(|x| x.to_string_lossy().to_string())
 }
 
 /// 고를 수 있는 루트: Windows는 있는 드라이브("C:\" 등), 그 외는 "/"
@@ -139,10 +130,12 @@ pub async fn local_roots() -> Result<Vec<String>, String> {
     blocking(|| {
         #[cfg(windows)]
         {
-            Ok((b'A'..=b'Z')
+            // 끊긴 네트워크 드라이브는 있는지 보는 데만 수십 초가 걸리기도 한다. 하나씩 보면 그 시간이 모두 더해지므로 함께 본다
+            let checks: Vec<_> = (b'A'..=b'Z')
                 .map(|c| format!("{}:\\", c as char))
-                .filter(|r| Path::new(r).exists())
-                .collect())
+                .map(|r| std::thread::spawn(move || Path::new(&r).exists().then_some(r)))
+                .collect();
+            Ok(checks.into_iter().filter_map(|t| t.join().ok().flatten()).collect())
         }
         #[cfg(not(windows))]
         {
@@ -152,34 +145,30 @@ pub async fn local_roots() -> Result<Vec<String>, String> {
     .await
 }
 
-/// 새 폴더 (dir 아래에 name). 만든 폴더의 전체 경로를 돌려준다
+/// 새 폴더 (dir 아래에 name)
 #[tauri::command]
-pub async fn local_mkdir(dir: String, name: String) -> Result<String, String> {
-    let target = normalize(&dir)?.join(check_name(&name)?);
+pub async fn local_mkdir(dir: String, name: String) -> Result<(), String> {
+    let target = absolute(&dir)?.join(check_name(&name)?);
     blocking(move || {
         if target.exists() {
             return Err(format!("Already exists: {}", target.display()));
         }
-        std::fs::create_dir(&target).map_err(|e| format!("Failed to create folder {}: {}", target.display(), e))?;
-        Ok(target.to_string_lossy().to_string())
+        std::fs::create_dir(&target).map_err(|e| format!("Failed to create folder {}: {}", target.display(), e))
     })
     .await
 }
 
 /// 이름 바꾸기 (같은 폴더 안에서). 같은 이름이 이미 있으면 덮어쓰지 않고 실패한다
 #[tauri::command]
-pub async fn local_rename(path: String, new_name: String) -> Result<String, String> {
-    let old = normalize(&path)?;
-    let name = check_name(&new_name)?.to_string();
-    let parent: PathBuf = old.parent().map(Path::to_path_buf).ok_or("Cannot rename a root folder")?;
-    let target = parent.join(name);
+pub async fn local_rename(path: String, new_name: String) -> Result<(), String> {
+    let old = absolute(&path)?;
+    let target = old.parent().ok_or("Cannot rename a root folder")?.join(check_name(&new_name)?);
     blocking(move || {
         // 대소문자만 바꾸는 경우(대소문자를 구분하지 않는 디스크에서는 같은 파일로 보임)는 허용
         if target.symlink_metadata().is_ok() && !same_file(&old, &target) {
             return Err(format!("Already exists: {}", target.display()));
         }
-        std::fs::rename(&old, &target).map_err(|e| format!("Failed to rename {}: {}", old.display(), e))?;
-        Ok(target.to_string_lossy().to_string())
+        std::fs::rename(&old, &target).map_err(|e| format!("Failed to rename {}: {}", old.display(), e))
     })
     .await
 }

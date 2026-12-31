@@ -63,6 +63,7 @@ function keyName(e: KeyboardEvent): string {
     Backslash: '\\',
     NumpadAdd: '=',
     NumpadSubtract: '-',
+    Space: 'Space',
   };
   return map[c] ?? (e.key.length === 1 ? e.key.toUpperCase() : e.key);
 }
@@ -80,7 +81,7 @@ export function effectiveShortcuts(custom: Record<string, string> | undefined): 
   const out = { ...DEFAULT_SHORTCUTS };
   for (const id of ACTION_IDS) {
     const v = custom?.[id];
-    if (v && v.trim()) out[id] = v.trim();
+    if (v?.trim()) out[id] = v.trim().replace(/\+$/, '+Space'); // 0.2.4까지는 스페이스를 빈칸으로 적었다
   }
   return out;
 }

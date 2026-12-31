@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use crate::session::{Folder, Session, SessionStore};
 use crate::AppState;
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct ImportResult {
     pub added: usize,
     pub skipped: usize,
@@ -28,37 +28,31 @@ pub async fn export_sessions(
     path: String,
     include_passwords: bool,
 ) -> Result<usize, String> {
-    let store = state.session_store.lock().await;
-    let mut folders = store.get_folders();
+    // 복사만 하고 바로 놓는다. 네트워크 폴더에 오래 쓰는 동안 다른 탭의 접속과 저장이 기다리지 않게
+    let (mut folders, mut sessions) = {
+        let store = state.session_store.lock().await;
+        (store.get_folders(), store.get_all())
+    };
     folders.sort_by(|a, b| a.name.cmp(&b.name));
-    let sessions: Vec<Session> = store
-        .get_all()
-        .into_iter()
-        .map(|mut s| {
-            if !include_passwords {
-                s.password.clear();
-                s.jump_password.clear();
-            }
-            s
-        })
-        .collect();
-    let count = sessions.len();
+    if !include_passwords {
+        for s in &mut sessions {
+            s.password.clear();
+            s.jump_password.clear();
+        }
+    }
 
-    let exported_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let doc = json!({
         "app": "SeonTerm",
         "format": 1,
-        "exported_at": exported_at,
+        "exported_at": crate::ssh_logger::now_secs(),
         "include_passwords": include_passwords,
         "folders": folders,
         "sessions": sessions,
     });
     let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-    crate::session::write_private(std::path::Path::new(&path), text.as_bytes()).map_err(|e| format!("Failed to write {}: {}", path, e))?;
-    Ok(count)
+    let write = move || crate::session::write_private(std::path::Path::new(&path), text.as_bytes()).map_err(|e| format!("Failed to write {}: {}", path, e));
+    crate::local_fs::blocking(write).await?;
+    Ok(sessions.len())
 }
 
 /// 배열이든 id→객체 맵이든 항목 목록으로 꺼낸다
@@ -77,7 +71,7 @@ pub fn key_of(s: &Session) -> (String, String, String, u16, String) {
 
 #[tauri::command]
 pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) -> Result<ImportResult, String> {
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {}", path, e))?;
+    let text = tokio::fs::read_to_string(&path).await.map_err(|e| format!("Failed to read {}: {}", path, e))?;
     let doc: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("Not a valid session file (JSON): {}", e))?;
 
@@ -96,7 +90,7 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
 
 /// 파일에서 읽은 항목들을 목록에 합친다
 fn merge(store: &mut SessionStore, raw_sessions: Vec<Value>, raw_folders: Vec<Value>) -> ImportResult {
-    let mut result = ImportResult { added: 0, skipped: 0, invalid: 0, folders_added: 0 };
+    let mut result = ImportResult::default();
 
     // 폴더: 상위 폴더부터 차례로 처리. 같은 위치에 같은 이름이 있으면 재사용, 없으면 새로 만든다 (옛 id → 새 id)
     let mut pending: Vec<Folder> = raw_folders
@@ -136,19 +130,14 @@ fn merge(store: &mut SessionStore, raw_sessions: Vec<Value>, raw_folders: Vec<Va
         pending = rest;
     }
 
-    let mut existing: HashSet<(String, String, String, u16, String)> = store.get_all().iter().map(key_of).collect();
+    let mut existing: HashSet<_> = store.get_all().iter().map(key_of).collect();
 
     for raw in raw_sessions {
-        let Ok(mut s) = serde_json::from_value::<Session>(raw) else {
+        let Some(mut s) = serde_json::from_value::<Session>(raw).ok().filter(|s| !s.host.trim().is_empty()) else {
             result.invalid += 1;
             continue;
         };
-        if s.host.trim().is_empty() {
-            result.invalid += 1;
-            continue;
-        }
-        let key = key_of(&s);
-        if existing.contains(&key) {
+        if !existing.insert(key_of(&s)) {
             result.skipped += 1;
             continue;
         }
@@ -156,7 +145,6 @@ fn merge(store: &mut SessionStore, raw_sessions: Vec<Value>, raw_folders: Vec<Va
         s.order = 0; // 맨 뒤에 붙임
         s.folder = folder_map.get(&s.folder).cloned().unwrap_or_default();
         store.insert_session(s);
-        existing.insert(key);
         result.added += 1;
     }
     result

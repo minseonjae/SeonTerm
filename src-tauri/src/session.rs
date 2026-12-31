@@ -2,59 +2,53 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use tauri::Manager;
 use uuid::Uuid;
 
 use crate::AppState;
 
 /// 파일을 쓴다. macOS·Linux에서는 본인만 읽을 수 있게(0600) 만든다 (비밀번호가 들어 있을 수 있음)
 pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-        // mode()는 새로 만들 때만 적용되므로, 이미 있던 파일(예: 0644)도 0600으로 바꾼다
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        f.write_all(data)?;
-        f.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::Write;
-        let mut f = fs::File::create(path)?;
-        f.write_all(data)?;
-        f.sync_all()
-    }
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut f = options.write(true).create(true).truncate(true).open(path)?;
+    // mode()는 새로 만들 때만 적용되므로, 이미 있던 파일(예: 0644)도 0600으로 바꾼다
+    #[cfg(unix)]
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(data)?;
+    f.sync_all()
 }
 
-/// 임시 파일에 다 쓴 뒤 이름을 바꿔 교체한다 (쓰는 도중 앱이 꺼져도 원래 파일은 그대로 남음)
+/// 임시 파일에 다 쓴 뒤 이름을 바꿔 교체한다 (쓰는 도중 앱이 꺼져도 원래 파일은 그대로 남음).
+/// Windows에서는 백신이나 색인 프로그램이 파일을 잠깐 잡고 있으면 이름 바꾸기가 거부되므로 조금 기다려 다시 해 본다
 pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    // 심볼릭 링크면(동기화 폴더에 둔 파일을 이어 놓은 경우 등) 링크 자리에 새 파일을 놓지 않고 가리키는 파일을 바꾼다
+    let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     write_private(&tmp, data)?;
-    fs::rename(&tmp, path)
+    let mut tries = if cfg!(windows) { 5 } else { 0 };
+    loop {
+        match fs::rename(&tmp, path) {
+            Err(_) if tries > 0 => tries -= 1,
+            r => return r,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
 }
 
-/// 앱 설정 폴더 (<OS 설정 폴더>/seonterm).
-/// 예전 이름(sunjterm) 폴더만 있으면 그 안의 파일을 새 폴더로 한 번 복사해 온다.
+/// 앱 설정 폴더 (<OS 설정 폴더>/seonterm)
 pub fn app_config_dir() -> PathBuf {
-    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("seonterm");
-    let legacy = base.join("sunjterm");
-    if !dir.exists() && legacy.is_dir() && fs::create_dir_all(&dir).is_ok() {
-        for e in fs::read_dir(&legacy).into_iter().flatten().flatten() {
-            if e.path().is_file() {
-                let _ = fs::copy(e.path(), dir.join(e.file_name()));
-            }
-        }
-    }
+    let dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("seonterm");
     fs::create_dir_all(&dir).ok();
     dir
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
     pub name: String,
@@ -123,7 +117,7 @@ pub struct Session {
 }
 
 /// SSH 포트 포워딩 하나. 예전 세션 파일에는 없으므로 모든 필드에 기본값이 있다.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PortForward {
     /// "L"(로컬), "R"(원격), "D"(동적 SOCKS)
@@ -139,7 +133,7 @@ pub struct PortForward {
 }
 
 /// RDP 접속 옵션. 예전 세션 파일에는 없으므로 모든 필드에 기본값이 있다.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RdpOptions {
     /// "fit"(창 크기에 맞춤) 또는 "1280x720" 같은 고정 해상도, "custom"
@@ -181,7 +175,7 @@ impl Default for RdpOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Folder {
     pub id: String,
     pub name: String,
@@ -193,74 +187,38 @@ pub struct Folder {
     pub order: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)] // 예전 버전의 파일에 없는 항목은 아래 Default의 값이 된다
 pub struct AppSettings {
     pub font_family: String,
     pub font_size: u8,
-    #[serde(default)]
     pub enable_ssh_log: bool,
-    #[serde(default)]
     pub ssh_log_directory: String,
-    #[serde(default)]
     pub enable_sftp_log: bool,
-    #[serde(default)]
     pub sftp_log_directory: String,
-    #[serde(default)]
     pub ssh_log_filename_format: String,
-    #[serde(default)]
     pub sftp_log_filename_format: String,
-    #[serde(default = "default_language")]
     pub language: String,
     /// 터미널 출력의 ERROR/WARN/OK 등 키워드 색 강조
-    #[serde(default)]
     pub highlight_keywords: bool,
     /// 다음 실행 때 열려 있던 탭 다시 열기 (기본 꺼짐: 켜 두면 다시 켤 때 탭이 모두 다시 접속함)
-    #[serde(default)]
     pub restore_tabs: bool,
     /// "dark" | "light" | "system"
-    #[serde(default = "default_theme")]
     pub theme: String,
     /// 탭 위치: "top" | "left" | "right" (모르는 값은 화면에서 위쪽으로 본다)
-    #[serde(default = "default_tab_position")]
     pub tab_position: String,
     /// 사용자 지정 단축키 (동작 이름 → "Ctrl+Shift+N" 형식). 없으면 기본값
-    #[serde(default)]
-    pub shortcuts: std::collections::BTreeMap<String, String>,
+    pub shortcuts: BTreeMap<String, String>,
     /// 터미널 출력 최대 줄 수 (화면에 남겨 두는 양)
-    #[serde(default = "default_scrollback")]
     pub scrollback: u32,
     /// macOS: Option 키를 Meta로 (Option+B/F 단어 이동 등)
-    #[serde(default)]
     pub mac_option_meta: bool,
     /// SFTP 탭에서 왼쪽에 내 PC 파일 함께 보기
-    #[serde(default = "default_true")]
     pub sftp_local_pane: bool,
     /// 로컬 터미널 기본 셸 id (shells::list_shells의 id). 비어 있으면 OS 기본 셸
-    #[serde(default)]
     pub default_shell: String,
     /// 창의 닫기 단추나 메뉴로 끌 때 물어보기 (키로 끌 때는 늘 묻는다. quit.rs)
-    #[serde(default = "default_true")]
     pub confirm_close: bool,
-}
-
-fn default_scrollback() -> u32 {
-    10000
-}
-
-fn default_language() -> String {
-    "ko".to_string()
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_theme() -> String {
-    "dark".to_string()
-}
-
-fn default_tab_position() -> String {
-    "top".to_string()
 }
 
 impl Default for AppSettings {
@@ -272,15 +230,15 @@ impl Default for AppSettings {
             ssh_log_directory: "".to_string(),
             enable_sftp_log: false,
             sftp_log_directory: "".to_string(),
-            ssh_log_filename_format: "{T}_{A}_{U}_{Y}-{M}-{D}_{H}-{m}-{s}".to_string(),
-            sftp_log_filename_format: "{T}_{A}_{U}_{Y}-{M}-{D}_{H}-{m}-{s}".to_string(),
+            ssh_log_filename_format: crate::ssh_logger::DEFAULT_LOG_NAME.to_string(),
+            sftp_log_filename_format: crate::ssh_logger::DEFAULT_LOG_NAME.to_string(),
             language: "ko".to_string(),
             highlight_keywords: false,
             restore_tabs: false,
-            theme: default_theme(),
-            tab_position: default_tab_position(),
+            theme: "dark".to_string(),
+            tab_position: "top".to_string(),
             shortcuts: Default::default(),
-            scrollback: default_scrollback(),
+            scrollback: 10000,
             mac_option_meta: false,
             sftp_local_pane: true,
             default_shell: String::new(),
@@ -289,6 +247,8 @@ impl Default for AppSettings {
     }
 }
 
+/// 이름은 저장 파일과 화면이 쓰는 글자 그대로다
+#[allow(clippy::upper_case_acronyms)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub enum SessionType {
     #[default]
@@ -301,7 +261,6 @@ pub enum SessionType {
     AI,
 }
 
-#[derive(Debug)]
 pub struct SessionStore {
     sessions: HashMap<String, Session>,
     folders: HashMap<String, Folder>,
@@ -331,14 +290,12 @@ struct MainFile<'a> {
 /// (예전에는 세션 하나만 잘못돼도 목록 전체가 빈 것으로 읽힌 뒤 그대로 저장돼 모두 사라졌음)
 fn read_map<T: serde::de::DeserializeOwned>(v: Option<&serde_json::Value>, broken: &mut bool) -> HashMap<String, T> {
     let mut out = HashMap::new();
-    if let Some(obj) = v.and_then(|v| v.as_object()) {
-        for (k, item) in obj {
-            match serde_json::from_value::<T>(item.clone()) {
-                Ok(x) => {
-                    out.insert(k.clone(), x);
-                }
-                Err(_) => *broken = true,
+    for (k, item) in v.and_then(|v| v.as_object()).into_iter().flatten() {
+        match T::deserialize(item) {
+            Ok(x) => {
+                out.insert(k.clone(), x);
             }
+            Err(_) => *broken = true,
         }
     }
     out
@@ -346,7 +303,7 @@ fn read_map<T: serde::de::DeserializeOwned>(v: Option<&serde_json::Value>, broke
 
 impl SessionStore {
     pub fn new() -> Self {
-        let file_path = Self::get_config_path();
+        let file_path = app_config_dir().join("sessions.json");
         let mut store = SessionStore {
             sessions: HashMap::new(),
             folders: HashMap::new(),
@@ -362,17 +319,13 @@ impl SessionStore {
         store
     }
 
-    fn get_config_path() -> PathBuf {
-        app_config_dir().join("sessions.json")
-    }
-
     /// 파일을 읽는다. 없으면 None. JSON이 깨졌거나(저장 도중 꺼짐 등) 최상위가 객체가 아니면(null, [] 등) 원본을 백업해 두고 None.
     /// 백업이 있으므로 다음 저장이 원본을 덮어써도 데이터가 사라지지 않는다
     fn read_store(&mut self, path: &std::path::Path) -> Option<serde_json::Value> {
         if !path.exists() {
             return None;
         }
-        let store = fs::read_to_string(path).ok().and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok()).filter(|v| v.is_object());
+        let store = fs::read_to_string(path).ok().and_then(|data| serde_json::from_str::<serde_json::Value>(data.trim_start_matches('\u{feff}')).ok()).filter(|v| v.is_object());
         if store.is_none() {
             self.backup_broken_file(path, true);
         }
@@ -385,15 +338,12 @@ impl SessionStore {
             return;
         };
         let mut broken = false;
-        if store.get("sessions").is_some_and(|s| s.is_object()) {
-            self.sessions = read_map(store.get("sessions"), &mut broken);
-        } else {
-            // 폴더·설정이 없던 옛 형식: 최상위가 바로 세션 목록
-            self.sessions = read_map(Some(&store), &mut broken);
-        }
+        // "sessions"가 없으면 폴더·설정이 없던 옛 형식: 최상위가 바로 세션 목록
+        let sessions = store.get("sessions").filter(|s| s.is_object()).unwrap_or(&store);
+        self.sessions = read_map(Some(sessions), &mut broken);
         self.folders = read_map(store.get("folders"), &mut broken);
         if let Some(settings) = store.get("settings") {
-            match serde_json::from_value(settings.clone()) {
+            match AppSettings::deserialize(settings) {
                 Ok(x) => self.settings = x,
                 Err(_) => broken = true,
             }
@@ -429,20 +379,15 @@ impl SessionStore {
         let prefix = format!("{file}.broken-");
         // 원본을 읽지 못했으면(다른 프로그램이 잠금 등) 내용을 비교할 수 없으므로 기존 백업을 찾지 않는다
         let original = fs::read(path).ok();
-        let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let existing = original.as_ref().and_then(|original| {
-            fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+            fs::read_dir(path.parent()?).ok()?.flatten().map(|e| e.path()).find(|p| {
                 p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)) && fs::read(p).is_ok_and(|d| &d == original)
             })
         });
         let (backup, backed_up) = match existing {
             Some(p) => (p, true),
             None => {
-                let secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let backup = path.with_file_name(format!("{prefix}{secs}"));
+                let backup = path.with_file_name(format!("{prefix}{}", crate::ssh_logger::now_secs()));
                 let ok = fs::copy(path, &backup).is_ok();
                 (backup, ok)
             }
@@ -461,11 +406,6 @@ impl SessionStore {
             Some(before) => format!("{before}\n{warning}"),
             None => warning,
         });
-    }
-
-    /// 시작할 때 남긴 안내를 꺼낸다 (한 번만)
-    pub fn take_load_warning(&mut self) -> Option<String> {
-        self.load_warning.take()
     }
 
     /// AI 세션 파일에 쓰는 글. AI 세션이 없으면 빈 글
@@ -521,10 +461,6 @@ impl SessionStore {
         Ok(out)
     }
 
-    pub fn add(&mut self, session: Session) -> Result<Session, String> {
-        self.change(|s| s.insert_session(session))
-    }
-
     /// 저장하지 않고 넣기만 한다 (change 안에서 쓴다)
     pub fn insert_session(&mut self, mut session: Session) -> Session {
         if session.id.is_empty() {
@@ -539,20 +475,9 @@ impl SessionStore {
         session
     }
 
-    pub fn remove(&mut self, id: &str) -> Result<bool, String> {
-        if !self.sessions.contains_key(id) {
-            return Ok(false);
-        }
-        self.change(|s| s.sessions.remove(id).is_some())
-    }
-
     // Folders
     pub fn get_folders(&self) -> Vec<Folder> {
         self.folders.values().cloned().collect()
-    }
-
-    pub fn save_folder(&mut self, folder: Folder) -> Result<Folder, String> {
-        self.change(|s| s.insert_folder(folder))
     }
 
     /// 저장하지 않고 넣기만 한다 (change 안에서 쓴다)
@@ -570,9 +495,9 @@ impl SessionStore {
     }
 
     /// 폴더와 그 하위 폴더, 그 안의 세션을 모두 지운다
-    pub fn delete_folder(&mut self, id: &str) -> Result<bool, String> {
+    pub fn delete_folder(&mut self, id: &str) -> Result<(), String> {
         if !self.folders.contains_key(id) {
-            return Ok(false);
+            return Ok(());
         }
         let mut ids: HashSet<String> = HashSet::from([id.to_string()]);
         loop {
@@ -589,7 +514,6 @@ impl SessionStore {
         self.change(|s| {
             s.folders.retain(|k, _| !ids.contains(k));
             s.sessions.retain(|_, x| !ids.contains(&x.folder));
-            true
         })
     }
 
@@ -597,39 +521,26 @@ impl SessionStore {
     pub fn get_settings(&self) -> AppSettings {
         self.settings.clone()
     }
-
-    pub fn save_settings(&mut self, settings: AppSettings) -> Result<(), String> {
-        self.change(|s| s.settings = settings)
-    }
 }
 
 #[tauri::command]
-pub async fn get_settings(app: tauri::AppHandle) -> Result<AppSettings, String> {
-    let state = app.state::<crate::AppState>();
-    let store = state.session_store.lock().await;
-    Ok(store.get_settings())
+pub async fn get_settings(state: tauri::State<'_, AppState>) -> Result<AppSettings, String> {
+    Ok(state.session_store.lock().await.get_settings())
 }
 
 #[tauri::command]
-pub async fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), String> {
-    let state = app.state::<crate::AppState>();
-    let mut store = state.session_store.lock().await;
-    store.save_settings(settings)
+pub async fn save_settings(state: tauri::State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+    state.session_store.lock().await.change(|store| store.settings = settings)
 }
 
 #[tauri::command]
 pub async fn get_sessions(state: tauri::State<'_, AppState>) -> Result<Vec<Session>, String> {
-    let store = state.session_store.lock().await;
-    Ok(store.get_all())
+    Ok(state.session_store.lock().await.get_all())
 }
 
 #[tauri::command]
-pub async fn save_session(
-    state: tauri::State<'_, AppState>,
-    session: Session,
-) -> Result<Session, String> {
-    let mut store = state.session_store.lock().await;
-    store.add(session)
+pub async fn save_session(state: tauri::State<'_, AppState>, session: Session) -> Result<Session, String> {
+    state.session_store.lock().await.change(|store| store.insert_session(session))
 }
 
 /// 여러 세션을 넣고 파일은 한 번만 저장한다 (순서 바꾸기·일괄 생성·여러 개 이동)
@@ -643,48 +554,35 @@ pub async fn save_sessions(state: tauri::State<'_, AppState>, sessions: Vec<Sess
     })
 }
 
-/// 여러 세션을 지우고 파일은 한 번만 저장한다
+/// 세션을 지운다 (여럿이어도 파일은 한 번만 저장한다)
 #[tauri::command]
 pub async fn delete_sessions(state: tauri::State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
     let mut store = state.session_store.lock().await;
     store.change(|store| store.sessions.retain(|id, _| !ids.contains(id)))
 }
 
+/// 폴더를 넣는다 (여럿이어도 파일은 한 번만 저장한다)
+#[tauri::command]
+pub async fn save_folders(state: tauri::State<'_, AppState>, folders: Vec<Folder>) -> Result<(), String> {
+    state.session_store.lock().await.change(|store| {
+        for f in folders {
+            store.insert_folder(f);
+        }
+    })
+}
+
 /// sessions.json을 다 읽지 못했을 때의 안내 (없으면 null)
 #[tauri::command]
 pub async fn take_load_warning(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
-    Ok(state.session_store.lock().await.take_load_warning())
-}
-
-#[tauri::command]
-pub async fn delete_session(
-    state: tauri::State<'_, AppState>,
-    id: String,
-) -> Result<bool, String> {
-    let mut store = state.session_store.lock().await;
-    store.remove(&id)
+    Ok(state.session_store.lock().await.load_warning.take())
 }
 
 #[tauri::command]
 pub async fn get_folders(state: tauri::State<'_, AppState>) -> Result<Vec<Folder>, String> {
-    let store = state.session_store.lock().await;
-    Ok(store.get_folders())
+    Ok(state.session_store.lock().await.get_folders())
 }
 
 #[tauri::command]
-pub async fn save_folder(
-    state: tauri::State<'_, AppState>,
-    folder: Folder,
-) -> Result<Folder, String> {
-    let mut store = state.session_store.lock().await;
-    store.save_folder(folder)
-}
-
-#[tauri::command]
-pub async fn delete_folder(
-    state: tauri::State<'_, AppState>,
-    id: String,
-) -> Result<bool, String> {
-    let mut store = state.session_store.lock().await;
-    store.delete_folder(&id)
+pub async fn delete_folder(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    state.session_store.lock().await.delete_folder(&id)
 }

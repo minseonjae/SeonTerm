@@ -24,7 +24,7 @@
   const before = origin;
   $effect(() => {
     el.querySelector<HTMLElement>('.item')?.focus();
-    return () => app.returnFocus(before && !el.contains(before) ? before : null);
+    return () => app.returnFocus(before);
   });
 
   function close() {
@@ -32,7 +32,7 @@
   }
 
   function onWindowDown(e: MouseEvent) {
-    if (el && !el.contains(e.target as Node)) close();
+    if (!el.contains(e.target as Node)) close();
   }
 
   // 메뉴가 떠 있는 동안 키는 메뉴가 받는다 (뒤의 터미널로 Esc 등이 가지 않게)

@@ -9,9 +9,8 @@
   import { WebglAddon } from '@xterm/addon-webgl';
   import { createHighlighter } from '../../lib/highlight';
   import { resolveTheme, TERMINAL_THEMES } from '../../lib/theme';
-  import { asksFor, changedKey, type ChangedKey } from '../../lib/hostkey';
+  import { asksFor, changedKey, ESCAPES, type ChangedKey } from '../../lib/hostkey';
   import { IS_MAC } from '../../lib/shortcuts';
-  import type { UnlistenFn } from '@tauri-apps/api/event';
   import { app, LINE_END, MOUSE_REPORT, SOFT_ENTER, TEXT_INPUT, typedLength, type CursorState, type InputAim } from '../../lib/state.svelte';
   import { canTakeFocus, modalOpen, namingTab } from '../Modal.svelte';
   import { t } from '../../lib/i18n';
@@ -43,6 +42,12 @@
   let tailLine = '';
   /** tailLine에서 이스케이프 시퀀스를 떼기 전의 원본 (시퀀스가 조각 사이에서 잘려도 이어서 떼어 내기 위해) */
   let tailRaw = '';
+  /** 대상이 아닌 서버(점프 서버)가 묻고 있는가: ssh는 서버의 질문 앞에 "(사용자@호스트) "를 붙인다.
+   *  질문에는 줄바꿈도 넣을 수 있으므로, 답할 때까지는 그 뒤의 글도 그 서버가 보낸 것으로 본다. 그 앞에 대상 서버의 이름이 나온 것은
+   *  믿지 않는다: 점프 서버가 배너나 안내 글로 찍어 놓고 물을 수 있다 */
+  let jumpAsks = false;
+  /** 마지막 줄이 이미 답한 질문인가 (다음 줄부터 jumpAsks를 찾는다) */
+  let answered = false;
   /** 지금 줄에 치기 시작한 글자(text)와 치기 직전의 마지막 줄(before). 아직 치지 않았으면 null.
    *  신원 확인의 "yes"처럼 친 글자가 화면에 찍히면 tailLine 끝이 달라져, 질문인지 프롬프트인지 알아볼 수 없기 때문 */
   let typing: { before: string; text: string } | null = null;
@@ -80,7 +85,6 @@
   let activeAt = 0;
   /** tmux 등의 안인가. 셸이 쉬고 있어도 늘 대체 화면이고, 맨 아랫줄은 tmux의 상태 줄이다 */
   let inTmux = false;
-  let unlisten: UnlistenFn[] = [];
   let disposed = false;
   /** 로그인하기 전에 받은 글의 끝부분. ssh가 왜 멈췄는지, 무엇을 묻는지 볼 때 쓴다 */
   let early = '';
@@ -123,6 +127,7 @@
 
   function closeFind() {
     findOpen = false;
+    findInfo = ''; // 표시를 지우므로 개수도 지운다 (다시 열었을 때 예전 개수가 보이지 않게)
     search.clearDecorations();
     term.focus();
   }
@@ -130,14 +135,13 @@
    *  macOS는 누른 버튼에 포커스를 주지 않아서, 이어서 누른 Enter가 셸로 가 치다 만 명령이 실행됐다 */
   const keepFocus = (e: MouseEvent) => e.preventDefault();
 
-  /** incremental: 글자를 칠 때는 지금 결과에 머물고(다음으로 넘어가지 않음) Enter·버튼일 때만 다음으로 */
-  function find(prev = false, incremental = false) {
+  /** 같은 말을 또 찾으면 다음(prev면 앞) 결과로 넘어간다 (Enter와 화살표 단추) */
+  function find(prev = false) {
     if (!findText) {
-      search.clearDecorations();
       findInfo = '';
       return;
     }
-    const opts = { caseSensitive: findCase, regex: findRegex, decorations, incremental };
+    const opts = { caseSensitive: findCase, regex: findRegex, decorations };
     try {
       const found = prev ? search.findPrevious(findText, opts) : search.findNext(findText, opts);
       if (!found) findInfo = t('find.none');
@@ -147,9 +151,15 @@
       findInfo = t('find.badRegex');
     }
   }
+  /** 찾을 말이나 조건이 바뀌었다: 지금 결과에 머물며 다시 찾고 센다.
+   *  먼저 비우지 않으면 애드온이 조건만 바뀐 것을 알아채지 못해, 예전 조건의 표시와 개수가 남는다 */
+  function refind() {
+    search.clearDecorations();
+    find();
+  }
 
   function refit() {
-    if (!host || host.offsetWidth < 20 || host.offsetHeight < 20) return;
+    if (host.offsetWidth < 20 || host.offsetHeight < 20) return;
     try {
       fit.fit();
     } catch {
@@ -188,11 +198,13 @@
     const line = tailLine;
     const withHost = line.match(/([^\s@()]+)@([^\s'()]+)(?:'s password|\) password)[^:]*:\s*$/i);
     if (withHost) {
-      const h = withHost[2].replace(/^\[|\]$/g, '').toLowerCase();
+      const h = cleanHost(withHost[2]).toLowerCase();
       // 줄바꿈 없이 끝난 배너 뒤에 질문이 이어지면 이름 앞에 배너의 글자가 붙는다("only.user@host's password:").
       // 점프 호스트가 있으면 이름 끝이 같은 점프 서버의 계정일 수 있으므로 그대로 비교한다
       const same = s.jump_host?.trim() ? withHost[1] === user : withHost[1].endsWith(user);
-      return same && h === s.host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+      // 점프 서버가 대상 서버의 질문처럼 꾸며 물으면 보내지 않는다
+      if (s.jump_host?.trim() && (jumpAsks || answered)) return false;
+      return same && h === cleanHost(s.host).toLowerCase();
     }
     return !s.jump_host?.trim() && enterCount === 0 && /^\s*password:\s*$/i.test(line);
   }
@@ -219,7 +231,11 @@
         .replace(/\x1b\[\d+;1H/g, '\n');
     }
     const lines = raw.split(/\r?\n/);
+    const target = `${user}@${cleanHost(tab.session?.host ?? '')}`.toLowerCase();
+    for (const l of answered ? lines.slice(1) : lines)
+      for (const [, who] of l.replace(ESCAPES, '').matchAll(/(?:^|\r)\(([^\s()]+@[^\s()]+)\) /g)) jumpAsks ||= who.toLowerCase() !== target;
     if (lines.length > 1) {
+      answered = false;
       typing = null; // 앞에서 친 글자는 지난 줄의 것이다
       if (question?.answered && !/password|암호|비밀/i.test(question.line)) recheck = lastLogin;
       question = null;
@@ -228,7 +244,7 @@
     tailRaw = lines[lines.length - 1].slice(-1024);
     tailLine = tailRaw.replace(ESCAPES, '');
     const loggedIn = /Last login:/.test(raw);
-    if (loggedIn) passwordSent = inShell = true; // 이 뒤에 나오는 "Password:"는 로그인 질문이 아니다 (프로필에서 실행한 su 등)
+    if (loggedIn) passwordSent = inShell = lastLogin = true; // 이 뒤에 나오는 "Password:"는 로그인 질문이 아니다 (프로필에서 실행한 su 등)
     // 저장된 비밀번호는 로그인 단계의 대상 서버 프롬프트에 한 번만 자동 입력
     // (다른 계정으로 접속했거나 로그인이 끝난 뒤에는 보내지 않음)
     const pw = user === tab.session?.username ? tab.session?.password : '';
@@ -256,10 +272,7 @@
     // 배너의 "####" 줄이나 "Welcome to …"를 로그인 완료로 잘못 보면, 동시 입력 중인 다른 탭으로 비밀번호가 나간다
     // 대체 화면(tmux, vim 등)은 로그인한 뒤에만 켜진다 (ssh는 배너와 질문에 든 제어 문자를 글자로 바꿔 찍는다)
     if (/\x1b\[\?(?:1049|1047|47)h/.test(raw)) enableLog();
-    if (loggedIn) {
-      lastLogin = true;
-      api.enableLogWriting(id).catch(() => {});
-    }
+    if (loggedIn) api.enableLogWriting(id).catch(() => {});
     // 비밀번호가 만료된 계정은 바로 이어서 새 비밀번호를 묻는다 → 잠시 기다려 보고, 묻는 중이면 로그인 전으로 둔다.
     // 셸 시작 스크립트가 키 암호 등을 물었으면, 답한 뒤에 무언가 나왔을 때 다시 본다
     if (loggedIn || (recheck && tailLine.trim())) {
@@ -314,7 +327,7 @@
    *  로그인 비밀번호와 ID는 서버마다 말이 조금씩 달라도 같은 것으로 보고, 그 밖의 것(인증 코드, 키 암호, 새 비밀번호 등)은 말이 같을 때만 같은 것으로 본다 */
   function questionKind(line: string): string {
     let q = line.split('\r').pop()!; // ssh는 질문 앞에 '\r'을 보낸다 (줄바꿈 없이 끝난 배너 뒤에 이어질 때)
-    const target = tab.session?.host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+    const target = cleanHost(tab.session?.host ?? '').toLowerCase();
     const who = q.match(/^\s*\(([^\s()]+)@([^\s()]+)\) (.*)$/); // ssh가 서버의 질문 앞에 붙이는 "(사용자@호스트) "
     if (who) q = who[3];
     if (!LOGIN_QUESTION.test(q) && !(inShell && SECRET.test(q))) {
@@ -335,8 +348,6 @@
 
   /** 셸 프롬프트 모양: $ # > % 한두 개로 끝난 줄 ("####" 같은 테두리는 아님) */
   const PROMPT_END = /(?:^|[^$#>%])[$#>%]{1,2}[ \t]{0,2}$/;
-  /** 이스케이프 시퀀스: 색·커서(CSI), 창 제목 등 문자열(OSC·DCS…), 문자 집합, 그 밖의 두 글자짜리(ESC = 등) */
-  const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]+[0-~]|\x1b[0-~]/g;
   /** 화면에 찍힌 글자만 남긴다: 이스케이프 시퀀스(방향키를 치면 "^[[A"로 찍힌다), 제어 문자("^L" 꼴 포함), 빈칸을 뺀다 */
   const bare = (s: string) => s.replace(/\^\[/g, '\x1b').replace(ESCAPES, '').replace(/\^[@-_?]|[\x00-\x20\x7f]/g, '');
   /** 터미널(xterm.js)이 서버의 물음(단말 종류·커서 위치·색 등)에 스스로 보낸 답. 내가 친 글자가 아니다.
@@ -637,7 +648,10 @@
       } else if (data === '\x7f' || data === '\b') {
         if (loginBuf) {
           loginBuf = loginBuf.slice(0, -1);
-          term.write('\b \b');
+          // 한글은 두 칸이고 둘째 칸은 비어 있다. 한 칸만 지우면 지운 글자가 화면에 남는다
+          const b = term.buffer.active;
+          const wide = !b.getLine(cursorRow())?.getCell(b.cursorX - 1)?.getChars();
+          term.write(wide ? '\b\b  \b\b' : '\b \b');
         }
       } else if (!data.startsWith('\x1b')) {
         // 붙여넣기·입력기처럼 여러 글자가 한 번에 올 수 있다 (방향키 등 ESC 시퀀스·제어 문자는 버림)
@@ -660,6 +674,8 @@
       }
       typing = null;
       typedAhead = false;
+      jumpAsks = false;
+      answered = !!tailLine;
       if (question) question.answered = true;
       if (tab.asking) app.setAsking(id, '');
       if (shellEnters >= 2) enableLog();
@@ -708,6 +724,16 @@
   }
 
   // ── 시작 ──────────────────────────────────────────
+  /** 셸이나 ssh를 띄운다. 그사이 탭이 닫혔으면 띄운 것을 정리하고 false */
+  async function spawn(opts: Omit<Parameters<typeof api.spawnPty>[0], 'sessionId' | 'rows' | 'cols'>) {
+    const { rows, cols } = term;
+    await api.spawnPty({ ...opts, sessionId: id, rows, cols }, onOutput);
+    if (disposed) api.closePty(id).catch(() => {});
+    // 띄우는 사이에 바뀐 크기는 받을 PTY가 없어 버려졌다
+    else if (term.rows !== rows || term.cols !== cols) api.resizePty(id, term.rows, term.cols).catch(() => {});
+    return !disposed;
+  }
+
   async function startLocal() {
     try {
       // 탭이 고른 셸을 찾고, 없으면(빈 값·지워진 셸) 기존 OS 기본 셸.
@@ -716,11 +742,7 @@
       // 고른 셸을 찾지 못해 기본 셸로 대신 열면 알린다
       if (tab.shell && !chosen) term.write(`\x1b[33m${t('shell.notFound', { id: tab.shell })}\x1b[0m\r\n`);
       const shell = chosen ?? (await api.defaultShell());
-      await api.spawnPty({ sessionId: id, command: shell.command, args: shell.args, rows: term.rows, cols: term.cols }, onOutput);
-      if (disposed) {
-        api.closePty(id).catch(() => {});
-        return;
-      }
+      if (!(await spawn({ command: shell.command, args: shell.args }))) return;
       if (tab.title.startsWith('Local')) app.renameTab(id, shell.name);
       app.setStatus(id, 'connected');
     } catch (e) {
@@ -750,8 +772,7 @@
       const url = tool.setup[app.settings.language === 'en' ? 'en' : 'ko'];
       const missing = t('ai.missing', { name: tool.name, url, key: IS_MAC ? '⌘' : 'Ctrl' }).replace(/\n/g, '\r\n');
       const { command, args } = await api.aiCommand({ tool: tool.id, dir: s.host, start: s.ai_start ?? '', remote: tool.remote && !!s.ai_remote, name: s.name, missing });
-      await api.spawnPty({ sessionId: id, command, args, rows: term.rows, cols: term.cols, cwd: s.host }, onOutput);
-      if (disposed) api.closePty(id).catch(() => {});
+      await spawn({ command, args, cwd: s.host });
     } catch (e) {
       if (disposed) return;
       const lost = String(e).startsWith('AI_NO_FOLDER');
@@ -770,7 +791,7 @@
   let show = () => {};
   const shown = new Promise<void>((r) => (show = r));
   $effect(() => {
-    if (visible) show();
+    if (visible || tab.aiOff !== 'later') show();
     if (app.activeId === id) untrack(syncStatus);
   });
 
@@ -826,6 +847,7 @@
     shellEnters = 0;
     tailLine = '';
     tailRaw = '';
+    jumpAsks = answered = false;
     typing = null;
     typedAhead = false;
     mustChange = false;
@@ -879,21 +901,7 @@
       args.push('--', `${username}@${dest}`);
     }
     try {
-      await api.spawnPty({
-        sessionId: id,
-        command: 'ssh',
-        args,
-        rows: term.rows,
-        cols: term.cols,
-        host: s.host,
-        username,
-        port: s.port,
-      }, onOutput);
-      // 접속하는 사이에 탭이 닫혔으면 방금 띄운 ssh 프로세스를 정리한다
-      if (disposed) {
-        api.closePty(id).catch(() => {});
-        return;
-      }
+      if (!(await spawn({ command: 'ssh', args, host: s.host, username }))) return;
       // 적용한 포트 포워딩을 흐린 글씨로 한 줄 알려 준다
       if (skipped) term.write(`\x1b[33m${t('fwd.skipped', { n: skipped })}\x1b[0m\r\n`);
       if (forwards.length) term.write(`\x1b[90m${t('fwd.active', { list: forwards.map(describeForward).join(', ') })}\x1b[0m\r\n`);
@@ -966,18 +974,13 @@
 
   onMount(() => {
     term = new Terminal({
-      fontFamily: app.settings.font_family,
-      fontSize: app.settings.font_size,
+      ...options,
       lineHeight: 1.15,
       cursorBlink: true,
       cursorStyle: 'bar',
-      scrollback: app.settings.scrollback,
       allowProposedApi: true,
       // macOS 기본값(true)이면 우클릭할 때 단어가 먼저 선택돼 자동 복사되고 붙여넣기가 안 된다
       rightClickSelectsWord: false,
-      // macOS: 설정에서 켜면 Option을 Meta로 (Option+B/F 단어 이동 등)
-      macOptionIsMeta: IS_MAC && app.settings.mac_option_meta,
-      theme: TERMINAL_THEMES[resolveTheme(app.settings.theme)],
       // 글자 뒤에 숨은 링크(OSC 8. Claude Code 등이 쓴다)도 보이는 주소와 똑같이 연다. 정하지 않으면 xterm이 그냥 클릭에도 확인창을 띄운다.
       // 글자와 다른 곳으로 갈 수 있으므로 가리키면 진짜 주소를 보여 준다
       linkHandler: { activate: openLink, hover: (_e, uri) => (host.title = uri), leave: () => (host.title = '') },
@@ -997,12 +1000,14 @@
       /* WebGL 미지원 → 기본(DOM) 렌더러 사용 */
     }
     search.onDidChangeResults(({ resultIndex, resultCount }) => {
-      findInfo = resultCount ? `${resultIndex + 1} / ${resultCount}` : findText ? t('find.none') : '';
+      if (resultCount) findInfo = `${resultIndex + 1} / ${resultCount}`;
+      // 애드온은 새 글이 나오고 0.2초 뒤에 스스로 다시 찾는다. 그사이 막대를 닫았거나 정규식이 틀렸으면 "0개"가 뒤늦게 오므로, 개수를 보여 주던 때만 바꾼다
+      else if (/\d/.test(findInfo)) findInfo = t('find.none');
     });
 
     // Ctrl + 마우스 휠 → 글자 크기. 터치패드는 작은 값이 많이 오므로 모았다가 일정량마다 한 단계
     let zoomAcc = 0;
-    const onWheel = (e: WheelEvent) => {
+    host.addEventListener('wheel', (e) => {
       if (!(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
       e.stopPropagation();
@@ -1010,8 +1015,7 @@
       if (Math.abs(zoomAcc) < 50) return;
       app.zoomFont(zoomAcc < 0 ? 1 : -1);
       zoomAcc = 0;
-    };
-    host.addEventListener('wheel', onWheel, { passive: false, capture: true });
+    }, { passive: false, capture: true });
 
     // AI 탭에서 앱이 맡은 누름(오른쪽 클릭은 붙여넣기, ⌘+클릭은 링크 열기)은 마우스를 쓰는 도구에 알리지 않는다. Codex는 스스로도 붙여넣고(Windows)
     // 링크를 열어(터미널은 ⌘를 전하지 못해 그냥 누른 것으로 안다) 두 번씩 된다. xterm이 링크를 알아본 뒤, 단추 신호를 보내기 전에 막는다
@@ -1099,22 +1103,15 @@
     // Ctrl+Shift+C / Ctrl+Shift+V 복사·붙여넣기
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== 'keyup') softEnter = isAi && tab.aiOff !== 'over' && e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;
-      if (e.type !== 'keydown') return true;
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyC') {
-        e.preventDefault();
-        copySelection();
-        return false;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyV') {
-        e.preventDefault();
-        paste();
-        return false;
-      }
-      return true;
+      if (e.type !== 'keydown' || !(e.ctrlKey || e.metaKey) || !e.shiftKey || !/^Key[CV]$/.test(e.code)) return true;
+      e.preventDefault();
+      if (e.code === 'KeyC') copySelection();
+      else paste();
+      return false;
     });
     term.onSelectionChange(() => {
       // 찾기가 결과를 선택할 때는 복사하지 않는다 (사용자가 복사해 둔 클립보드가 바뀌지 않게)
-      if (term.hasSelection() && !findOpen) copySelection();
+      if (!findOpen) copySelection();
     });
     // 터미널이 스스로 보내는 답은 물어본 서버에만 보낸다 (동시 입력으로 퍼지면 다른 탭의 명령 줄에 글자로 찍힌다)
     // 대체 화면(vim, less 등)에서 휠을 굴리면 xterm이 화살표 키로 바꿔 보내므로, 마우스로 생긴 것인지 함께 알린다
@@ -1136,21 +1133,17 @@
       // 아무것도 치지 않았는데 대체 화면이 켜졌으면 로그인할 때 저절로 붙은 tmux다
       inTmux = !!tab.session?.tmux || (type === 'alternate' && (!starts.normal.length || /\b(?:tmux|screen|byobu|zellij)\b/.test(sent.text)));
     });
-    app.registerInput(id, handleInput, { text: cursorText, state: () => (!isAi ? cursorState() : secretText() ? 'secret' : 'busy'), secret: secretKind, engaged, idle });
+    app.registerInput(id, handleInput, { text: cursorText, state: () => (!isAi ? cursorState() : secretText() ? 'secret' : 'busy'), secret: secretKind, engaged, idle, find: openFind });
     app.registerFocus(id, () => term.focus());
 
     const ro = new ResizeObserver(() => refit());
     ro.observe(host);
     refit();
 
+    const off = api.onPtyExit(id, onExit);
     (async () => {
-      const off = await api.onPtyExit(id, onExit);
-      // 리스너 등록을 기다리는 사이에 탭이 닫혔으면 바로 해제
-      if (disposed) {
-        off();
-        return;
-      }
-      unlisten.push(off);
+      await off;
+      if (disposed) return;
       if (isAi) {
         if (tab.aiOff === 'later') await shown;
         if (disposed) return;
@@ -1169,25 +1162,29 @@
 
     return () => {
       disposed = true;
+      // 탭 안에서 확인한 서버 키는 로그인하기 전에 닫아도 저장한다 (임시 파일도 이때 지워진다)
+      if (trust?.sent) api.hostKeyReplace(trust.request, trust.temp).catch(() => {});
       composeDone(true);
-      host.removeEventListener('wheel', onWheel, { capture: true });
       ro.disconnect();
       app.unregisterInput(id);
       app.unregisterFocus(id);
-      unlisten.forEach((u) => u());
+      void off.then((f) => f());
       api.closePty(id).catch(() => {});
       api.stopMonitor(id).catch(() => {});
       term.dispose();
     };
   });
 
-  // 글꼴 설정 변경 반영
+  /** 설정에서 오는 터미널 옵션. 설정을 고치면 열려 있는 터미널에도 바로 넣는다 (xterm은 값이 달라진 것만 다시 적용한다) */
+  const options = $derived({
+    fontFamily: app.settings.font_family,
+    fontSize: app.settings.font_size,
+    scrollback: app.settings.scrollback,
+    macOptionIsMeta: IS_MAC && app.settings.mac_option_meta, // Option을 Meta로 (Option+B/F 단어 이동 등)
+    theme: TERMINAL_THEMES[resolveTheme(app.settings.theme)],
+  });
   $effect(() => {
-    const family = app.settings.font_family;
-    const size = app.settings.font_size;
-    if (!term) return;
-    term.options.fontFamily = family;
-    term.options.fontSize = size;
+    term.options = options;
     refit();
   });
 
@@ -1197,38 +1194,9 @@
     requestAnimationFrame(() => !disposed && refit()); // xterm이 글자 크기를 다시 잰 뒤에
   });
 
-  // macOS Option 키 설정 반영
-  $effect(() => {
-    const meta = IS_MAC && app.settings.mac_option_meta;
-    if (term) term.options.macOptionIsMeta = meta;
-  });
-
-  // 출력 최대 줄 수 변경 반영
-  $effect(() => {
-    const n = app.settings.scrollback;
-    if (term) term.options.scrollback = n;
-  });
-
-  // 테마 변경 반영
-  const termTheme = $derived(TERMINAL_THEMES[resolveTheme(app.settings.theme)]);
-  $effect(() => {
-    const th = termTheme;
-    if (term) term.options.theme = th;
-  });
-
-  // 단축키(찾기)는 활성 터미널만 반응
-  let lastFind = app.findRequest;
-  $effect(() => {
-    const n = app.findRequest;
-    if (n !== lastFind) {
-      lastFind = n;
-      if (term && visible && app.activeId === id) openFind();
-    }
-  });
-
   // 보이게 되거나 활성 탭이 되면 크기 맞추고 포커스
   $effect(() => {
-    if (!term || !visible) return;
+    if (!visible) return;
     const active = app.activeId === id;
     void app.focusTick;
     requestAnimationFrame(() => {
@@ -1243,7 +1211,7 @@
 
 <svelte:window onfocus={() => app.activeId === id && syncStatus()} />
 
-<div class="wrap" style:background={termTheme.background}>
+<div class="wrap" style:background={options.theme.background}>
   <div class="term" bind:this={host} oncontextmenucapture={onContext} role="presentation"></div>
   {#if findOpen}
     <div class="find" role="search">
@@ -1253,15 +1221,15 @@
         bind:value={findText}
         placeholder={t('find.placeholder')}
         spellcheck="false"
-        oninput={() => find(false, true)}
+        oninput={refind}
         onkeydown={(e) => {
           if (e.key === 'Enter') find(e.shiftKey);
           else if (e.key === 'Escape') closeFind();
         }}
       />
       <span class="count">{findInfo}</span>
-      <button class="opt" class:on={findCase} title={t('find.case')} onmousedown={keepFocus} onclick={() => ((findCase = !findCase), find())}>Aa</button>
-      <button class="opt" class:on={findRegex} title={t('find.regex')} onmousedown={keepFocus} onclick={() => ((findRegex = !findRegex), find())}>.*</button>
+      <button class="opt" class:on={findCase} title={t('find.case')} onmousedown={keepFocus} onclick={() => ((findCase = !findCase), refind())}>Aa</button>
+      <button class="opt" class:on={findRegex} title={t('find.regex')} onmousedown={keepFocus} onclick={() => ((findRegex = !findRegex), refind())}>.*</button>
       <button class="icon-btn" title={t('find.prev')} onmousedown={keepFocus} onclick={() => find(true)}><i class="ti ti-arrow-up"></i></button>
       <button class="icon-btn" title={t('find.next')} onmousedown={keepFocus} onclick={() => find()}><i class="ti ti-arrow-down"></i></button>
       <button class="icon-btn" title={t('menu.close')} onclick={closeFind}><i class="ti ti-x"></i></button>

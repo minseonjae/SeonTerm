@@ -16,7 +16,7 @@
 <dl>
   <dt>{t('hostkey.saved')}</dt>
   <dd>
-    {#each ask.old.slice(0, SHOWN) as k (k.file + k.line)}
+    {#each ask.old.slice(0, SHOWN) as k}
       <div class="mono">{k.fp}<small>{t('hostkey.place', { algo: k.algo, file: app.shortPath(k.file), line: k.line })}</small></div>
     {/each}
     {#if rest > 0}<small>{t('hostkey.more', { n: rest })}</small>{/if}

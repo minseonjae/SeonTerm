@@ -1,51 +1,55 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
-
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use tauri::Emitter;
 
+use crate::session::{AppSettings, SessionType};
 use crate::AppState;
 
 /// 줄바꿈 없이 이어지는 출력을 한 줄로 모아 두는 최대 글자 수. 넘으면 거기서 끊어 기록한다 (버퍼가 끝없이 자라지 않게)
 const MAX_LINE_CHARS: usize = 64 * 1024;
+/// 커서를 오른쪽으로 옮기거나 빈칸을 끼울 때 한 번에 늘리는 최대 칸 수 (터미널 너비를 재려고 999칸씩 옮기는 프로그램이 있다)
+const MAX_GAP: usize = 1000;
+/// 두 칸짜리 글자의 둘째 칸. 커서는 글자가 아니라 칸으로 움직이므로 자리만 맞추고, 파일에는 쓰지 않는다
+const SECOND: char = char::MAX;
 /// 끝 표시 없이 이어지는 문자열 시퀀스(OSC·DCS)를 버리는 최대 글자 수. 넘으면 다시 글자로 기록한다 (로그가 계속 비지 않게)
 const MAX_STRING_SEQ_CHARS: usize = 256 * 1024;
+/// 로그 파일 이름의 기본 모양 (화면의 types.ts DEFAULT_LOG_FORMAT과 같게)
+pub const DEFAULT_LOG_NAME: &str = "{T}_{A}_{U}_{Y}-{M}-{D}_{H}-{m}-{s}";
 
 pub struct SshLogEntry {
-    pub file: File,
-    pub active: bool, // Set to true once the shell is ready
-    pub line_buffer: Vec<char>,
-    pub cursor: usize,
+    file: BufWriter<File>,
+    /// 로그인이 끝나 기록을 시작했는지
+    active: bool,
+    line_buffer: Vec<char>,
+    cursor: usize,
     /// 조각 끝에서 잘린 이스케이프 시퀀스 (다음 조각 앞에 붙여서 마저 해석)
     esc: Vec<char>,
     /// 문자열 시퀀스(OSC·DCS) 안이면 지금까지 버린 글자 수. 끝 표시(BEL 또는 ESC \)가 올 때까지 버린다
     string_seq: Option<usize>,
-    /// 쓰기 실패를 이미 알렸는지 (한 번만 알림)
-    failed: bool,
     /// 쓰고 있는 파일 (다른 탭이 같은 파일에 섞어 쓰지 않게 확인하는 데 쓴다)
     path: PathBuf,
 }
 
+#[derive(Default)]
 pub struct SshLogManager {
-    pub logs: HashMap<String, SshLogEntry>,
-    pub log_directory: PathBuf,
+    logs: HashMap<String, SshLogEntry>,
     /// 로그 실패를 화면에 알리는 데 쓴다 (앱 시작 때 넣음)
     app: Option<tauri::AppHandle>,
 }
 
-impl SshLogManager {
-    /// 설정에서 로그 폴더를 비워 두면 홈 폴더의 seonterm-logs에 쓴다
-    pub fn new() -> Self {
-        SshLogManager {
-            logs: HashMap::new(),
-            log_directory: dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("seonterm-logs"),
-            app: None,
-        }
+/// 로그를 쓸 폴더. 설정에서 비워 두면 홈 폴더의 seonterm-logs
+pub fn log_dir(configured: &str) -> PathBuf {
+    match configured.trim() {
+        "" => dirs::home_dir().unwrap_or_else(|| ".".into()).join("seonterm-logs"),
+        dir => crate::ssh_client::expand_home(dir),
     }
+}
 
+impl SshLogManager {
     pub fn set_app(&mut self, app: tauri::AppHandle) {
         self.app = Some(app);
     }
@@ -58,63 +62,34 @@ impl SshLogManager {
         }
     }
 
-    pub fn start_log(
-        &mut self,
-        session_id: &str,
-        session: &crate::session::Session,
-        settings: &crate::session::AppSettings,
-    ) -> Result<(), String> {
+    pub fn start_log(&mut self, session_id: &str, kind: SessionType, host: &str, user: &str, settings: &AppSettings) -> Result<(), String> {
         // 파일 전송(SFTP·FTP·S3) 로그는 SFTP 로그 설정을 쓴다
-        let file_log = matches!(
-            session.session_type,
-            crate::session::SessionType::SFTP | crate::session::SessionType::FTP | crate::session::SessionType::S3
-        );
-        let dir = if file_log {
-            if settings.sftp_log_directory.trim().is_empty() {
-                self.log_directory.clone()
-            } else {
-                PathBuf::from(settings.sftp_log_directory.trim())
-            }
-        } else {
-            if settings.ssh_log_directory.trim().is_empty() {
-                self.log_directory.clone()
-            } else {
-                PathBuf::from(settings.ssh_log_directory.trim())
-            }
+        let (dir, format) = match kind {
+            SessionType::SFTP | SessionType::FTP | SessionType::S3 => (&settings.sftp_log_directory, &settings.sftp_log_filename_format),
+            _ => (&settings.ssh_log_directory, &settings.ssh_log_filename_format),
         };
-
+        let dir = log_dir(dir);
         fs::create_dir_all(&dir)
             .map_err(|e| format!("Failed to create log directory: {}", e))?;
 
         let (y, m, d, h, min, s) = local_now();
 
-        let type_str = format!("{:?}", session.session_type);
-        let mut filename_tmpl = if file_log {
-            settings.sftp_log_filename_format.clone()
-        } else {
-            settings.ssh_log_filename_format.clone()
-        };
-        
-        if filename_tmpl.trim().is_empty() {
-            filename_tmpl = "{T}_{A}_{U}_{Y}-{M}-{D}_{H}-{m}-{s}".to_string();
-        }
-
-        let mut filename = filename_tmpl
-            .replace("{T}", &type_str)
-            .replace("{A}", &session.host)
-            .replace("{U}", &session.username)
+        let format = if format.trim().is_empty() { DEFAULT_LOG_NAME } else { format.as_str() };
+        let mut filename = format
+            .replace("{T}", &format!("{:?}", kind))
+            .replace("{A}", host)
+            .replace("{U}", user)
             .replace("{Y}", &format!("{:04}", y))
             .replace("{M}", &format!("{:02}", m))
             .replace("{D}", &format!("{:02}", d))
             .replace("{H}", &format!("{:02}", h))
             .replace("{m}", &format!("{:02}", min))
             .replace("{s}", &format!("{:02}", s));
-        
-        // Ensure ends with .log
+
         if !filename.to_lowercase().ends_with(".log") {
             filename.push_str(".log");
         }
-        
+
         // Windows·macOS·Linux 모두에서 파일 이름에 쓸 수 없는 문자 제거 (예: IPv6 주소의 ':')
         filename = filename
             .chars()
@@ -145,13 +120,12 @@ impl SshLogManager {
         self.logs.insert(
             session_id.to_string(),
             SshLogEntry {
-                file,
+                file: BufWriter::new(file),
                 active: false,
                 line_buffer: Vec::new(),
                 cursor: 0,
                 esc: Vec::new(),
                 string_seq: None,
-                failed: false,
                 path: filepath,
             },
         );
@@ -160,19 +134,8 @@ impl SshLogManager {
     }
 
     pub fn write_log(&mut self, session_id: &str, data: &str) {
-        let Some(entry) = self.logs.get_mut(session_id) else { return };
-        if !entry.active {
-            return;
-        }
-        Self::process_data(entry, data);
-        self.check_failed(session_id);
-    }
-
-    /// 쓰기에 실패한 로그가 있으면 한 번만 알린다
-    fn check_failed(&mut self, session_id: &str) {
-        let Some(entry) = self.logs.get_mut(session_id) else { return };
-        if entry.failed {
-            entry.failed = false;
+        let Some(entry) = self.logs.get_mut(session_id).filter(|e| e.active) else { return };
+        if Self::process_data(entry, data).and_then(|_| entry.file.flush()).is_err() {
             entry.active = false; // 같은 오류를 계속 내지 않게 이 로그는 멈춘다
             self.report_error("Failed to write the log file (disk full or no permission)");
         }
@@ -188,7 +151,7 @@ impl SshLogManager {
     pub fn stop_log(&mut self, session_id: &str) {
         if let Some(mut entry) = self.logs.remove(session_id) {
             if !entry.line_buffer.is_empty() && entry.active {
-                Self::flush_line(&mut entry);
+                let _ = Self::flush_line(&mut entry); // 버퍼에 남은 것은 entry를 버릴 때 파일에 쓰인다
             }
         }
     }
@@ -201,14 +164,12 @@ impl SshLogManager {
         }
     }
 
-    /// 지금 줄을 파일에 쓰고 비운다
-    fn flush_line(entry: &mut SshLogEntry) {
-        let line: String = entry.line_buffer.iter().collect();
-        if entry.file.write_all(format!("{}\n", line.trim_end()).as_bytes()).and_then(|_| entry.file.flush()).is_err() {
-            entry.failed = true;
-        }
+    /// 지금 줄을 쓰고 비운다
+    fn flush_line(entry: &mut SshLogEntry) -> io::Result<()> {
+        let line: String = entry.line_buffer.iter().filter(|c| **c != SECOND).collect();
         entry.line_buffer.clear();
         entry.cursor = 0;
+        writeln!(entry.file, "{}", line.trim_end())
     }
 
     pub fn is_logging(&self, session_id: &str) -> bool {
@@ -228,11 +189,7 @@ impl SshLogManager {
         format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, h, min, s)
     }
 
-    pub fn get_directory(&self) -> String {
-        self.log_directory.to_string_lossy().to_string()
-    }
-
-    fn process_data(entry: &mut SshLogEntry, input: &str) {
+    fn process_data(entry: &mut SshLogEntry, input: &str) -> io::Result<()> {
         // 앞 조각 끝에서 잘린 이스케이프 시퀀스를 이어 붙인다
         let mut chars: Vec<char> = std::mem::take(&mut entry.esc);
         chars.extend(input.chars());
@@ -249,7 +206,7 @@ impl SshLogManager {
                         // ESC가 조각 끝에 걸림 → 다음 조각에서 ESC \ 인지 본다
                         None => {
                             entry.esc = vec![c];
-                            return;
+                            return Ok(());
                         }
                         Some('\\') => {
                             entry.string_seq = None;
@@ -275,35 +232,33 @@ impl SshLogManager {
                         if chars.len() - i < 4096 {
                             entry.esc = chars[i..].to_vec();
                         }
-                        return;
+                        return Ok(());
                     }
                 }
                 continue;
             }
             i += 1;
             if c == '\x08' || c == '\x7f' {
-                // Backspace
-                if entry.cursor > 0 {
-                    entry.cursor -= 1;
-                }
+                entry.cursor = entry.cursor.saturating_sub(1);
             } else if c == '\r' {
                 entry.cursor = 0;
             } else if c == '\n' {
-                Self::flush_line(entry);
+                Self::flush_line(entry)?;
             } else if c != '\x07' {
-                // Normal character
-                if entry.cursor < entry.line_buffer.len() {
-                    entry.line_buffer[entry.cursor] = c;
-                } else {
-                    entry.line_buffer.push(c);
+                for cell in [c, SECOND].into_iter().take(1 + usize::from(is_wide(c))) {
+                    match entry.line_buffer.get_mut(entry.cursor) {
+                        Some(old) => *old = cell,
+                        None => entry.line_buffer.push(cell),
+                    }
+                    entry.cursor += 1;
                 }
-                entry.cursor += 1;
                 // 줄바꿈 없이 너무 길어지면 여기서 끊어 기록한다
                 if entry.line_buffer.len() >= MAX_LINE_CHARS {
-                    Self::flush_line(entry);
+                    Self::flush_line(entry)?;
                 }
             }
         }
+        Ok(())
     }
 
     /// ESC로 시작하는 시퀀스 하나를 처리하고 길이를 돌려준다. 끝까지 오지 않았으면 None
@@ -337,32 +292,40 @@ impl SshLogManager {
         }
     }
 
-    /// 줄 지우기·커서 좌우 이동만 반영한다 (색 등 나머지는 버림)
+    /// 줄 안에서 지우고 끼우는 것과 커서 좌우 이동만 반영한다 (색 등 나머지는 버림)
     fn csi(entry: &mut SshLogEntry, params: &str, ch: char) {
+        let line = &mut entry.line_buffer;
+        let n = params.parse::<usize>().unwrap_or(1).max(1);
+        let gap = n.min(MAX_GAP);
         match ch {
             'K' => match params {
-                "" | "0" => entry.line_buffer.truncate(entry.cursor),
-                "1" => {
-                    let end = entry.cursor.min(entry.line_buffer.len());
-                    entry.line_buffer[..end].iter_mut().for_each(|c| *c = ' ');
-                }
+                "" | "0" => line.truncate(entry.cursor),
+                "1" => line[..entry.cursor].fill(' '),
                 "2" => {
-                    entry.line_buffer.clear();
+                    line.clear();
                     entry.cursor = 0;
                 }
                 _ => {}
             },
-            'C' => {
-                let n: usize = params.parse().unwrap_or(1);
-                entry.cursor = std::cmp::min(entry.cursor.saturating_add(n), entry.line_buffer.len());
-            }
-            'D' => {
-                let n: usize = params.parse().unwrap_or(1);
-                entry.cursor = entry.cursor.saturating_sub(n);
-            }
+            'C' => entry.cursor += gap,
+            'D' => entry.cursor = entry.cursor.saturating_sub(n),
+            'G' => entry.cursor = gap - 1,
+            // 셸이 줄 가운데를 고칠 때 쓴다: 커서 자리의 칸을 지우고 당기기, 빈칸을 끼우고 밀기
+            'P' => drop(line.drain(entry.cursor..entry.cursor.saturating_add(n).min(line.len()))),
+            '@' => drop(line.splice(entry.cursor..entry.cursor, std::iter::repeat_n(' ', gap))),
             _ => {}
         }
+        // 커서가 줄 끝을 넘어갔으면 그 사이는 빈칸이다 (오른쪽 프롬프트 등)
+        line.resize(line.len().max(entry.cursor).min(MAX_LINE_CHARS), ' ');
+        entry.cursor = entry.cursor.min(line.len());
     }
+}
+
+/// 화면에서 두 칸을 차지하는 글자 (한글, 한자, 가나, 전각 문자, 그림 문자)
+fn is_wide(c: char) -> bool {
+    c >= '\u{1100}' && matches!(c, '\u{1100}'..='\u{115F}' | '\u{2E80}'..='\u{303E}' | '\u{3041}'..='\u{A4CF}' | '\u{AC00}'..='\u{D7A3}' | '\u{F900}'..='\u{FAFF}'
+        | '\u{FE30}'..='\u{FE6F}' | '\u{FF01}'..='\u{FF60}' | '\u{FFE0}'..='\u{FFE6}' | '\u{1F300}'..='\u{1F64F}' | '\u{1F680}'..='\u{1F6FF}'
+        | '\u{1F900}'..='\u{1F9FF}' | '\u{20000}'..='\u{3FFFD}')
 }
 
 /// 이 PC의 UTC 기준 시차(분). 화면 코드가 시작할 때 알려 준다 (그 전에는 한국 시간)
@@ -376,10 +339,7 @@ pub fn set_utc_offset(minutes: i32) {
 
 /// 유닉스 시간(초) → 이 PC 시간대의 (년, 월, 일, 시, 분, 초)
 pub fn local_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let local = secs + utc_offset_secs();
-    let (y, m, d) = crate::s3::sigv4::civil_from_days(local.div_euclid(86400));
-    let rem = local.rem_euclid(86400);
-    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+    crate::s3::sigv4::utc_parts(secs + utc_offset_secs())
 }
 
 /// 이 PC의 UTC 기준 시차(초)
@@ -387,18 +347,15 @@ pub fn utc_offset_secs() -> i64 {
     i64::from(UTC_OFFSET_MIN.load(Ordering::Relaxed)) * 60
 }
 
-/// 지금 시각 (이 PC 시간대)
-fn local_now() -> (i64, u32, u32, u32, u32, u32) {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    local_parts(secs)
+/// 지금 시각 (유닉스 초)
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
-// =============================================
-// Tauri Commands
-// =============================================
+/// 지금 시각 (이 PC 시간대)
+fn local_now() -> (i64, u32, u32, u32, u32, u32) {
+    local_parts(now_secs())
+}
 
 #[tauri::command]
 pub async fn enable_ssh_log_writing(

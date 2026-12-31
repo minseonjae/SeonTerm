@@ -15,6 +15,12 @@
   export function namingTab(): boolean {
     return !!document.activeElement?.matches('[role="tab"] input');
   }
+  /** 창 안에서 누른 Enter로 run을 한다 (단추 위에서는 그 단추가 눌린다). 창 안쪽을 감싼 요소에 달아 아래의 onEnter(주 버튼 누르기)보다 먼저 받는다 */
+  export const enterRuns = (run: () => void) => (e: KeyboardEvent) => {
+    if (e.key !== 'Enter' || e.isComposing || e.defaultPrevented || (e.target as HTMLElement).closest('button')) return;
+    e.preventDefault();
+    if (!e.repeat) run();
+  };
 </script>
 
 <script lang="ts">
@@ -27,6 +33,7 @@
     icon,
     onpick,
     width = 460,
+    safe = false,
     onclose,
     children,
     footer,
@@ -37,6 +44,8 @@
     /** 있으면 제목이 드롭다운 단추가 된다 */
     onpick?: (e: MouseEvent) => void;
     width?: number;
+    /** 입력칸이 없을 때 맨 앞 단추(취소)에서 시작한다. 치던 중에 뜬 창을 Enter로 모르고 승인하지 않게 */
+    safe?: boolean;
     onclose: () => void;
     children: Snippet;
     footer?: Snippet;
@@ -61,15 +70,14 @@
     const tick = app.focusTick;
     const timer = setTimeout(() => {
       if (dialog.contains(document.activeElement)) return;
-      // 입력칸이 있으면 첫 입력칸, 없으면 확인 버튼(맨 오른쪽 버튼)
+      // 입력칸이 있으면 첫 입력칸, 없으면 확인 버튼(맨 오른쪽 버튼. safe면 맨 왼쪽)
       const field = dialog.querySelector<HTMLElement>('.body :is(input:not([type=checkbox]):not([disabled]), select, textarea)');
       const buttons = dialog.querySelectorAll<HTMLElement>('footer button:not([disabled])');
-      (field ?? buttons[buttons.length - 1] ?? dialog).focus();
+      (field ?? buttons[safe ? 0 : buttons.length - 1] ?? dialog).focus();
     }, 0);
     return () => {
       clearTimeout(timer);
-      const i = stack.indexOf(me);
-      if (i >= 0) stack.splice(i, 1);
+      stack.splice(stack.indexOf(me), 1);
       setTimeout(() => {
         if (stack.length) {
           // 아래에 창이 남아 있으면 그 창에서 치던 칸으로 (그 위에 스스로 뜬 확인창에 답한 뒤)
@@ -126,13 +134,9 @@
     if (e.key !== 'Enter' || e.repeat || e.isComposing || e.defaultPrevented) return;
     if (e.altKey || e.shiftKey || e.ctrlKey || e.metaKey) return;
     if (stack[stack.length - 1] !== me) return;
-    const el = e.target as HTMLElement | null;
-    if (!el) return;
-    const ok =
-      el instanceof HTMLSelectElement || (el instanceof HTMLInputElement && ENTER_TYPES.has(el.type));
-    if (!ok) return; // textarea는 줄바꿈, 버튼·링크는 자기 자신이 눌린다
-    const mains = [...dialog.querySelectorAll<HTMLButtonElement>('footer button:is(.primary, .danger):not([disabled])')];
-    const main = mains[mains.length - 1];
+    const el = e.target;
+    if (!(el instanceof HTMLSelectElement || (el instanceof HTMLInputElement && ENTER_TYPES.has(el.type)))) return; // textarea는 줄바꿈, 버튼·링크는 자기 자신이 눌린다
+    const main = [...dialog.querySelectorAll<HTMLButtonElement>('footer button:is(.primary, .danger):not([disabled])')].pop();
     if (!main) return;
     e.preventDefault();
     main.click();
@@ -162,7 +166,7 @@
           <button class="pick" type="button" aria-haspopup="menu" onmousedown={(e) => e.preventDefault()} onclick={onpick}>{title}<i class="ti ti-chevron-down"></i></button>
         {:else}{title}{/if}
       </h3>
-      <button class="icon-btn" aria-label={t('a11y.close')} onclick={onclose}><i class="ti ti-x"></i></button>
+      <button class="icon-btn" aria-label={t('menu.close')} onclick={onclose}><i class="ti ti-x"></i></button>
     </header>
     <div class="body">{@render children()}</div>
     {#if footer}<footer>{@render footer()}</footer>{/if}

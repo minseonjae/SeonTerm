@@ -2,14 +2,10 @@
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
   import { shortcutLabel } from '../lib/shortcuts';
-  import { kindOf, lookOf, type Session } from '../lib/types';
+  import { kindOf, lookOf } from '../lib/types';
 
   // 최근 접속 8개, 기록이 없으면 저장된 세션 앞 8개
-  const recentList = $derived.by(() => {
-    const byId = new Map(app.sessions.map((s) => [s.id, s]));
-    return app.recent.map((id) => byId.get(id)).filter((s): s is Session => !!s).slice(0, 8);
-  });
-  const recent = $derived(recentList.length ? recentList : app.sessions.slice(0, 8));
+  const recent = $derived((app.recentSessions.length ? app.recentSessions : app.sessions).slice(0, 8));
   const keys = $derived({
     new: shortcutLabel('newSession', app.settings.shortcuts),
     close: shortcutLabel('closeTab', app.settings.shortcuts),
@@ -23,14 +19,14 @@
   <p class="sub">{t('welcome.sub')}</p>
   <div class="actions">
     <button class="btn primary" aria-haspopup="menu" onclick={(e) => app.dropMenu(e, 'welcome', app.newSessionItems('', 'quick'))}>
-      <i class="ti ti-plus"></i>{t('welcome.new')}<i class="ti ti-chevron-down"></i>
+      <i class="ti ti-plus"></i>{t('sb.newSession')}<i class="ti ti-chevron-down"></i>
     </button>
     <button class="btn" onclick={() => app.openLocal()}><i class="ti ti-prompt"></i>{t('welcome.local')}</button>
   </div>
 
   {#if recent.length}
     <div class="recent">
-      <h2>{t(recentList.length ? 'welcome.recent' : 'welcome.saved')}</h2>
+      <h2>{t(app.recentSessions.length ? 'welcome.recent' : 'welcome.saved')}</h2>
       <div class="grid">
         {#each recent as s (s.id)}
           {@const look = lookOf(kindOf(s.session_type), s)}
@@ -49,8 +45,6 @@
 
 <style>
   .welcome {
-    grid-column: 1 / -1;
-    grid-row: 1 / -1;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -103,7 +97,6 @@
   .card {
     display: grid;
     grid-template-columns: auto 1fr;
-    grid-template-rows: auto auto;
     column-gap: 8px;
     align-items: center;
     text-align: left;

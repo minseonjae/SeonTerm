@@ -37,10 +37,9 @@
     restoreWindow();
   });
 
-  // 열린 탭·사이드바 폭 저장 (탭은 초기 복원이 끝난 뒤부터)
+  // 열린 탭·사이드바 폭 저장 (탭은 다시 열기를 켜 두었을 때만, 초기 복원이 끝난 뒤부터)
   $effect(() => {
-    if (!app.ready) return;
-    app.persistTabs();
+    if (app.ready && app.settings.restore_tabs) app.persistTabs();
   });
   $effect(() => {
     localStore.set('sidebarWidth', String(sidebarWidth));
@@ -133,9 +132,8 @@
         try {
           // 최소화 중에는 크기 0×0, 위치 -32000(Windows)이 들어오므로 저장하지 않는다
           if (await win.isMinimized()) return;
-          const max = await win.isMaximized();
-          const prev = JSON.parse(localStore.get('window') || '{}');
-          if (max) {
+          if (await win.isMaximized()) {
+            const prev = JSON.parse(localStore.get('window') || '{}');
             localStore.set('window', JSON.stringify({ ...prev, max: true }));
           } else {
             const pos = await win.outerPosition();
@@ -155,8 +153,8 @@
     win.onMoved(save);
   }
 
-  /** 누르고 있는 키를 처음 눌렀을 때 보던 탭과, 창이나 메뉴가 떠 있었는지 */
-  let held = { tab: null as string | null, over: false };
+  /** 누르고 있는 키를 처음 누른 곳과 그때 보던 탭, 창이나 메뉴가 떠 있었는지 */
+  let held = { el: null as HTMLElement | null, tab: null as string | null, over: false };
   const overlay = () => modalOpen() || !!app.menu || !!app.tabList;
 
   /** 새로 고침(F5, Ctrl+R), 찾기(F3, Ctrl+F·G), 커서 탐색(F7), 인쇄(Ctrl+P), 소스 보기(Ctrl+U), 내려받기 목록(Ctrl+J) */
@@ -165,7 +163,7 @@
   // ── 단축키 (설정에서 바꿀 수 있음) ─────────────────
   function onKeydown(e: KeyboardEvent) {
     // 아래에서 되돌아가는 키(한글 조합 중 등)도 모두 적는다. 빠뜨리면 조합한 뒤 누르고 있는 백스페이스가 앞 탭에서 누른 것으로 보인다
-    if (!e.repeat) held = { tab: app.activeId, over: overlay() };
+    if (!e.repeat) held = { el: e.target as HTMLElement, tab: app.activeId, over: overlay() };
     // Windows의 Alt+F4. 여기서 받으면 키로 끄는 것이 틀림없다 (창에 닫으라는 뜻만 전해지면 X를 누른 것과 가려내기 어렵다)
     if (!IS_MAC && e.altKey && e.code === 'F4' && !(e.target as HTMLElement)?.closest?.('[data-remote-input]')) {
       e.preventDefault();
@@ -181,6 +179,13 @@
     if ((e.target as HTMLElement)?.dataset?.shortcutInput) return;
     // 한글 조합 중에는 단축키로 보지 않는다
     if (e.isComposing) return;
+    // 목록·단추·입력칸에서 누른 Enter·Space로 포커스가 옮겨 갔으면, 떼지 않은 그 반복은 버린다 (새로 연 터미널의 로그인 물음, 비밀번호 칸, 원격에 이어서 들어간다)
+    const moved = e.repeat && held.el && held.el !== e.target && !held.el.closest?.('.xterm, [data-remote-input]');
+    if (moved && (e.key === 'Enter' || e.key === ' ') && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     // RDP·VNC 화면에서는 키를 모두 원격으로 보낸다 (원격의 Ctrl+Shift+W 등이 SeonTerm 탭을 닫지 않게)
     if ((e.target as HTMLElement)?.closest?.('[data-remote-input]')) return;
     const action = matchAction(e, app.settings.shortcuts);
@@ -223,6 +228,7 @@
     if (!printable && !special) return;
     const tab = app.focusActivePane();
     if (!tab) return;
+    held.el = null; // 보는 탭에 넘긴 키다. 이어지는 반복도 그리로 간다
     if (printable) return; // 포커스만 옮기면 이 글자는 새로 포커스된 곳으로 들어간다 (기본 동작을 막지 않음)
     // Enter·Backspace는 글자 입력 이벤트가 없어서 직접 보낸다 (버튼이 Enter로 눌리지 않게 막는다)
     e.preventDefault();

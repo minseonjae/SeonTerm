@@ -43,14 +43,9 @@
 
   /** Codex는 화면이 닫혀도 뒤의 서버가 하던 일을 끝까지 한다 (Claude Code는 멈춘다) */
   const codex = $derived(app.liveTabs.some((x) => x.session?.tool === 'codex' && x.aiOff !== 'over'));
-
-  /** 치던 중에 Enter가 눌려도 꺼지지 않게 [취소]에서 시작한다 */
-  function focusFirst(el: HTMLElement) {
-    setTimeout(() => el.focus(), 0);
-  }
 </script>
 
-<Modal title={t('quit.title')} width={430} onclose={() => app.cancelQuit()}>
+<Modal title={t('quit.title')} width={430} safe onclose={() => app.cancelQuit()}>
   {#if rows.length}
     <p>{t('quit.body')}{#if app.settings.restore_tabs}<br />{t('quit.restore')}{/if}{#if codex}<br />{t('quit.codex')}{/if}</p>
     <ul>
@@ -67,7 +62,7 @@
   {/if}
 
   {#snippet footer()}
-    <button class="btn" use:focusFirst onclick={() => app.cancelQuit()}>{t('dlg.cancel')}</button>
+    <button class="btn" onclick={() => app.cancelQuit()}>{t('dlg.cancel')}</button>
     <button class="btn danger" onclick={() => app.quitApp(never)}>{t('quit.ok')}</button>
   {/snippet}
 </Modal>

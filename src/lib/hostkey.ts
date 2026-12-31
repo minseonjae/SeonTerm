@@ -13,8 +13,9 @@ export interface ChangedKey {
   name: string;
 }
 
-const ESC = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]+[0-~]|\x1b[0-~]/g;
-const squeeze = (s: string) => s.replace(ESC, '').replace(/[\s\x00-\x1f]+/g, '');
+/** 이스케이프 시퀀스: 색·커서(CSI), 창 제목 등 문자열(OSC·DCS…), 문자 집합, 그 밖의 두 글자짜리(ESC = 등) */
+export const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]+[0-~]|\x1b[0-~]/g;
+const squeeze = (s: string) => s.replace(ESCAPES, '').replace(/[\s\x00-\x1f]+/g, '');
 
 export function changedKey(output: string): ChangedKey | null {
   const s = squeeze(output);

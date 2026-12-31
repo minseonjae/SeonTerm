@@ -9,21 +9,21 @@
   /** 검색어 (앞뒤 공백 제거, 소문자) — 비어 있으면 검색 안 함 */
   const q = $derived(folded(query.trim()));
   // 닫아 둔 폴더 (앱을 다시 켜도 유지)
-  let collapsed = $state<Record<string, boolean>>(Object.fromEntries(localStore.getList('collapsed').map((id) => [id, true])));
+  let collapsed = $state.raw(new Set(localStore.getList('collapsed')));
 
   $effect(() => {
     // 폴더 목록을 불러온 뒤에는 지워진 폴더 id를 빼고 저장한다
     const exists = new Set(app.folders.map((f) => f.id));
-    const ids = Object.keys(collapsed).filter((id) => collapsed[id] && (!exists.size || exists.has(id)));
+    const ids = [...collapsed].filter((id) => !exists.size || exists.has(id));
     localStore.set('collapsed', JSON.stringify(ids));
   });
   // 드래그 중인 항목과 놓을 위치
-  //  dropTarget: 'sb:<세션>'(앞) 'sa:<세션>'(뒤) 'fb:<폴더>'(앞) 'fa:<폴더>'(뒤) 'fi:<폴더>'(안) 'root'
+  //  dropTarget: 'sb:<세션>'(앞) 'sa:<세션>'(뒤) 'fb:<폴더>'(앞) 'fa:<폴더>'(뒤) 'fi:<폴더>'(안. id가 없으면 맨 위)
   //  ids: 함께 옮기는 세션 (여러 개를 골라 둔 상태에서 그 중 하나를 끌면 전부)
-  let drag = $state<{ kind: 'session' | 'folder'; id: string; ids: string[] } | null>(null);
+  let drag = $state.raw<{ kind: 'session' | 'folder'; id: string; ids: string[] } | null>(null);
   let dropTarget = $state<string | null>(null);
   /** 끄는 동안 포인터를 따라다니는 이름표 */
-  let ghost = $state<{ x: number; y: number; label: string } | null>(null);
+  let ghost = $state.raw<{ x: number; y: number; label: string } | null>(null);
   let treeEl = $state<HTMLElement | null>(null);
 
   // 보기: 전체(폴더 트리) / 즐겨찾기 / 최근 접속
@@ -34,40 +34,31 @@
   /** 검색: 세션 이름·호스트, 또는 세션이 들어 있는 폴더(상위 폴더 포함)의 이름.
    *  AI 세션은 경로 전체가 아니라 마지막 폴더 이름만 본다 (앞부분은 모두 같아서 `user`로 서버를 찾을 때 섞여 나온다) */
   function matcher(q: string): (s: Session) => boolean {
-    const byId = new Map(app.folders.map((f) => [f.id, f]));
     const hit = new Map<string, boolean>();
     const folderHit = (id: string, depth = 0): boolean => {
       if (!id || depth > 50) return false;
       if (hit.has(id)) return hit.get(id)!;
-      const f = byId.get(id);
-      const r = !!f && (folded(f.name).includes(q) || folderHit(f.parent ?? '', depth + 1));
+      const f = folderById.get(id);
+      const r = !!f && (folded(f.name).includes(q) || folderHit(f.parent, depth + 1));
       hit.set(id, r);
       return r;
     };
     const place = (s: Session) => (s.session_type === 'AI' ? baseName(s.host) : s.host);
-    return (s) => folded(s.name).includes(q) || folded(place(s)).includes(q) || folderHit(s.folder ?? '');
+    return (s) => folded(s.name).includes(q) || folded(place(s)).includes(q) || folderHit(s.folder);
   }
 
   // 트리 구조: 상위 폴더가 없어진 폴더·세션은 최상위로 본다
   const tree = $derived.by(() => {
-    const ids = new Set(app.folders.map((f) => f.id));
-    const parentOf = (f: Folder) => (f.parent && ids.has(f.parent) && f.parent !== f.id ? f.parent : '');
-    const folderOf = (s: Session) => (s.folder && ids.has(s.folder) ? s.folder : '');
+    const childFolders = app.childFolders;
+    const folderOf = (s: Session) => (s.folder && folderById.has(s.folder) ? s.folder : '');
     const visible = q ? app.sessions.filter(matcher(q)) : app.sessions;
-
-    const childFolders = new Map<string, Folder[]>();
-    for (const f of app.folders) {
-      const p = parentOf(f);
-      if (!childFolders.has(p)) childFolders.set(p, []);
-      childFolders.get(p)!.push(f);
-    }
     const sessionsIn = new Map<string, Session[]>();
     for (const s of visible) {
       const f = folderOf(s);
       if (!sessionsIn.has(f)) sessionsIn.set(f, []);
       sessionsIn.get(f)!.push(s);
     }
-    // 하위 폴더까지 합친 세션 수 (검색 중 빈 폴더 숨김용)
+    // 하위 폴더까지 합친 세션 수 (폴더 줄에 보이고, 검색 중에는 빈 폴더를 숨기는 데 쓴다). 모든 폴더가 들어 있다
     const deep = new Map<string, number>();
     const count = (id: string, guard: Set<string>): number => {
       if (deep.has(id)) return deep.get(id)!;
@@ -79,25 +70,19 @@
       return n;
     };
     for (const f of app.folders) count(f.id, new Set());
-    return { childFolders, sessionsIn, deep, total: visible.length };
+    return { childFolders, sessionsIn, deep };
   });
 
   /** 즐겨찾기·최근 보기의 세션 목록 (검색어 적용) */
   const flatList = $derived.by(() => {
     const ok = q ? matcher(q) : () => true;
     if (view === 'fav') return app.sessions.filter((s) => s.favorite && ok(s));
-    if (view === 'recent') {
-      const byId = new Map(app.sessions.map((s) => [s.id, s]));
-      return app.recent.map((id) => byId.get(id)).filter((s): s is Session => !!s && ok(s));
-    }
+    if (view === 'recent') return app.recentSessions.filter(ok);
     return [];
   });
 
-
-  const collapseAll = () => (collapsed = Object.fromEntries(app.folders.map((f) => [f.id, true])));
-  const expandAll = () => (collapsed = {});
-
-  const descendants = (folderId: string) => app.descendantsOf(folderId);
+  const collapseAll = () => (collapsed = new Set(app.folders.map((f) => f.id)));
+  const expandAll = () => (collapsed = new Set());
 
   // 세션 줄마다 탭 목록을 훑지 않도록 한 번만 계산
   const activeSid = $derived(app.activeTab?.session?.id);
@@ -126,8 +111,8 @@
     // 화면 그리기(folderNode)와 같은 규칙으로 훑는다
     const walk = (fid: string) => {
       for (const f of tree.childFolders.get(fid) ?? []) {
-        if (q && (tree.deep.get(f.id) ?? 0) === 0) continue;
-        const open = !collapsed[f.id] || !!q;
+        if (q && !tree.deep.get(f.id)) continue;
+        const open = !collapsed.has(f.id) || !!q;
         out.push({ key: `f:${f.id}`, kind: 'folder', id: f.id, parent: fid, open });
         if (open) walk(f.id);
       }
@@ -146,6 +131,19 @@
   /** 지금 화면에 보이는 순서대로 세션 id (펼친 폴더 기준) */
   function visibleOrder(): string[] {
     return rows.filter((r) => r.kind === 'session').map((r) => r.id);
+  }
+  /** 두 세션과 그 사이에 보이는 세션들. 하나라도 보이지 않으면 비어 있다 */
+  function between(from: string, to: string): string[] {
+    const order = visibleOrder();
+    const [lo, hi] = [order.indexOf(from), order.indexOf(to)].sort((a, b) => a - b);
+    return lo < 0 ? [] : order.slice(lo, hi + 1);
+  }
+  /** 이 세션만 고른다. toggle(Ctrl/⌘)이면 고른 것에 넣거나 뺀다 */
+  function pickOne(id: string, toggle = false) {
+    const next = new Set(toggle ? picked : []);
+    if (!next.delete(id)) next.add(id);
+    picked = next;
+    pickAnchor = id;
   }
 
   /** 줄로 포커스를 옮기고 보이도록 스크롤 */
@@ -166,25 +164,10 @@
     }
     if (e.detail < 2) firstHit = s.id;
     focusKey = `s:${s.id}`;
-    if (e.shiftKey && pickAnchor) {
-      const order = visibleOrder();
-      const a = order.indexOf(pickAnchor);
-      const b = order.indexOf(s.id);
-      if (a !== -1 && b !== -1) {
-        const [lo, hi] = a < b ? [a, b] : [b, a];
-        picked = new Set([...(e.ctrlKey || e.metaKey ? picked : []), ...order.slice(lo, hi + 1)]);
-        return;
-      }
-    }
-    if (e.ctrlKey || e.metaKey) {
-      const next = new Set(picked);
-      if (next.has(s.id)) next.delete(s.id);
-      else next.add(s.id);
-      picked = next;
-    } else {
-      picked = new Set([s.id]);
-    }
-    pickAnchor = s.id;
+    const mod = e.ctrlKey || e.metaKey;
+    const range = e.shiftKey && pickAnchor ? between(pickAnchor, s.id) : [];
+    if (range.length) picked = new Set([...(mod ? picked : []), ...range]);
+    else pickOne(s.id, mod);
   }
 
   const pickedSessions = () => app.sessions.filter((s) => picked.has(s.id));
@@ -227,32 +210,29 @@
 
   function pickedMenu(e: MouseEvent) {
     const list = pickedSessions();
-    const items: MenuItem[] = [
+    const same = list.every((s) => s.folder === list[0].folder);
+    app.openMenu(e, [
       { label: t('sb.connectN', { n: list.length }), icon: 'ti-plug-connected', action: openPicked },
       { divider: true },
-    ];
-    const same = list.every((s) => (s.folder ?? '') === (list[0].folder ?? ''));
-    items.push(
-      moveItem(t('move.nSessions', { n: list.length }), [], same ? (list[0].folder ?? '') : undefined, (to) =>
+      moveItem(t('move.nSessions', { n: list.length }), [], same ? list[0].folder : undefined, (to) =>
         app.moveSessions(list.map((s) => s.id), to),
       ),
-    );
-    items.push({ divider: true }, { label: t('sb.deleteN', { n: list.length }), icon: 'ti-trash', danger: true, action: () => app.removeSessions(list) });
-    app.openMenu(e, items);
+      { divider: true },
+      { label: t('sb.deleteN', { n: list.length }), icon: 'ti-trash', danger: true, action: () => app.removeSessions(list) },
+    ]);
   }
 
   function sessionMenu(e: MouseEvent, s: Session) {
     // 여러 개를 골라 둔 상태에서 그 중 하나를 우클릭하면 묶음 메뉴
     if (picked.size > 1 && picked.has(s.id)) return pickedMenu(e);
-    picked = new Set([s.id]);
-    pickAnchor = s.id;
-    const items: MenuItem[] = [
+    pickOne(s.id);
+    app.openMenu(e, [
       ...(s.session_type === 'AI'
         ? [
             { label: t('ai.runNew'), icon: 'ti-message-plus', action: () => open({ ...s, ai_start: '' }) },
             { label: t('ai.runPick'), icon: 'ti-history', action: () => open({ ...s, ai_start: 'pick' }) },
           ]
-        : [{ label: t('menu.connect'), icon: 'ti-plug-connected', action: () => open(s) }]),
+        : [{ label: t('dlg.connect'), icon: 'ti-plug-connected', action: () => open(s) }]),
       { label: t('menu.edit'), icon: 'ti-edit', action: () => (app.dialog = { mode: 'edit', session: { ...s } }) },
       {
         label: t('menu.duplicate'),
@@ -265,30 +245,30 @@
         action: () => app.setFavorite(s, !s.favorite),
       },
       { divider: true },
-    ];
-    items.push(moveItem(s.name || s.host, [], s.folder ?? '', (to) => app.moveSessions([s.id], to)));
-    items.push({ divider: true }, { label: t('menu.delete'), icon: 'ti-trash', danger: true, action: () => app.removeSession(s) });
-    app.openMenu(e, items);
+      moveItem(s.name || s.host, [], s.folder, (to) => app.moveSessions([s.id], to)),
+      { divider: true },
+      { label: t('menu.delete'), icon: 'ti-trash', danger: true, action: () => app.removeSession(s) },
+    ]);
   }
 
   function folderMenu(e: MouseEvent, f: Folder) {
-    const blocked = descendants(f.id);
-    const items: MenuItem[] = [
+    const blocked = app.descendantsOf(f.id);
+    app.openMenu(e, [
       // 이어서 같은 자리에 종류를 고르는 메뉴가 뜬다
       { label: t('menu.newHere'), icon: 'ti-plus', action: () => (app.menu = { x: e.clientX, y: e.clientY, items: app.newSessionItems(f.id) }) },
       { label: t('menu.newSubfolder'), icon: 'ti-folder-plus', action: () => app.createFolder(f.id) },
       { label: t('bulk.menu'), icon: 'ti-list-numbers', action: () => (app.bulkOpen = { folder: f.id }) },
       { label: t('menu.rename'), icon: 'ti-edit', action: () => app.renameFolder(f) },
       { divider: true },
-    ];
-    items.push(moveItem(f.name, [...blocked], f.parent ?? '', (to) => app.placeFolder(f.id, to)));
-    items.push({ divider: true }, { label: t('menu.delete'), icon: 'ti-trash', danger: true, action: () => app.removeFolder(f) });
-    app.openMenu(e, items);
+      moveItem(f.name, [...blocked], f.parent, (to) => app.placeFolder(f.id, to)),
+      { divider: true },
+      { label: t('menu.delete'), icon: 'ti-trash', danger: true, action: () => app.removeFolder(f) },
+    ]);
   }
 
   function moreMenu(e: MouseEvent) {
     app.dropMenu(e, 'sb-more', [
-      { label: t('sb.newFolder'), icon: 'ti-folder-plus', action: () => app.createFolder('') },
+      { label: t('sftp.newFolder'), icon: 'ti-folder-plus', action: () => app.createFolder('') },
       { label: t('bulk.menu'), icon: 'ti-list-numbers', action: () => (app.bulkOpen = { folder: '' }) },
       { divider: true },
       { label: t('xfer.import'), icon: 'ti-file-import', action: () => (app.importOpen = true) },
@@ -316,29 +296,28 @@
   /** 더블클릭의 첫 번째가 눌린 줄. 폴더가 펼쳐져 줄이 밀리면 두 번째는 엉뚱한 세션을 누른다 */
   let firstHit = '';
 
-  function pressRow(e: PointerEvent, kind: 'session' | 'folder', id: string) {
+  /** 목록 안을 새로 누르면 앞의 누름이 남긴 것을 지운다 (끌어서 목록 밖에 놓거나 끌다가 창을 떠나면 click이 오지 않아 swallowClick이 남는다) */
+  function pressTree() {
+    down = null;
     swallowClick = false;
+  }
+
+  function pressRow(e: PointerEvent, kind: 'session' | 'folder', id: string) {
     down = { kind, id, x: e.clientX, y: e.clientY };
     focusKey = `${kind === 'folder' ? 'f' : 's'}:${id}`;
-    if (e.button !== 0 || press || drag) return;
-    // 기존 규칙: 전체 보기에서만, 폴더는 검색 중이 아닐 때만 옮길 수 있다
+    if (e.button !== 0 || press) return;
+    // 전체 보기에서만, 폴더는 검색 중이 아닐 때만 옮길 수 있다
     if (view !== 'all' || (kind === 'folder' && q)) return;
     press = { kind, id, x: e.clientX, y: e.clientY, pointerId: e.pointerId, el: e.currentTarget as HTMLElement };
-    window.addEventListener('pointermove', onDragMove);
-    window.addEventListener('pointerup', onDragUp);
-    window.addEventListener('pointercancel', cancelDrag);
-    window.addEventListener('keydown', onDragKey, true);
-    window.addEventListener('blur', cancelDrag);
   }
 
   function beginDrag() {
     if (!press) return;
     const { kind, id } = press;
-    const ids = kind === 'session' && picked.size > 1 && picked.has(id) ? pickedSessions().map((s) => s.id) : [id];
-    blocked = kind === 'folder' ? descendants(id) : new Set();
+    const ids = picked.has(id) ? pickedSessions().map((s) => s.id) : [id];
+    blocked = kind === 'folder' ? app.descendantsOf(id) : new Set();
     const s = sessionById.get(id);
-    let label = ids.length > 1 ? t('move.nSessions', { n: ids.length }) : s ? s.name || s.host : '';
-    if (kind === 'folder') label = folderById.get(id)?.name ?? '';
+    const label = ids.length > 1 ? t('move.nSessions', { n: ids.length }) : s ? s.name || s.host : (folderById.get(id)?.name ?? '');
     try {
       press.el.setPointerCapture(press.pointerId);
     } catch {
@@ -374,8 +353,8 @@
   function targetFor(el: HTMLElement): string | null {
     const d = drag;
     if (!d) return null;
-    if (el.dataset.drop === 'root') return 'root';
-    const key = el.dataset.key ?? '';
+    const key = el.dataset.key;
+    if (!key) return 'fi:'; // 목록 아래의 빈 곳
     const id = key.slice(2);
     const r = el.getBoundingClientRect();
     // 줄 안에서 포인터 높이 비율 (0 = 맨 위, 1 = 맨 아래)
@@ -384,12 +363,9 @@
       if (d.kind !== 'session' || d.ids.includes(id)) return null;
       return `${ratio < 0.5 ? 'sb' : 'sa'}:${id}`;
     }
-    if (key.startsWith('f:')) {
-      if (d.kind === 'session') return d.ids.every((s) => sessionById.get(s)?.folder === id) ? null : `fi:${id}`; // 이미 든 폴더에 놓으면 순서만 맨 뒤로 바뀐다
-      if (blocked.has(id)) return null; // 자기 자신·하위 폴더에는 못 놓음
-      return `${ratio < 0.25 ? 'fb' : ratio > 0.75 ? 'fa' : 'fi'}:${id}`;
-    }
-    return null;
+    if (d.kind === 'session') return d.ids.every((s) => sessionById.get(s)?.folder === id) ? null : `fi:${id}`; // 이미 든 폴더에 놓으면 순서만 맨 뒤로 바뀐다
+    if (blocked.has(id)) return null; // 자기 자신·하위 폴더에는 못 놓음
+    return `${ratio < 0.25 ? 'fb' : ratio > 0.75 ? 'fa' : 'fi'}:${id}`;
   }
 
   /** 목록 위·아래 가장자리 근처에 있으면 목록을 스크롤한다 */
@@ -417,7 +393,7 @@
     finishDrag();
     if (!d) return; // 움직이지 않았으면 평소 클릭으로 처리된다
     swallowClick = true;
-    if (target) void drop(d, target);
+    if (target) drop(d, target);
   }
 
   function onDragKey(e: KeyboardEvent) {
@@ -437,11 +413,6 @@
   }
 
   function finishDrag() {
-    window.removeEventListener('pointermove', onDragMove);
-    window.removeEventListener('pointerup', onDragUp);
-    window.removeEventListener('pointercancel', cancelDrag);
-    window.removeEventListener('keydown', onDragKey, true);
-    window.removeEventListener('blur', cancelDrag);
     cancelAnimationFrame(scrollRaf);
     if (press?.el.hasPointerCapture(press.pointerId)) press.el.releasePointerCapture(press.pointerId);
     press = null;
@@ -450,23 +421,12 @@
     ghost = null;
   }
 
-  $effect(() => finishDrag); // 사이드바가 사라질 때 리스너 정리
-
-  async function drop(d: NonNullable<typeof drag>, target: string) {
-    const [kind, id] = target === 'root' ? ['root', ''] : [target.slice(0, 2), target.slice(3)];
-    const folderOf = (sid: string) => sessionById.get(sid)?.folder ?? '';
-    const parentOf = (fid: string) => folderById.get(fid)?.parent ?? '';
-
-    if (d.kind === 'session') {
-      const pos = kind === 'sb' ? 'before' : 'after';
-      if (kind === 'sb' || kind === 'sa') await app.moveSessions(d.ids, folderOf(id), id, pos);
-      else if (kind === 'fi') await app.moveSessions(d.ids, id);
-      else if (kind === 'root') await app.moveSessions(d.ids, '');
-    } else {
-      if (kind === 'fb' || kind === 'fa') await app.placeFolder(d.id, parentOf(id), id, kind === 'fb' ? 'before' : 'after');
-      else if (kind === 'fi') await app.placeFolder(d.id, id);
-      else if (kind === 'root') await app.placeFolder(d.id, '');
-    }
+  function drop(d: NonNullable<typeof drag>, target: string) {
+    const [kind, id] = [target.slice(0, 2), target.slice(3)];
+    const near = kind === 'fi' ? undefined : id; // 앞이나 뒤에 놓을 때 기준이 되는 줄
+    const pos = kind.endsWith('b') ? 'before' : 'after';
+    if (d.kind === 'session') void app.moveSessions(d.ids, near ? (sessionById.get(near)?.folder ?? '') : id, near, pos);
+    else void app.placeFolder(d.id, near ? (folderById.get(near)?.parent ?? '') : id, near, pos);
   }
 
   // ── 키보드 ────────────────────────────────────
@@ -479,6 +439,7 @@
       e.stopPropagation();
       return;
     }
+    cancelDrag(); // Mac의 Ctrl+클릭은 왼쪽 단추를 누른 것이기도 하다. 메뉴가 뜬 채 움직여도 끌기가 되지 않게 (탭 줄과 같다)
     focusKey = row.key;
     openRowMenu(e, row);
   }
@@ -507,19 +468,10 @@
     if (!focusOnly) {
       if (r.kind === 'session') {
         if (extend) {
-          const order = visibleOrder();
-          if (!pickAnchor || !order.includes(pickAnchor)) pickAnchor = prev?.kind === 'session' ? prev.id : r.id;
-          const a = order.indexOf(pickAnchor);
-          const b = order.indexOf(r.id);
-          const [lo, hi] = a < b ? [a, b] : [b, a];
-          picked = new Set(order.slice(lo, hi + 1));
-        } else {
-          picked = new Set([r.id]);
-          pickAnchor = r.id;
-        }
-      } else if (!extend) {
-        picked = new Set();
-      }
+          if (!pickAnchor || !visibleOrder().includes(pickAnchor)) pickAnchor = prev?.kind === 'session' ? prev.id : r.id;
+          picked = new Set(between(pickAnchor, r.id));
+        } else pickOne(r.id);
+      } else if (!extend) unpick();
     }
     void focusRow(r.key);
   }
@@ -527,7 +479,7 @@
   async function deleteRow(row: Row, idx: number) {
     const s = row.kind === 'session' ? sessionById.get(row.id) : undefined;
     const f = row.kind === 'folder' ? folderById.get(row.id) : undefined;
-    if (s) await (picked.size > 1 && picked.has(s.id) ? app.removeSessions(pickedSessions()) : app.removeSession(s));
+    if (s) await (picked.has(s.id) ? app.removeSessions(pickedSessions()) : app.removeSession(s));
     else if (f) await app.removeFolder(f);
     // 확인창이 닫히거나 줄이 지워져 포커스를 잃었으면 같은 자리의 줄로 되돌린다
     await tick();
@@ -580,21 +532,14 @@
         break;
       case 'Enter':
         if (s) {
-          if (picked.size > 1 && picked.has(s.id)) openPicked();
+          if (picked.has(s.id)) openPicked();
           else open(s);
         } else if (f) toggle(f.id);
         break;
       case ' ':
         // Space: 세션 선택 (Ctrl/⌘+Space는 선택에 넣고 빼기), 폴더는 접기·펼치기
-        if (s) {
-          if (mod) {
-            const next = new Set(picked);
-            if (next.has(s.id)) next.delete(s.id);
-            else next.add(s.id);
-            picked = next;
-          } else picked = new Set([s.id]);
-          pickAnchor = s.id;
-        } else if (f) toggle(f.id);
+        if (s) pickOne(s.id, mod);
+        else if (f) toggle(f.id);
         break;
       case 'F2':
         if (s) app.dialog = { mode: 'edit', session: { ...s } };
@@ -670,16 +615,18 @@
   function toggle(id: string) {
     // 검색 중에는 모든 폴더를 펼쳐 보여 주므로 눌러도 화면이 그대로다. 보이지 않는 접힘 상태만 바뀌어 저장되지 않게 한다
     if (q) return;
-    if (collapsed[id]) {
-      collapsed[id] = false;
-      return;
-    }
-    for (const d of descendants(id)) collapsed[d] = true;
+    const next = new Set(collapsed);
+    if (!next.delete(id)) for (const d of app.descendantsOf(id)) next.add(d);
+    collapsed = next;
   }
 </script>
 
+<!-- 끌기 처리기는 줄을 누르지 않았으면 아무 일도 하지 않는다 -->
+<svelte:window onpointermove={onDragMove} onpointerup={onDragUp} onpointercancel={cancelDrag} onkeydowncapture={onDragKey} onblur={cancelDrag} />
+
 {#snippet sessionRow(s: Session, depth: number, flat = false)}
   {@const look = lookOf(kindOf(s.session_type), s)}
+  {@const path = flat && app.folderPaths.get(s.folder)}
   <div
     class="row item"
     class:active={activeSid === s.id}
@@ -702,7 +649,7 @@
   >
     <span class="dot" class:connected={connectedSids.has(s.id)}></span>
     <span class="name">{s.name || s.host}</span>
-    {#if flat && s.folder && app.folderPaths.get(s.folder)}<span class="path">{app.folderPaths.get(s.folder)}</span>{/if}
+    {#if path}<span class="path">{path}</span>{/if}
     {#if s.favorite && !flat}<i class="ti ti-star fav"></i>{/if}
     {#if s.tmux && s.session_type === 'SSH'}<i class="ti ti-layout-board tmux" title="tmux"></i>{/if}
     <span class="kind-tag k-{look.tone}">{look.tag}</span>
@@ -710,8 +657,8 @@
 {/snippet}
 
 {#snippet folderNode(f: Folder, depth: number)}
-  {@const open = !collapsed[f.id] || !!q}
-  {#if !q || (tree.deep.get(f.id) ?? 0) > 0}
+  {@const open = !collapsed.has(f.id) || !!q}
+  {#if !q || tree.deep.get(f.id)}
     <div
       class="row folder"
       class:dragging={drag?.id === f.id}
@@ -732,7 +679,7 @@
       <i class="ti {open ? 'ti-chevron-down' : 'ti-chevron-right'} chev"></i>
       <i class="ti {open ? 'ti-folder-open' : 'ti-folder'} ficon"></i>
       <span class="name">{f.name}</span>
-      <span class="count">{tree.deep.get(f.id) ?? 0}</span>
+      <span class="count">{tree.deep.get(f.id)}</span>
     </div>
     {#if open}
       {#each tree.childFolders.get(f.id) ?? [] as child (child.id)}
@@ -782,7 +729,7 @@
 
   {#if view !== 'all'}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
-    <div class="tree" role="tree" aria-multiselectable="true" bind:this={treeEl} onpointerdowncapture={() => (down = null)} onclick={clickBlank}>
+    <div class="tree" role="tree" aria-multiselectable="true" bind:this={treeEl} onpointerdowncapture={pressTree} onclick={clickBlank}>
       {#each flatList as s (s.id)}
         {@render sessionRow(s, 0, true)}
       {:else}
@@ -791,7 +738,7 @@
     </div>
   {:else}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
-  <div class="tree" class:dnd={!!drag} role="tree" aria-multiselectable="true" bind:this={treeEl} onpointerdowncapture={() => (down = null)} onclick={clickBlank}>
+  <div class="tree" class:dnd={!!drag} role="tree" aria-multiselectable="true" bind:this={treeEl} onpointerdowncapture={pressTree} onclick={clickBlank}>
     {#each tree.childFolders.get('') ?? [] as f (f.id)}
       {@render folderNode(f, 0)}
     {/each}
@@ -802,14 +749,14 @@
 
     <div
       class="root-drop"
-      class:drop-in={dropTarget === 'root'}
+      class:drop-in={dropTarget === 'fi:'}
       role="presentation"
       data-drop="root"
     >
       {#if app.sessions.length === 0}
         <p class="empty">{t('sb.empty')}</p>
         <button class="btn import" onclick={() => (app.importOpen = true)}><i class="ti ti-file-import"></i>{t('xfer.import')}</button>
-      {:else if q && tree.total === 0}
+      {:else if q && !rows.length}
         <p class="empty">{t('sb.noMatch')}</p>
       {/if}
     </div>

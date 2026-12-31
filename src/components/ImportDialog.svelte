@@ -72,7 +72,8 @@
     if (busy) return;
     if (c.source) return show([c.source]);
     if (c.app !== 'seonterm') return pick();
-    if (await app.importSessions()) close();
+    busy = true;
+    if (await app.importSessions().finally(() => (busy = false))) close();
   }
 
   // ── 목록 ──
@@ -112,11 +113,6 @@
   const secrets = $derived(view?.sources.reduce((n, s) => n + s.secrets, 0) ?? 0);
   const missing = $derived(view?.sources.flatMap((s) => s.missing) ?? []);
   const badLines = $derived(view?.sources.reduce((n, s) => n + s.bad_lines, 0) ?? 0);
-  const some = (list: number[]) => list.some((i) => on[i]);
-  const every = (list: number[]) => list.length > 0 && list.every((i) => on[i]);
-  function set(list: number[], v: boolean) {
-    for (const i of list) on[i] = v;
-  }
 
   const say = (prefix: 'imp.n' | 'imp.b', [code, v]: [string, string]) => t(`${prefix}_${code}` as Parameters<typeof t>[0], { v });
 
@@ -126,9 +122,7 @@
     error = '';
     try {
       const items = able.filter((i) => on[i]).map((i) => ({ session: { ...view!.items[i].session, name: view!.items[i].session.name.normalize('NFC') }, folder: view!.items[i].folder.map((f) => f.normalize('NFC')) }));
-      const r = await api.importAdd(items, into === 'new' ? '' : into, into === 'new' ? NAMES[view.app] : '');
-      await app.reloadSessions();
-      app.toast(t('xfer.imported', { n: r.added, f: r.folders_added }) + (r.skipped ? ` (${t('xfer.skipped', { n: r.skipped })})` : ''), 'success');
+      await app.imported(await api.importAdd(items, into === 'new' ? '' : into, into === 'new' ? NAMES[view.app] : ''));
       close();
     } catch (e) {
       error = String(e);
@@ -138,8 +132,14 @@
   }
 </script>
 
+<!-- list를 한꺼번에 고르거나 푸는 칸 -->
+{#snippet check(list: number[])}
+  {@const n = list.filter((i) => on[i]).length}
+  <input type="checkbox" checked={n > 0 && n === list.length} indeterminate={n > 0 && n < list.length} disabled={!list.length} onchange={(e) => { for (const i of list) on[i] = e.currentTarget.checked; }} />
+{/snippet}
+
 {#if !view}
-  <Modal title={t('imp.title')} icon="ti-file-import" width={540} onclose={close}>
+  <Modal title={t('xfer.import')} icon="ti-file-import" width={540} onclose={close}>
     <p>{t('imp.choose')}</p>
     <div class="apps">
       {#each cards as c (c.app)}
@@ -163,15 +163,15 @@
 {:else}
   <Modal title={t('imp.from', { app: view.app === 'ssh' ? t('imp.ssh') : NAMES[view.app] })} icon="ti-file-import" width={680} onclose={close}>
     <div class="top">
-      <label><input type="checkbox" checked={every(able)} indeterminate={some(able) && !every(able)} disabled={!able.length} onchange={(e) => set(able, e.currentTarget.checked)} /><span>{t('imp.all')}</span></label>
-      <span class="place" title={view.place}>{view.place ? app.shortPath(view.place) : ''}</span>
+      <label>{@render check(able)}<span>{t('imp.all')}</span></label>
+      <span class="place" title={view.place}>{app.shortPath(view.place)}</span>
       <span class="cnt">{able.length ? t('imp.count', { n: count, all: view.items.length }) : t('imp.nothing')}</span>
     </div>
     <div class="list">
-      {#each rows as r, i (i)}
+      {#each rows as r}
         {#if 'folder' in r}
           <label class="row" class:off={!r.items.length} style:padding-left="{12 + r.depth * 22}px">
-            <input type="checkbox" checked={every(r.items)} indeterminate={some(r.items) && !every(r.items)} disabled={!r.items.length} onchange={(e) => set(r.items, e.currentTarget.checked)} />
+            {@render check(r.items)}
             <i class="ti ti-folder"></i><b>{r.folder}</b>
           </label>
         {:else}
@@ -191,7 +191,6 @@
       <span>{t('imp.into')}</span>
       <select bind:value={into}>
         <option value="new">{t('imp.newFolder', { name: NAMES[view.app] })}</option>
-        <option value="">{t('sb.root')}</option>
         {#each app.folderOptions as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
       </select>
     </label>

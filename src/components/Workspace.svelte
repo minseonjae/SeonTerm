@@ -7,7 +7,7 @@
   import Toasts from './Toasts.svelte';
   import Welcome from './Welcome.svelte';
 
-  // SFTP(FTP 포함)·VNC·RDP 화면은 실제로 열 때 불러온다 (앱 시작을 가볍게, noVNC 등은 필요할 때만 로드)
+  // SFTP(FTP·S3 포함)·VNC·RDP 화면은 실제로 열 때 불러온다 (앱 시작을 가볍게, noVNC 등은 필요할 때만 로드)
   const SftpPane = () => import('./panes/SftpPane.svelte');
   const VncPane = () => import('./panes/VncPane.svelte');
   const RdpPane = () => import('./panes/RdpPane.svelte');
@@ -114,7 +114,6 @@
     min-width: 0;
     min-height: 0;
     background: var(--bg-term);
-    position: relative;
   }
   .slot.hidden {
     display: none;

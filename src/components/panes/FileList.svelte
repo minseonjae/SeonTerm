@@ -33,6 +33,7 @@
 
   let {
     entries,
+    folder,
     selected = $bindable(),
     showUp,
     showPerm = false,
@@ -50,6 +51,8 @@
   }: {
     /** 보여 줄 항목 (숨김 파일 거르기는 부모가 함) */
     entries: T[];
+    /** 보고 있는 폴더. 바뀌면 맨 위부터 보여 준다 */
+    folder: string;
     selected: Set<string>;
     /** ".." 줄 보이기 (루트가 아닐 때) */
     showUp: boolean;
@@ -78,6 +81,19 @@
   let anchor: string | null = null; // Shift 범위 선택 기준
   let lastKeyPath: string | null = null;
   let listEl: HTMLDivElement;
+
+  // 그대로 두면 앞 폴더에서 내려 둔 자리가 남아, 새로 연 폴더의 가운데나 끝이 보인다.
+  // 숨은 탭의 목록은 스크롤할 수 없고 다시 보일 때 앞의 자리가 되살아나므로, 보이게 된 뒤에 올린다
+  $effect(() => {
+    if (!folder) return;
+    const ro = new ResizeObserver(() => {
+      if (!listEl.clientHeight) return;
+      listEl.scrollTop = 0;
+      ro.disconnect();
+    });
+    ro.observe(listEl);
+    return () => ro.disconnect();
+  });
 
   // 비교기는 한 번만 만들어 재사용한다. 옵션 없는 기본 Collator라 localeCompare와 순서가 같다
   const collator = new Intl.Collator();
@@ -109,6 +125,12 @@
   }
 
   // ── 선택 (클릭 / Ctrl / Shift) ───────────────────────
+  /** 이 줄만 고른다. Shift로 넓힐 기준도 옮긴다 (끌기를 시작할 때 부모도 부른다) */
+  export function pickOne(f: T) {
+    selected = new Set([f.path]);
+    anchor = lastKeyPath = f.path;
+  }
+
   function clickRow(e: MouseEvent, f: T) {
     const next = new Set(e.ctrlKey || e.metaKey ? selected : []);
     const a = anchor ? view.findIndex((x) => x.path === anchor) : -1;
@@ -129,9 +151,10 @@
   /** 방향키로 선택 이동 (Shift면 범위 선택) */
   function moveCursor(step: number, extend: boolean) {
     if (!view.length) return;
-    const cur = anchor && !extend ? view.findIndex((f) => f.path === anchor) : view.findIndex((f) => f.path === lastKeyPath);
+    const cur = view.findIndex((f) => f.path === lastKeyPath); // 마지막으로 간 줄 (Shift로 고른 뒤라면 범위의 끝)
     const from = cur === -1 ? view.findIndex((f) => selected.has(f.path)) : cur;
-    const next = Math.max(0, Math.min(view.length - 1, from === -1 ? (step > 0 ? 0 : view.length - 1) : from + step));
+    // 고른 것이 없으면 목록 바깥에서 들어온다 (↓·End는 맨 위에서, ↑·Home은 맨 아래에서)
+    const next = Math.max(0, Math.min(view.length - 1, (from === -1 && step < 0 ? view.length : from) + step));
     const f = view[next];
     const a = anchor ? view.findIndex((x) => x.path === anchor) : -1;
     if (extend && a !== -1) {
@@ -142,12 +165,28 @@
       anchor = f.path;
     }
     lastKeyPath = f.path;
-    listEl.querySelector<HTMLElement>(`[data-path="${CSS.escape(f.path)}"]`)?.scrollIntoView({ block: 'nearest' });
+    showRow(f);
+  }
+
+  /** 줄을 보이는 곳까지 스크롤하고 그 요소를 돌려준다 */
+  function showRow(f: T) {
+    const el = listEl.querySelector<HTMLElement>(`[data-path="${CSS.escape(f.path)}"]`);
+    el?.scrollIntoView({ block: 'nearest' });
+    return el;
+  }
+
+  /** 메뉴 키·Shift+F10: 고른 줄 아래에 그 줄의 메뉴를 연다. 맡겨 두면 포커스를 가진 목록이 contextmenu를 받아 빈 곳의 메뉴가 뜬다 */
+  function menuByKey() {
+    const f = selectedEntries.find((x) => x.path === lastKeyPath) ?? selectedEntries[0];
+    const r = ((f && showRow(f)) || listEl).getBoundingClientRect();
+    const at = new MouseEvent('contextmenu', { clientX: r.left + 24, clientY: f ? r.bottom : r.top + 28 });
+    if (f) rowMenu(at, f);
+    else onbgmenu(at);
   }
 
   function onListKey(e: KeyboardEvent) {
-    // 정렬 머리글 버튼 등에서 올라온 키는 그 버튼이 처리하게 둔다 (Enter로 정렬)
-    if ((e.target as HTMLElement).closest('button, input, select, textarea')) return;
+    // 정렬 머리글에서 친 Enter는 그 단추가 처리하게 둔다. 다른 키는 목록이 받는다 (Windows에서는 누른 머리글에 포커스가 남는다)
+    if (e.key === 'Enter' && (e.target as HTMLElement).closest('button')) return;
     const mod = e.ctrlKey || e.metaKey;
     const one = selectedEntries.length === 1 ? selectedEntries[0] : null;
     let handled = true;
@@ -162,6 +201,9 @@
     }
     else if (e.key === 'F2' && one) onrename(one);
     else if (e.key === 'F5') onrefresh();
+    else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+      if (!e.repeat) menuByKey();
+    }
     // 삭제: Delete 키, Mac은 ⌘+delete(Finder와 같음). Mac 키보드의 delete 키만 누르면 상위 폴더
     else if (e.key === 'Delete' || (mod && e.key === 'Backspace')) {
       if (ondelete && selectedEntries.length) ondelete(selectedEntries);
@@ -171,12 +213,8 @@
   }
 
   function rowMenu(e: MouseEvent, f: T) {
-    if (!selected.has(f.path)) {
-      selected = new Set([f.path]);
-      anchor = lastKeyPath = f.path;
-    }
-    const items = selectedEntries.length ? selectedEntries : [f];
-    onmenu(e, f, items);
+    if (!selected.has(f.path)) pickOne(f);
+    onmenu(e, f, selectedEntries);
   }
 </script>
 
@@ -204,20 +242,22 @@
     {@render header('modified', t('sftp.modified'))}
     {#if showPerm}{@render header('permissions', t('sftp.perm'))}{/if}
   </div>
+  <!-- 줄에는 tabindex를 두지 않는다. 누른 줄이 포커스를 가지면 폴더를 열거나 지워 그 줄이 없어질 때 포커스도 사라져 화살표·Enter·Delete가 듣지 않는다 -->
   {#if showUp}
-    <div class="row" role="row" tabindex="-1" ondblclick={onup}>
+    <!-- svelte-ignore a11y_interactive_supports_focus -->
+    <div class="row" role="row" ondblclick={onup}>
       <span class="nm"><i class="ti ti-arrow-back-up"></i>..</span><span></span><span></span>{#if showPerm}<span></span>{/if}
     </div>
   {/if}
-  {#each view as f (f.path)}
+  <!-- 경로를 열쇠로 쓰지 않는다. UTF-8이 아닌 이름은 깨진 글자로 와서 서로 같아질 수 있는데, 경로가 겹치면 Svelte가 오류를 내고 앞 폴더의 목록이 그대로 남는다 -->
+  {#each view as f}
     <!-- 키보드 조작(Enter/F2/Delete 등)은 목록 전체에서 선택 기준으로 처리한다. 행마다 받으면 포커스된 행과 선택이 어긋난다 -->
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
     <div
       class="row"
       class:sel={selected.has(f.path)}
       class:hidden-file={isHidden(f)}
       role="row"
-      tabindex="-1"
       data-path={f.path}
       onpointerdown={(e) => onpress?.(e, f)}
       onclick={(e) => clickRow(e, f)}
@@ -241,6 +281,7 @@
     overflow: auto;
     outline: none;
     min-height: 0;
+    scroll-padding-top: 28px; /* 고정된 머리글(.head)의 높이. 없으면 ↑로 올라간 줄이 머리글에 가린다 */
     /* 끌기 중에 글자가 선택되지 않게 */
     user-select: none;
     -webkit-user-select: none;

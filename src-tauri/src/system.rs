@@ -1,8 +1,12 @@
-//! OS별 차이를 흡수하는 작은 명령들 (로컬 셸 선택, 폴더 열기)
+//! OS별 차이를 흡수하는 작은 명령들 (기본 셸, 클립보드, 폴더·파일·링크 열기)과 TCP 연결
+
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
+use tokio::net::{lookup_host, TcpStream};
+use tokio::time::timeout;
 
 #[derive(Serialize)]
 pub struct ShellInfo {
@@ -30,7 +34,8 @@ pub fn default_shell() -> ShellInfo {
     #[cfg(not(target_os = "windows"))]
     {
         let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
-        let command = std::env::var("SHELL").unwrap_or_else(|_| fallback.to_string());
+        // 지운 셸이 그대로 적혀 있을 수 있다 (Homebrew로 설치했다가 지운 fish 등)
+        let command = std::env::var("SHELL").ok().filter(|s| std::path::Path::new(s).is_file()).unwrap_or_else(|| fallback.to_string());
         let name = std::path::Path::new(&command)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -62,23 +67,11 @@ pub fn clipboard_read() -> Result<String, String> {
 pub fn clipboard_serial() -> i64 {
     #[cfg(target_os = "macos")]
     {
-        use std::ffi::{c_char, c_void};
+        use crate::quit::mac::{class, send};
         #[link(name = "AppKit", kind = "framework")]
         extern "C" {}
-        #[link(name = "objc")]
-        extern "C" {
-            fn objc_getClass(name: *const c_char) -> *mut c_void;
-            fn sel_registerName(name: *const c_char) -> *mut c_void;
-            fn objc_msgSend();
-        }
         // SAFETY: [[NSPasteboard generalPasteboard] changeCount]. 둘 다 인자가 없고, 앞은 객체, 뒤는 NSInteger를 돌려준다
-        unsafe {
-            let send = objc_msgSend as unsafe extern "C" fn();
-            let get: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(send);
-            let count: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize = std::mem::transmute(send);
-            let board = get(objc_getClass(c"NSPasteboard".as_ptr()), sel_registerName(c"generalPasteboard".as_ptr()));
-            count(board, sel_registerName(c"changeCount".as_ptr())) as i64
-        }
+        unsafe { send::<isize>(send(class(c"NSPasteboard"), c"generalPasteboard"), c"changeCount") as i64 }
     }
     #[cfg(windows)]
     {
@@ -157,23 +150,14 @@ pub fn open_notices(app: tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| format!("Failed to open notices: {}", e))
 }
 
-/// 로그 폴더를 OS 파일 탐색기로 연다 (없으면 만든다)
+/// 로그 폴더를 OS 파일 탐색기로 연다 (없으면 만든다). dir: 설정 창에 적힌 것 (아직 저장하지 않았어도)
 #[tauri::command]
-pub async fn open_log_directory(app: tauri::AppHandle, kind: String, dir: Option<String>) -> Result<String, String> {
-    let state = app.state::<crate::AppState>();
-    let settings = state.session_store.lock().await.get_settings();
-    // dir: 설정 창에서 고쳤지만 아직 저장하지 않은 폴더
-    let configured = dir.unwrap_or(if kind == "sftp" { settings.sftp_log_directory } else { settings.ssh_log_directory });
-    let dir = if configured.trim().is_empty() {
-        state.ssh_log_manager.lock().await.get_directory()
-    } else {
-        configured.trim().to_string()
-    };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {}", dir, e))?;
+pub async fn open_log_directory(app: tauri::AppHandle, dir: String) -> Result<(), String> {
+    let dir = crate::ssh_logger::log_dir(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
     app.opener()
-        .open_path(&dir, None::<&str>)
-        .map_err(|e| format!("Failed to open {}: {}", dir, e))?;
-    Ok(dir)
+        .open_path(dir.to_string_lossy(), None::<&str>)
+        .map_err(|e| format!("Failed to open {}: {}", dir.display(), e))
 }
 
 /// 터미널에서 누른 링크를 기본 브라우저로 연다 (http·https만)
@@ -186,16 +170,29 @@ pub fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     app.opener().open_url(url, None::<&str>).map_err(|e| format!("Failed to open link: {}", e))
 }
 
-/// SSH 서버 포트에 TCP 연결이 되는지만 확인한다 (ID 입력 화면을 띄우기 전에 사용, 5초 제한)
+/// 서버에 TCP로 연결한다. 이름에 주소가 여러 개면 하나에 secs초까지만 기다리고 다음 주소로 넘어간다
+/// (IPv6 주소가 먼저 왔는데 닿지 않으면 IPv4로)
+pub async fn connect_tcp(host: &str, port: u16, secs: u64) -> Result<TcpStream, String> {
+    let limit = Duration::from_secs(secs);
+    let late = |_| format!("connection timed out ({secs}s)");
+    let found = timeout(limit, lookup_host((host, port))).await.map_err(late)?.map_err(|e| e.to_string())?;
+    let mut result = Err("could not resolve to any address".to_string());
+    for addr in found {
+        result = timeout(limit, TcpStream::connect(addr)).await.map_err(late).and_then(|r| r.map_err(|e| e.to_string()));
+        if let Ok(stream) = &result {
+            // 작은 요청을 모았다 보내지 않는다 (먼 서버에서 SFTP 요청이 한 번 왕복만큼 늦게 나간다)
+            let _ = stream.set_nodelay(true);
+            break;
+        }
+    }
+    result
+}
+
+/// 서버 포트에 TCP 연결이 되는지만 확인한다 (SSH는 ID 입력 화면을 띄우기 전에, VNC는 접속하지 못한 까닭을 알아낼 때)
 #[tauri::command]
 pub async fn check_tcp(host: String, port: u16, jump: Option<String>) -> Result<(), String> {
     // 점프 호스트를 거치면 첫 점프 서버로 확인한다. ~/.ssh/config에 적은 이름일 수 있다
     let hop = jump.and_then(|j| crate::import::jump_hops(&j)?.into_iter().next());
     let (host, port) = hop.map_or((host, port), |h| (h.host, h.port.unwrap_or(22)));
-    let connect = tokio::net::TcpStream::connect((host.as_str(), port));
-    match tokio::time::timeout(std::time::Duration::from_secs(5), connect).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("connection timed out (5s)".to_string()),
-    }
+    connect_tcp(&host, port, 5).await.map(drop)
 }

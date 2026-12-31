@@ -4,7 +4,7 @@
 
 use serde::Serialize;
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize)]
 pub struct ShellInfo {
     /// 설정·탭 복원에 저장하는 값 (예: "pwsh", "wsl:Ubuntu", "default", "/bin/bash")
     pub id: String,
@@ -15,7 +15,7 @@ pub struct ShellInfo {
 }
 
 /// `list_shells` 결과. WSL 조회가 시간 안에 끝나지 않아 목록이 덜 찼으면 `incomplete`가 true (화면이 나중에 다시 묻는다)
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize)]
 pub struct ShellList {
     pub shells: Vec<ShellInfo>,
     pub incomplete: bool,
@@ -182,7 +182,7 @@ fn wsl_distros(system_root: &std::path::Path, timeout: std::time::Duration) -> O
 fn decode_wsl_output(bytes: &[u8]) -> String {
     let utf16 = bytes.len() >= 2 && bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count() * 2 >= bytes.len() / 2;
     let text = if utf16 {
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = bytes.as_chunks().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(bytes).to_string()

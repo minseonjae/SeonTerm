@@ -6,9 +6,9 @@
 //! - FTP: ftp_known_hosts.json, "FTPCERT_UNKNOWN|host|port|fp" / "FTPCERT_CHANGED|..."
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinKind {
     Rdp,
     Ftp,
@@ -60,10 +60,7 @@ fn load(kind: PinKind) -> Result<HashMap<String, String>, String> {
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 승인 대기 중인 인증서 지문 ((종류, "host:port") → 지문)
-fn pending() -> &'static Mutex<HashMap<(PinKind, String), String>> {
-    static P: OnceLock<Mutex<HashMap<(PinKind, String), String>>> = OnceLock::new();
-    P.get_or_init(Default::default)
-}
+static PENDING: LazyLock<Mutex<HashMap<(PinKind, String), String>>> = LazyLock::new(Default::default);
 
 /// SHA-256 지문 "AB:CD:..."
 pub fn fingerprint(der: &[u8]) -> String {
@@ -86,7 +83,7 @@ pub fn check(kind: PinKind, host: &str, port: u16, fp: &str) -> Result<(), Strin
         Some(_) => "CHANGED",
         None => "UNKNOWN",
     };
-    pending().lock().unwrap().insert((kind, id), fp.to_string());
+    PENDING.lock().unwrap().insert((kind, id), fp.to_string());
     Err(format!("{}_{}|{}|{}|{}", kind.prefix(), state, host, port, fp))
 }
 
@@ -94,19 +91,16 @@ pub fn check(kind: PinKind, host: &str, port: u16, fp: &str) -> Result<(), Strin
 /// 사용자가 본 지문과 지금 대기 중인 지문이 같을 때만 저장 (그사이 다른 접속이 바꿔 놓았으면 거부)
 pub fn trust(kind: PinKind, host: &str, port: u16, fingerprint: &str) -> Result<(), String> {
     let id = format!("{}:{}", host, port);
-    let fp = {
-        let pending = pending().lock().unwrap();
-        match pending.get(&(kind, id.clone())) {
-            // 지우지 않는다: 같은 서버의 탭 둘이 함께 기다릴 때 두 번째 승인이 실패하지 않게
-            Some(fp) if fp == fingerprint => fp.clone(),
-            Some(_) => return Err("The certificate changed while waiting for confirmation — connect again".into()),
-            None => return Err("No pending certificate — connect again first".into()),
-        }
-    };
+    match PENDING.lock().unwrap().get(&(kind, id.clone())) {
+        // 지우지 않는다: 같은 서버의 탭 둘이 함께 기다릴 때 두 번째 승인이 실패하지 않게
+        Some(fp) if fp == fingerprint => {}
+        Some(_) => return Err("The certificate changed while waiting for confirmation — connect again".into()),
+        None => return Err("No pending certificate — connect again first".into()),
+    }
     // 읽기부터 쓰기까지 한 잠금 안에서 한다. 목록을 읽지 못하면 덮어쓰지 않고 오류
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut certs = load(kind)?;
-    certs.insert(id, fp);
+    certs.insert(id, fingerprint.to_string());
     let text = serde_json::to_string_pretty(&certs).map_err(|e| e.to_string())?;
     crate::session::write_atomic(&store_path(kind), text.as_bytes()).map_err(|e| format!("Failed to save certificate: {}", e))
 }
@@ -146,9 +140,6 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
         _: &[u8],
         _: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if self.seen.is_none() && self.expect.is_none() {
-            return Ok(rustls::client::danger::ServerCertVerified::assertion());
-        }
         let fp = fingerprint(end_entity.as_ref());
         if let Some(seen) = &self.seen {
             if let Ok(mut s) = seen.lock() {

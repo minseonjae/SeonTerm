@@ -2,6 +2,7 @@
 import { SvelteMap } from 'svelte/reactivity';
 import { open as openFile, save as saveFile } from '@tauri-apps/plugin-dialog';
 import * as api from './api';
+import { cleanHost } from './forward';
 import { t } from './i18n';
 import type { Activity } from './progstatus';
 import type { ActionId } from './shortcuts';
@@ -114,6 +115,8 @@ interface CursorLine {
   engaged: () => boolean;
   /** 프롬프트에서 쉬고 있는 것이 틀림없는가 */
   idle: () => boolean;
+  /** 찾기 막대를 연다 (단축키) */
+  find: () => void;
 }
 
 /** 조합하는 글자가 들어갈 탭과, 그때까지 보는 탭이 바뀐 횟수 (AppStore.aimInput) */
@@ -157,13 +160,6 @@ export const localStore = {
       /* 저장 불가 */
     }
   },
-  remove(key: string) {
-    try {
-      localStorage.removeItem(`seonterm.${key}`);
-    } catch {
-      /* 무시 */
-    }
-  },
   /** JSON 문자열 배열 읽기 (없거나 깨졌으면 빈 배열) */
   getList(key: string): string[] {
     try {
@@ -181,8 +177,9 @@ let tabSeq = 0;
 let toastSeq = 0;
 
 class AppStore {
-  sessions = $state<Session[]>([]);
-  folders = $state<Folder[]>([]);
+  // 통째로만 바꾼다. raw가 아니면 세션이 많을 때 읽을 때마다 하나하나 감싸느라 느리다
+  sessions = $state.raw<Session[]>([]);
+  folders = $state.raw<Folder[]>([]);
   settings = $state<AppSettings>({ ...DEFAULT_SETTINGS });
 
   tabs = $state<Tab[]>([]);
@@ -334,6 +331,8 @@ class AppStore {
 
   // ── 초기 로드 ───────────────────────────────────
   async init() {
+    // 앱에 든 글꼴은 처음 쓰일 때에야 불러온다. 터미널이 그보다 먼저 뜨면 xterm이 대신 쓰인 글꼴로 칸의 크기를 재고 글자도 그려 두는데, 글꼴이 와도 다시 하지 않는다
+    const fonts = Promise.all(["14px 'JetBrains Mono'", "bold 14px 'JetBrains Mono'"].map((f) => document.fonts.load(f))).catch(() => {});
     // 셸 목록은 기다리지 않는다 (Windows의 WSL 조회가 늦어도 앱 시작이 막히지 않게)
     this.loadShells();
     try {
@@ -345,8 +344,8 @@ class AppStore {
     api.localHome().then((h) => (this.homeDir = h)).catch(() => {});
     api.setUtcOffset().catch(() => {});
     api.onMonitorData((d) => {
-      // 탭을 닫은 직후 도착한 값은 버린다 (닫힌 탭의 항목이 다시 생기지 않게)
-      if (this.tabs.some((t) => t.id === d.session_id)) this.monitor[d.session_id] = d;
+      // 탭을 닫거나 연결이 끊긴 직후 도착한 값은 버린다
+      if (this.tabs.some((t) => t.id === d.session_id && t.status === 'connected')) this.monitor[d.session_id] = d;
     });
     api.onMonitorStopped((id) => {
       delete this.monitor[id];
@@ -363,13 +362,12 @@ class AppStore {
       .takeLoadWarning()
       .then((w) => w && this.toast(t('sessions.loadWarning', { msg: w }), 'error'))
       .catch(() => {});
+    await Promise.race([fonts, new Promise((r) => setTimeout(r, 1000))]); // 글꼴이 끝내 오지 않아도 탭은 연다
     try {
       if (this.settings.restore_tabs) this.restoreTabs();
     } catch (e) {
       console.error('tab restore failed', e);
     } finally {
-      // 분할 방식은 저장하지 않는다 (켤 때마다 단일 화면). 예전 버전이 남긴 값은 지운다
-      localStore.remove('layout');
       // 복원이 실패해도 켜 둔다 (안 켜면 이후 탭 목록이 저장되지 않는다)
       this.ready = true;
     }
@@ -443,7 +441,7 @@ class AppStore {
     ];
   }
 
-  private homeDir = '';
+  private homeDir = $state('');
   /** 메뉴에 보일 짧은 경로: 홈 폴더는 ~로, 길면 끝부분만 */
   shortPath(path: string): string {
     const rest = path.slice(this.homeDir.length);
@@ -457,8 +455,9 @@ class AppStore {
   // ── 탭 복원 (localStorage) ─────────────────────
   /** 열린 탭 목록 저장. 저장 세션은 id만, 빠른 연결은 비밀번호(점프 호스트 비밀번호 포함)를 뺀 정보만 남긴다 */
   persistTabs() {
+    const ids = new Set(this.sessions.map((s) => s.id));
     const list = this.tabs.map((t) => {
-      const saved = !!t.session && this.sessions.some((s) => s.id === t.session!.id);
+      const saved = !!t.session && ids.has(t.session.id);
       return {
         kind: t.kind,
         // 로컬 셸 탭은 어떤 셸이었는지 기억한다
@@ -512,9 +511,6 @@ class AppStore {
   }
 
   // ── 단축키 동작 ───────────────────────────────
-  /** 활성 터미널에 찾기 창을 열라는 신호 (값이 바뀔 때마다 한 번) */
-  findRequest = $state(0);
-
   runAction(action: ActionId) {
     this.menu = this.tabList = null;
     switch (action) {
@@ -534,7 +530,7 @@ class AppStore {
         this.cycleTab(-1);
         break;
       case 'find':
-        this.findRequest++;
+        if (this.activeId) this.cursorLines.get(this.activeId)?.find();
         break;
       case 'zoomIn':
         this.zoomFont(1);
@@ -618,25 +614,15 @@ class AppStore {
   async moveSessions(ids: string[], folder: string, targetId?: string, position: 'before' | 'after' = 'before') {
     const moving = new Set(ids);
     if (targetId && moving.has(targetId)) return;
-    const list = this.sessions.filter((s) => !moving.has(s.id)).map((s) => ({ ...s }));
-    const moved = this.sessions.filter((s) => moving.has(s.id)).map((s) => ({ ...s, folder }));
+    const list = this.sessions.filter((s) => !moving.has(s.id));
+    const moved = this.sessions.filter((s) => moving.has(s.id));
     if (!moved.length) return;
-    let to = targetId ? list.findIndex((s) => s.id === targetId) : -1;
-    if (to !== -1 && position === 'after') to++;
-    list.splice(to === -1 ? list.length : to, 0, ...moved);
-    await this.saveOrder(list);
-  }
-
-  /** 세션 목록 순서대로 순서 번호를 1부터 매기고, 순서나 폴더가 바뀐 세션만 한 번에 저장 */
-  private async saveOrder(list: Session[]) {
-    const byId = new Map(this.sessions.map((o) => [o.id, o]));
-    const changed = list.filter((s, i) => {
-      const orig = byId.get(s.id);
-      s.order = i + 1;
-      return !orig || orig.order !== s.order || orig.folder !== s.folder;
-    });
-    if (!changed.length) return;
-    await this.store(() => api.saveSessions(changed));
+    const to = list.findIndex((s) => s.id === targetId);
+    list.splice(to === -1 ? list.length : position === 'after' ? to + 1 : to, 0, ...moved);
+    // 순서 번호를 1부터 다시 매기고, 순서나 폴더가 바뀐 세션만 한 번에 저장한다
+    const next = list.map((s, i) => ({ ...s, order: i + 1, folder: moving.has(s.id) ? folder : s.folder }));
+    const changed = next.filter((s, i) => s.order !== list[i].order || s.folder !== list[i].folder);
+    if (changed.length) await this.store(() => api.saveSessions(changed));
   }
 
   /** 세션 복제 ("이름 (복사본)") */
@@ -660,7 +646,7 @@ class AppStore {
       const [sessions, folders] = await Promise.all([api.getSessions(), api.getFolders()]);
       this.sessions = sessions.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
       // 순서 번호가 있는 폴더가 앞, 없는(0) 폴더는 이름순으로 뒤
-      const ord = (f: Folder) => (f.order ? f.order : Number.MAX_SAFE_INTEGER);
+      const ord = (f: Folder) => f.order || Number.MAX_SAFE_INTEGER;
       this.folders = folders.sort((a, b) => ord(a) - ord(b) || a.name.localeCompare(b.name));
       // 지워진 세션은 최근 목록에서 뺀다
       const ids = new Set(this.sessions.map((s) => s.id));
@@ -712,7 +698,7 @@ class AppStore {
     this.tabs = list;
   }
 
-  private addTab(kind: TabKind, title: string, session: Session | null, shell?: string): Tab {
+  private addTab(kind: TabKind, title: string, session: Session | null, shell?: string) {
     const tab: Tab = {
       id: `tab-${Date.now()}-${++tabSeq}`,
       kind,
@@ -727,11 +713,14 @@ class AppStore {
     };
     this.tabs.push(tab);
     this.activeId = tab.id;
-    return tab;
   }
 
   /** 최근 접속한 저장 세션 id (최신이 앞, 이 PC에만 저장) */
   recent = $state<string[]>(localStore.getList('recent').slice(0, RECENT_MAX));
+  readonly recentSessions: Session[] = $derived.by(() => {
+    const byId = new Map(this.sessions.map((s) => [s.id, s]));
+    return this.recent.map((id) => byId.get(id)).filter((s) => !!s);
+  });
 
   /** track = false면 최근 접속에 남기지 않는다 (앱 시작 때 탭 복원) */
   openSession(session: Session, track = true) {
@@ -753,11 +742,12 @@ class AppStore {
   /** 사용자가 고른 세션을 연다. 이미 켜 둔 AI면 하나 더 켤지 묻는다 (한 폴더에 둘을 켜면 같은 파일을 함께 고치게 된다) */
   async launch(list: Session[]) {
     const on = new Set<Session>();
-    for (const s of [...list]) {
+    for (const s of list) {
       const tab = s.session_type === 'AI' ? this.aiTab(s) : undefined;
       if (tab?.aiOff === 'later') {
         // 앱을 켤 때 되살린 뒤 아직 켜지 않은 탭: 새로 열지 않고 그 탭을 켠다
         tab.session = { ...s };
+        tab.aiOff = undefined; // 이어서 다른 탭을 열면 이 탭은 보이지 않은 채 넘어간다
         this.activate(tab.id);
         list = list.filter((x) => x !== s);
       } else if (tab) on.add(s);
@@ -795,31 +785,34 @@ class AppStore {
   /** 로컬 터미널 열기. shellId가 없으면 설정의 기본 셸, 빈 문자열이면 OS 기본 셸.
    *  제목은 셸 이름 (목록을 아직 못 읽었거나 모르는 셸이면 'Local' — 터미널이 시작될 때 이름으로 바꾼다) */
   openLocal(shellId?: string) {
-    const shell = shellId ?? this.settings.default_shell ?? '';
+    const shell = shellId ?? this.settings.default_shell;
     const name = shell ? this.shells.find((s) => s.id === shell)?.name : undefined;
     this.addTab('local', name ?? 'Local', null, shell);
   }
 
-  /** 탭이 들고 있는 세션 복사본을 저장된 최신 값으로 바꾸고 돌려준다
-   *  (탭을 연 뒤 세션을 편집했으면 다시 연결할 때 고친 값으로 접속하게). 저장되지 않은 빠른 연결은 그대로 */
+  /** 탭을 연 뒤 세션을 편집했으면 고친 값. 저장되지 않은 빠른 연결은 그대로 */
+  private latest(s: Session): Session {
+    return this.sessions.find((x) => x.id === s.id) ?? s;
+  }
+
+  /** 이 탭에서 다시 연결할 때: 탭이 들고 있는 세션 복사본을 고친 값으로 바꾸고 돌려준다 */
   refreshSession(tabId: string): Session | null {
     const tab = this.tabs.find((t) => t.id === tabId);
     if (!tab?.session) return null;
-    const latest = this.sessions.find((s) => s.id === tab.session!.id);
-    if (latest) tab.session = { ...latest };
+    tab.session = { ...this.latest(tab.session) };
     return tab.session;
   }
 
   /** 같은 서버에 다른 계정으로 새 탭 (login as: 부터 다시 입력) */
   reconnectAs(tabId: string) {
-    const s = this.refreshSession(tabId);
-    if (s) this.openSession({ ...s, username: '', password: '' });
+    const s = this.tabs.find((t) => t.id === tabId)?.session;
+    if (s) this.openSession({ ...this.latest(s), username: '', password: '' });
   }
 
+  /** 새 탭으로 다시 연결. 원래 탭의 세션은 바꾸지 않는다 (아직 예전 주소에 붙어 있다) */
   reconnect(tabId: string) {
     const tab = this.tabs.find((t) => t.id === tabId);
-    const s = this.refreshSession(tabId);
-    if (s) this.openSession(s);
+    if (tab?.session) this.openSession(this.latest(tab.session));
     else if (tab?.kind === 'local') this.openLocal(tab.shell ?? '');
   }
 
@@ -834,6 +827,7 @@ class AppStore {
     if (status === 'connecting') {
       for (const seen of [this.lines, this.commands, this.quit]) seen.delete(tabId);
     }
+    if (status !== 'connected') delete this.monitor[tabId];
     if (status === 'connected') this.quit.delete(tabId);
     if (status === 'connected' && before !== status) tab.joinedNo = ++this.lineSeq;
     // Ctrl+C로 그만둔 탭에는 비밀번호를 다시 치려는 것이 아니므로 기다리지 않는다
@@ -901,7 +895,6 @@ class AppStore {
     if (idx === -1) return;
     const grouped = this.broadcast && this.terminalTabs.includes(this.tabs[idx]);
     this.tabs.splice(idx, 1);
-    delete this.monitor[tabId];
     if (this.splitHidden.includes(tabId)) this.splitHidden = this.splitHidden.filter((id) => id !== tabId);
     if (this.activeId === tabId) {
       const near = [...this.tabs.slice(idx), ...this.tabs.slice(0, idx).reverse()];
@@ -912,7 +905,6 @@ class AppStore {
   }
 
   closeOthers(tabId: string) {
-    for (const t of this.tabs) if (t.id !== tabId) delete this.monitor[t.id];
     this.tabs = this.tabs.filter((t) => t.id === tabId);
     this.splitHidden = this.splitHidden.filter((id) => id === tabId);
     this.activeId = tabId;
@@ -920,7 +912,6 @@ class AppStore {
 
   /** 탭을 모두 닫는다 */
   closeAll() {
-    this.monitor = {};
     this.splitHidden = [];
     this.tabs = [];
     this.activeId = null;
@@ -932,7 +923,6 @@ class AppStore {
     if (idx === -1) return;
     const keep = this.tabs.filter((_, i) => (side === 1 ? i <= idx : i >= idx));
     const keepIds = new Set(keep.map((t) => t.id));
-    for (const t of this.tabs) if (!keepIds.has(t.id)) delete this.monitor[t.id];
     this.tabs = keep;
     this.splitHidden = this.splitHidden.filter((id) => keepIds.has(id));
     if (!this.activeId || !keepIds.has(this.activeId)) this.activeId = tabId;
@@ -956,6 +946,7 @@ class AppStore {
     this.lines.delete(tabId);
     this.commands.delete(tabId);
     this.quit.delete(tabId);
+    delete this.monitor[tabId];
   }
 
   // ── 키보드 포커스 되돌리기 (창의 다른 곳을 누른 뒤 친 글자를 지금 보는 탭으로) ──
@@ -1290,7 +1281,7 @@ class AppStore {
 
   async removeSession(session: Session) {
     if (!(await this.confirm(t('confirm.deleteSession', { name: session.name }), true))) return;
-    await this.store(() => api.deleteSession(session.id));
+    await this.store(() => api.deleteSessions([session.id]));
   }
 
   /**
@@ -1302,16 +1293,17 @@ class AppStore {
     if (!folder || folderId === parent || folderId === targetId) return;
     // 자기 하위 폴더 안으로는 옮길 수 없음
     if (this.descendantsOf(folderId).has(parent)) return;
-    const siblings = this.folders.filter((f) => (f.parent ?? '') === parent && f.id !== folderId).map((f) => ({ ...f }));
+    const siblings = this.folders.filter((f) => f.parent === parent && f.id !== folderId).map((f) => ({ ...f }));
     let to = targetId ? siblings.findIndex((f) => f.id === targetId) : -1;
     if (to !== -1 && position === 'after') to++;
     siblings.splice(to === -1 ? siblings.length : to, 0, { ...folder, parent });
     const changed = siblings.filter((f, i) => {
       const orig = this.folders.find((o) => o.id === f.id);
       f.order = i + 1;
-      return !orig || orig.order !== f.order || (orig.parent ?? '') !== f.parent;
+      return !orig || orig.order !== f.order || orig.parent !== f.parent;
     });
-    await this.store(() => Promise.all(changed.map((f) => api.saveFolder(f))));
+    if (!changed.length) return;
+    await this.store(() => api.saveFolders(changed));
   }
 
   /** 폴더 id → "상위 / 하위" 경로 이름 */
@@ -1321,7 +1313,7 @@ class AppStore {
     for (const f of this.folders) {
       const names = [f.name];
       const seen = new Set([f.id]);
-      for (let p = byId.get(f.parent ?? ''); p && !seen.has(p.id); p = byId.get(p.parent ?? '')) {
+      for (let p = byId.get(f.parent); p && !seen.has(p.id); p = byId.get(p.parent)) {
         seen.add(p.id);
         names.unshift(p.name);
       }
@@ -1330,23 +1322,29 @@ class AppStore {
     return out;
   });
 
-  /** 폴더 선택 목록 (경로 이름순) */
-  folderOptions = $derived(
-    [...this.folderPaths].map(([id, label]) => ({ id, label })).sort((a, b) => a.label.localeCompare(b.label)),
-  );
+  /** 폴더 선택 목록 (맨 앞은 "폴더 없음", 나머지는 경로 이름순) */
+  folderOptions = $derived([
+    { id: '', label: t('sb.root') },
+    ...[...this.folderPaths].map(([id, label]) => ({ id, label })).sort((a, b) => a.label.localeCompare(b.label)),
+  ]);
+
+  /** 상위 폴더 id → 하위 폴더들 (맨 위는 ''). 상위 폴더가 없어진 폴더는 맨 위로 본다 */
+  childFolders = $derived.by(() => {
+    const ids = new Set(this.folders.map((f) => f.id));
+    const out = new Map<string, Folder[]>();
+    for (const f of this.folders) {
+      const p = f.parent && ids.has(f.parent) && f.parent !== f.id ? f.parent : '';
+      if (!out.has(p)) out.set(p, []);
+      out.get(p)!.push(f);
+    }
+    return out;
+  });
 
   /** folderId와 그 하위 폴더 id 전부 */
   descendantsOf(folderId: string): Set<string> {
-    const out = new Set<string>([folderId]);
-    for (let grew = true; grew; ) {
-      grew = false;
-      for (const f of this.folders) {
-        if (f.parent && out.has(f.parent) && !out.has(f.id)) {
-          out.add(f.id);
-          grew = true;
-        }
-      }
-    }
+    const out = new Set([folderId]);
+    // 도는 사이에 더한 것도 이어서 돈다
+    for (const id of out) for (const f of this.childFolders.get(id) ?? []) out.add(f.id);
     return out;
   }
 
@@ -1354,20 +1352,20 @@ class AppStore {
   async createFolder(parent = '') {
     const name = await this.prompt(t('prompt.folderName'), '');
     if (!name?.trim()) return;
-    const last = Math.max(0, ...this.folders.filter((f) => (f.parent ?? '') === parent).map((f) => f.order ?? 0));
-    await this.store(() => api.saveFolder({ id: '', name: name.trim(), parent, order: last + 1 }));
+    const last = Math.max(0, ...this.folders.filter((f) => f.parent === parent).map((f) => f.order));
+    await this.store(() => api.saveFolders([{ id: '', name: name.trim(), parent, order: last + 1 }]));
   }
 
   async renameFolder(folder: Folder) {
     const name = await this.prompt(t('prompt.folderName'), folder.name);
     if (!name?.trim() || name.trim() === folder.name) return;
-    await this.store(() => api.saveFolder({ ...folder, name: name.trim() }));
+    await this.store(() => api.saveFolders([{ ...folder, name: name.trim() }]));
   }
 
   /** 폴더와 하위 폴더, 그 안의 세션을 모두 지운다 */
   async removeFolder(folder: Folder) {
     const ids = this.descendantsOf(folder.id);
-    const sessions = this.sessions.filter((s) => s.folder && ids.has(s.folder)).length;
+    const sessions = this.sessions.filter((s) => ids.has(s.folder)).length;
     const msg = t('confirm.deleteFolder', { name: folder.name, f: ids.size - 1, s: sessions });
     if (!(await this.confirm(msg, true))) return;
     await this.store(() => api.deleteFolder(folder.id));
@@ -1398,15 +1396,7 @@ class AppStore {
     });
     if (typeof path !== 'string') return false;
     try {
-      const r = await api.importSessions(path);
-      await this.reloadSessions();
-      const extra = [
-        r.skipped ? t('xfer.skipped', { n: r.skipped }) : '',
-        r.invalid ? t('xfer.invalid', { n: r.invalid }) : '',
-      ]
-        .filter(Boolean)
-        .join(', ');
-      this.toast(t('xfer.imported', { n: r.added, f: r.folders_added }) + (extra ? ` (${extra})` : ''), r.added || !r.invalid ? 'success' : 'error');
+      await this.imported(await api.importSessions(path));
       return true;
     } catch (e) {
       this.toast(String(e), 'error');
@@ -1414,7 +1404,15 @@ class AppStore {
     }
   }
 
+  /** 가져온 세션을 목록에 보이고 결과를 알린다 */
+  async imported(r: api.ImportResult) {
+    await this.reloadSessions();
+    const extra = [r.skipped && t('xfer.skipped', { n: r.skipped }), r.invalid && t('xfer.invalid', { n: r.invalid })].filter(Boolean).join(', ');
+    this.toast(t('xfer.imported', { n: r.added, f: r.folders_added }) + (extra && ` (${extra})`), r.added || !r.invalid ? 'success' : 'error');
+  }
+
   async saveSettings(next: AppSettings) {
+    clearTimeout(this.fontSaveTimer); // next에 글자 크기도 들어 있다. 저장을 기다리는 사이에 이 타이머가 돌면 바꾸기 전 설정으로 덮어쓴다
     await api.saveSettings(next);
     this.settings = { ...next };
   }
@@ -1443,23 +1441,30 @@ class AppStore {
    */
   async confirmHostKey(err: unknown, session: Session | null): Promise<boolean> {
     const k = api.parseHostKeyError(err);
-    if (!k) return false;
-    // 같은 서버의 탭 여럿이 함께 기다리면 창 하나로 모두 답한다
-    const id = `${k.host}:${k.port}|${k.fp}`;
-    const asking = this.keyAsks.get(id) ?? this.askHostKey(k, session);
-    this.keyAsks.set(id, asking);
-    try {
-      return await asking;
-    } finally {
-      this.keyAsks.delete(id);
-    }
+    return !!k && this.askOnce(`${k.host}:${k.port}|${k.fp}`, () => this.askHostKey(k, session));
   }
-  private keyAsks = new Map<string, Promise<boolean>>();
+  /** FTPS·RDP 서버 인증서의 지문을 보여 주고 승인받아 저장한다. true = 저장했음(다시 접속하면 됨), false = 거절. 저장하지 못하면 오류를 던진다 */
+  confirmCert(c: api.CertAsk): Promise<boolean> {
+    const host = `${c.host}:${c.port}`;
+    return this.askOnce(`${c.kind}|${host}|${c.fp}`, async () => {
+      const msg = t(`${c.kind}cert.${c.changed ? 'changed' : 'unknown'}`, { host, fp: c.fp });
+      if (!(await this.confirm(msg, c.changed, t(c.changed ? 'hostkey.replace' : 'hostkey.trust')))) return false;
+      await api.trustCert(c);
+      return true;
+    });
+  }
+  private asks = new Map<string, Promise<boolean>>();
+  /** 같은 서버의 탭 여럿이 함께 기다리면 창 하나로 모두 답한다 */
+  private askOnce(id: string, ask: () => Promise<boolean>): Promise<boolean> {
+    const p = this.asks.get(id) ?? ask().finally(() => this.asks.delete(id));
+    this.asks.set(id, p);
+    return p;
+  }
   private async askHostKey(k: NonNullable<ReturnType<typeof api.parseHostKeyError>>, session: Session | null): Promise<boolean> {
     const server = `${k.host}:${k.port}`;
     if (k.changed) {
       const old = await api.hostKeySaved(k.host, k.port).catch(() => []);
-      const jump = !!session?.jump_host?.trim() && session.host.trim().replace(/^\[|\]$/g, '') !== k.host;
+      const jump = !!session?.jump_host?.trim() && cleanHost(session.host) !== k.host;
       const name = jump ? '' : (session?.name ?? '');
       if (!(await this.confirmKey({ name, server, jump, algo: k.algo, fp: 'SHA256:' + k.fp, old, kept: 0, inTab: false }))) return false;
     } else if (!(await this.confirm(t('hostkey.unknown', { host: server, fp: k.fp }), false, t('hostkey.trust')))) return false;
@@ -1472,43 +1477,39 @@ class AppStore {
     }
   }
   /** 바뀐 서버 키로 바꿀지 묻는다 */
-  confirmKey(key: KeyAsk): Promise<boolean> {
-    return new Promise((resolve) => {
-      this.showAsk({ kind: 'confirm', title: t('hostkey.title'), message: '', value: '', danger: true, okLabel: t('hostkey.replaceKey'), key, resolve: (v) => resolve(v !== null) });
-    });
+  async confirmKey(key: KeyAsk): Promise<boolean> {
+    return (await this.showAsk({ kind: 'confirm', title: t('hostkey.title'), message: '', value: '', danger: true, okLabel: t('hostkey.replaceKey'), key })) !== null;
   }
 
   /** 확인창이 이미 떠 있으면 줄을 세웠다가 앞의 것이 닫히면 띄운다
    *  (예전에는 덮어써서 앞의 확인을 기다리던 쪽이 영원히 멈췄음 — 예: SFTP 탭 두 개가 동시에 서버 신원 확인) */
   private askQueue: AskState[] = [];
-  private showAsk(a: AskState) {
-    const done = a.resolve;
-    a.resolve = (v) => {
-      done(v);
-      if (!this.ask) this.ask = this.askQueue.shift() ?? null;
-    };
-    // 종료할지 묻는 창은 맨 위에 그려진다. 그 아래에 뜨면 보이지 않는 창이 키를 받는다
-    if (this.ask || this.quitAsk) this.askQueue.push(a);
-    else this.ask = a;
+  private showAsk(a: Omit<AskState, 'resolve'>): Promise<string | null> {
+    return new Promise((done) => {
+      const ask: AskState = {
+        ...a,
+        resolve: (v) => {
+          done(v);
+          if (!this.ask) this.ask = this.askQueue.shift() ?? null;
+        },
+      };
+      // 종료할지 묻는 창은 맨 위에 그려진다. 그 아래에 뜨면 보이지 않는 창이 키를 받는다
+      if (this.ask || this.quitAsk) this.askQueue.push(ask);
+      else this.ask = ask;
+    });
   }
 
-  confirm(message: string, danger = false, okLabel?: string): Promise<boolean> {
-    return new Promise((resolve) => {
-      this.showAsk({ kind: 'confirm', message, value: '', danger, okLabel, resolve: (v) => resolve(v !== null) });
-    });
+  async confirm(message: string, danger = false, okLabel?: string): Promise<boolean> {
+    return (await this.showAsk({ kind: 'confirm', message, value: '', danger, okLabel })) !== null;
   }
 
   /** 답이 둘인 물음. 취소하면 null */
   choose(title: string, message: string, okLabel: string, alt: string): Promise<'ok' | 'alt' | null> {
-    return new Promise((resolve) => {
-      this.showAsk({ kind: 'confirm', title, message, value: 'ok', danger: false, okLabel, alt, resolve: (v) => resolve(v as 'ok' | 'alt' | null) });
-    });
+    return this.showAsk({ kind: 'confirm', title, message, value: 'ok', danger: false, okLabel, alt }) as Promise<'ok' | 'alt' | null>;
   }
 
   prompt(message: string, value: string): Promise<string | null> {
-    return new Promise((resolve) => {
-      this.showAsk({ kind: 'prompt', message, value, danger: false, resolve });
-    });
+    return this.showAsk({ kind: 'prompt', message, value, danger: false });
   }
 }
 

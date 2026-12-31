@@ -8,7 +8,7 @@
   import * as api from '../lib/api';
   import { ACTION_IDS, DEFAULT_SHORTCUTS, IS_MAC, comboFromEvent, conflicts, effectiveShortcuts, shortcutLabel, type ActionId } from '../lib/shortcuts';
 
-  let draft = $state<AppSettings>({ ...app.settings, shortcuts: { ...(app.settings.shortcuts ?? {}) } });
+  let draft = $state<AppSettings>({ ...app.settings, shortcuts: { ...app.settings.shortcuts } });
   let error = $state('');
 
   /** 왼쪽에서 고르는 분류 */
@@ -29,20 +29,22 @@
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
     if (!step) return;
     e.preventDefault();
-    const i = PAGES.findIndex((x) => x.id === page);
-    page = PAGES[(i + step + PAGES.length) % PAGES.length].id;
-    e.currentTarget.querySelectorAll<HTMLElement>('button')[(i + step + PAGES.length) % PAGES.length].focus();
+    const i = (PAGES.findIndex((x) => x.id === page) + step + PAGES.length) % PAGES.length;
+    page = PAGES[i].id;
+    error = '';
+    e.currentTarget.querySelectorAll<HTMLElement>('button')[i].focus();
   }
 
   /** 칸에 적힌 폴더를 연다 (아직 저장하지 않았어도) */
   async function openLogs(kind: 'ssh' | 'sftp') {
+    error = '';
     try {
-      await api.openLogDirectory(kind, draft[`${kind}_log_directory`]);
+      await api.openLogDirectory(draft[`${kind}_log_directory`]);
     } catch (e) {
       error = `${t('log.failed')}: ${e}`;
     }
   }
-  // 창을 연 채 단축키·Ctrl+휠로 글자 크기를 바꾸면 그 값을 따라간다 (저장할 때 예전 크기로 되돌아가지 않게)
+  // 창을 연 채 단축키로 글자 크기를 바꾸면 그 값을 따라간다 (저장할 때 예전 크기로 되돌아가지 않게)
   $effect(() => {
     draft.font_size = app.settings.font_size;
   });
@@ -58,22 +60,13 @@
     if (IS_MAC && e.metaKey && e.code === 'KeyQ') return; // ⌘Q는 앱을 끄는 키다. 단축키로 적으면 ⌘Q로 끌 수 없게 된다
     e.preventDefault();
     e.stopPropagation();
-    if (e.key === 'Escape') {
-      recording = null;
-      (e.target as HTMLElement).blur();
-      return;
-    }
+    if (e.key === 'Escape') return (e.target as HTMLElement).blur();
     const combo = comboFromEvent(e);
     if (!combo) return; // 수정키만 누른 상태
     // 수정키 없는 일반 글자는 터미널 입력과 겹치므로 받지 않는다
     if (!/^(Ctrl|Alt)\+/.test(combo) && !/^F\d+$/.test(combo.split('+').pop()!)) return;
     draft.shortcuts[id] = combo;
-    recording = null;
     (e.target as HTMLElement).blur();
-  }
-
-  function resetShortcut(id: ActionId) {
-    delete draft.shortcuts[id];
   }
 
   const fonts = [
@@ -89,17 +82,13 @@
     fonts.unshift({ label: draft.font_family.split(',')[0].replace(/'/g, ''), value: draft.font_family });
   }
 
-  async function browse(key: 'ssh_log_directory' | 'sftp_log_directory') {
+  async function browse(kind: 'ssh' | 'sftp') {
     const dir = await open({ directory: true, multiple: false });
-    if (typeof dir === 'string') draft[key] = dir;
+    if (typeof dir === 'string') draft[`${kind}_log_directory`] = dir;
   }
 
   /** 0 이상의 정수 (비우거나 잘못 넣으면 기본값) */
-  function scrollbackValue(v: unknown): number {
-    const n = Math.floor(Number(v));
-    if (!Number.isFinite(n) || n < 0 || String(v ?? '').trim() === '') return DEFAULT_SETTINGS.scrollback;
-    return Math.min(n, 4294967295);
-  }
+  const scrollbackValue = (v: number | null) => (v != null && v >= 0 ? Math.min(Math.floor(v), 4294967295) : DEFAULT_SETTINGS.scrollback);
 
   async function save() {
     // 같은 단축키가 두 동작에 걸려 있으면 저장하지 않는다 (한쪽이 영영 동작하지 않음)
@@ -110,7 +99,8 @@
     try {
       await app.saveSettings({
         ...draft,
-        font_size: Math.min(FONT_MAX, Math.max(FONT_MIN, Number(draft.font_size) || DEFAULT_SETTINGS.font_size)),
+        // Rust는 정수만 받는다
+        font_size: Math.min(FONT_MAX, Math.max(FONT_MIN, Math.round(draft.font_size) || DEFAULT_SETTINGS.font_size)),
         scrollback: scrollbackValue(draft.scrollback),
         ssh_log_filename_format: draft.ssh_log_filename_format.trim() || DEFAULT_LOG_FORMAT,
         sftp_log_filename_format: draft.sftp_log_filename_format.trim() || DEFAULT_LOG_FORMAT,
@@ -127,26 +117,23 @@
 </script>
 
 {#snippet logSection(kind: 'ssh' | 'sftp')}
-  {@const enableKey = kind === 'ssh' ? 'enable_ssh_log' : 'enable_sftp_log'}
-  {@const dirKey = kind === 'ssh' ? 'ssh_log_directory' : 'sftp_log_directory'}
-  {@const fmtKey = kind === 'ssh' ? 'ssh_log_filename_format' : 'sftp_log_filename_format'}
   <div class="log">
     <label class="check">
-      <input type="checkbox" bind:checked={draft[enableKey]} />
-      <span>{kind === 'ssh' ? t('set.sshLog') : t('set.sftpLog')}</span>
+      <input type="checkbox" bind:checked={draft[`enable_${kind}_log`]} />
+      <span>{t(`set.${kind}Log`)}</span>
     </label>
-    {#if draft[enableKey]}
+    {#if draft[`enable_${kind}_log`]}
       <div class="sub">
         <label>
           <span>{t('set.dir')}</span>
           <div class="inline">
-            <input bind:value={draft[dirKey]} placeholder={t('set.dirDefault')} spellcheck="false" />
-            <button class="btn" onclick={() => browse(dirKey)}><i class="ti ti-folder-search"></i>{t('set.browse')}</button>
+            <input bind:value={draft[`${kind}_log_directory`]} placeholder={t('set.dirDefault')} spellcheck="false" />
+            <button class="btn" onclick={() => browse(kind)}><i class="ti ti-folder-search"></i>{t('set.browse')}</button>
           </div>
         </label>
         <label>
           <span>{t('set.format')}</span>
-          <input bind:value={draft[fmtKey]} class="mono" spellcheck="false" />
+          <input bind:value={draft[`${kind}_log_filename_format`]} class="mono" spellcheck="false" />
           <small>{t('set.formatHelp')}</small>
         </label>
       </div>
@@ -155,16 +142,16 @@
 {/snippet}
 
 <!-- 분류를 바꿔도 창 크기와 단추 자리가 그대로이게 높이를 정해 둔다 -->
-<Modal title={t('set.title')} width={720} onclose={() => (app.settingsOpen = false)}>
+<Modal title={t('tb.settings')} width={720} onclose={() => (app.settingsOpen = false)}>
   <div class="split">
-    <div class="nav" role="tablist" aria-orientation="vertical" aria-label={t('set.title')} tabindex="-1" onkeydown={onNavKey}>
+    <div class="nav" role="tablist" aria-orientation="vertical" aria-label={t('tb.settings')} tabindex="-1" onkeydown={onNavKey}>
       {#each PAGES as p (p.id)}
         <button role="tab" aria-selected={page === p.id} class:on={page === p.id} tabindex={page === p.id ? 0 : -1} onclick={() => ((page = p.id), (error = ''))}>
           <i class="ti {p.icon}"></i>{t(p.label)}
         </button>
       {/each}
     </div>
-    <div class="page" role="tabpanel">
+    <div class="page form" role="tabpanel">
       {#if page === 'general'}
         <label>
           <span>{t('set.language')}</span>
@@ -173,7 +160,7 @@
             <option value="en">English</option>
           </select>
         </label>
-        <div class="themes" role="radiogroup" aria-label={t('set.theme')}>
+        <div class="group" role="radiogroup" aria-label={t('set.theme')}>
           <span>{t('set.theme')}</span>
           <div class="seg">
             {#each [['dark', 'ti-moon'], ['light', 'ti-sun'], ['system', 'ti-device-desktop']] as const as [v, icon]}
@@ -183,7 +170,7 @@
             {/each}
           </div>
         </div>
-        <div class="themes" role="radiogroup" aria-label={t('set.tabPos')}>
+        <div class="group" role="radiogroup" aria-label={t('set.tabPos')}>
           <span>{t('set.tabPos')}</span>
           <div class="seg">
             {#each [['top', 'ti-layout-navbar'], ['left', 'ti-layout-sidebar'], ['right', 'ti-layout-sidebar-right']] as const as [v, icon]}
@@ -287,11 +274,11 @@
                 data-shortcut-input="1"
                 value={recording === id ? t('set.pressKeys') : table[id]}
                 onfocus={() => (recording = id)}
-                onblur={() => recording === id && (recording = null)}
+                onblur={() => (recording = null)}
                 onkeydown={(e) => recordKey(e, id)}
               />
               {#if draft.shortcuts[id]}
-                <button class="icon-btn" title={t('set.resetKey')} onclick={() => resetShortcut(id)}><i class="ti ti-arrow-back-up"></i></button>
+                <button class="icon-btn" title={t('set.resetKey')} onclick={() => delete draft.shortcuts[id]}><i class="ti ti-arrow-back-up"></i></button>
               {:else}
                 <span class="kpad"></span>
               {/if}
@@ -312,7 +299,7 @@
 
   {#snippet footer()}
     <button class="btn" onclick={() => (app.settingsOpen = false)}>{t('dlg.cancel')}</button>
-    <button class="btn primary" onclick={save}>{t('set.save')}</button>
+    <button class="btn primary" onclick={save}>{t('dlg.save')}</button>
   {/snippet}
 </Modal>
 
@@ -377,15 +364,6 @@
     gap: 6px;
     margin-top: 4px;
   }
-  label {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-  label > span {
-    font-size: 12px;
-    color: var(--text-dim);
-  }
   .row {
     display: flex;
     gap: 10px;
@@ -408,15 +386,6 @@
     white-space: nowrap;
     overflow: hidden;
   }
-  .check {
-    flex-direction: row;
-    align-items: center;
-    gap: 8px;
-  }
-  .check span {
-    color: var(--text);
-    font-size: 13px;
-  }
   .log {
     display: flex;
     flex-direction: column;
@@ -428,50 +397,14 @@
     gap: 10px;
     padding-left: 23px;
   }
-  .inline {
-    display: flex;
-    gap: 6px;
-  }
-  .inline input {
-    flex: 1;
-    min-width: 0;
-  }
   .mono {
     font-family: var(--font-mono);
     font-size: 12px;
-  }
-  small {
-    color: var(--text-mute);
-    font-size: 11.5px;
-  }
-  .themes {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-  .themes > span {
-    font-size: 12px;
-    color: var(--text-dim);
   }
   .seg {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     gap: 6px;
-  }
-  .seg button {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 7px 0;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    color: var(--text-dim);
-  }
-  .seg button.on {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--text-strong);
   }
   .keys {
     display: flex;

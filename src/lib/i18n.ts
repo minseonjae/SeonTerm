@@ -23,7 +23,6 @@ const ko = {
   'tb.multiPaste': '동시 붙여넣기',
   'tb.multiPasteOff': '동시 입력을 켜면 쓸 수 있습니다',
   'tb.multiPasteTip': '여러 터미널에 같은 내용 붙여넣기 ({key})',
-  'mp.title': '동시 붙여넣기',
   'mp.content': '보낼 내용',
   'mp.lines': '줄',
   'mp.enter': '마지막에 Enter 입력 (바로 실행)',
@@ -160,7 +159,6 @@ const ko = {
   's3.plainWarn': 'http:// 주소는 암호화되지 않아 Access Key와 파일 내용이 네트워크에 그대로 전송됩니다 (Secret Key 자체는 보내지 않습니다). 가능하면 https://를 쓰세요.',
   's3.badEndpoint': '엔드포인트 주소는 http:// 또는 https://로 시작하고, 경로·쿼리 없이 호스트(와 포트)만 적어야 합니다 (예: https://minio.example.com:9000)',
   's3.bucketName': '새 버킷 이름',
-  's3.noChmod': 'S3에는 권한(chmod) 개념이 없습니다',
   'set.theme': '테마',
   'set.theme_dark': '다크',
   'set.theme_light': '라이트',
@@ -200,7 +198,6 @@ const ko = {
 
   'sb.search': '세션 검색',
   'sb.newSession': '새 세션',
-  'sb.newFolder': '새 폴더',
   'sb.empty': '저장된 세션이 없습니다',
   'sb.noMatch': '검색 결과가 없습니다',
   'sb.root': '폴더 없음',
@@ -214,7 +211,6 @@ const ko = {
   'menu.favAdd': '즐겨찾기에 추가',
   'menu.favRemove': '즐겨찾기에서 빼기',
 
-  'menu.connect': '연결',
   'menu.edit': '편집',
   'menu.duplicate': '복제',
   'menu.delete': '삭제',
@@ -262,7 +258,6 @@ const ko = {
   'dlg.badPort': '포트는 1~65535 사이의 정수여야 합니다',
   'dlg.userHintSsh': '비워 두면 터미널에서 물어봅니다',
 
-  'set.title': '설정',
   'set.general': '일반',
   'set.language': '언어',
   'set.terminal': '터미널',
@@ -279,7 +274,6 @@ const ko = {
   'set.format': '파일 이름 형식',
   'set.formatHelp': '{T} 종류 · {A} 주소 · {U} 사용자 · {Y}{M}{D} 날짜 · {H}{m}{s} 시각',
   'set.browse': '찾아보기',
-  'set.save': '저장',
   'set.about': '정보',
   'set.licenses': '오픈소스 라이선스',
 
@@ -380,13 +374,12 @@ const ko = {
   'sftp.hideHidden': '숨김 파일 숨기기',
   'sftp.transfers': '전송',
   'sftp.clearDone': '완료 항목 지우기',
-  'sftp.st_running': '전송 중',
   'sftp.st_done': '완료',
   'sftp.st_failed': '실패',
   'sftp.st_cancelled': '취소됨',
   'sftp.overwrite': '같은 이름의 파일이 {n}개 있습니다: {names}\n덮어쓸까요?',
   'sftp.overwriteOk': '덮어쓰기',
-  'sftp.skippedItems': '읽을 수 없는 항목 {n}개는 건너뛰었습니다 (권한 없음, 반복되는 링크 등)',
+  'sftp.skippedItems': '옮길 수 없는 항목 {n}개는 건너뛰었습니다 (링크, 특수 파일, 쓸 수 없는 이름 등)',
   'sftp.up': '상위 폴더',
   'sftp.refresh': '새로 고침',
   'sftp.newFolder': '새 폴더',
@@ -424,13 +417,11 @@ const ko = {
   'ok': '확인',
 
   'welcome.sub': 'SSH · SFTP · FTP · S3 · RDP · VNC 원격 접속과 AI 코딩 세션',
-  'welcome.new': '새 세션',
   'welcome.local': '로컬 터미널',
   'welcome.recent': '최근 접속',
   'welcome.saved': '저장된 세션',
   'welcome.keys': '{new} SSH 빠른 연결 · {close} 탭 닫기 · {next} 다음 탭',
 
-  'imp.title': '세션 가져오기',
   'imp.choose': '어디에서 가져올지 고르세요. 가져오기 전에 목록을 먼저 보여 줍니다.',
   'imp.ssh': 'SSH 설정 파일',
   'imp.puttyFile': 'Windows에서 내보낸 .reg 파일',
@@ -520,7 +511,6 @@ const ko = {
   'rdpclip.unsupported': '이 서버는 파일 복사를 지원하지 않습니다 (서버의 클립보드 리디렉션 설정을 확인하세요)',
   'rdpclip.nothing': '받을 수 있는 파일이 없습니다',
   'rdpclip.remoteFailed': '원격에서 "{name}"을(를) 읽지 못했습니다. 원격 클립보드가 바뀌었을 수 있습니다',
-  'rdpclip.badSize': '원격이 보낸 파일 크기가 올바르지 않습니다',
   'rdpclip.noFolder': '다운로드 폴더에 저장할 수 없습니다: {e}',
   'rdpclip.noFolderMac': '다운로드 폴더에 저장할 수 없습니다. 시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더에서 SeonTerm을 확인하세요: {e}',
   'rdpclip.failed': '파일 받기 실패: {e}',
@@ -530,7 +520,6 @@ const ko = {
   'vnc.closed': '연결이 끊겼습니다',
   'sb.copyName': '{name} (복사본)',
   'dlg.namePlaceholder': '내 서버',
-  'a11y.close': '닫기',
   'a11y.clear': '지우기',
   'a11y.showPassword': '비밀번호 보기',
   'rdp.options': 'RDP 설정',
@@ -548,7 +537,6 @@ const ko = {
   'fwd.kindD': '동적 SOCKS (D)',
   'fwd.kind': '종류',
   'fwd.bind': '바인드 주소',
-  'fwd.port': '포트',
   'fwd.destHost': '대상 호스트',
   'fwd.destPort': '대상 포트',
   'fwd.hint': 'L: 내 PC의 포트를 서버 쪽 대상으로, R: 서버의 포트를 내 PC 쪽 대상으로, D: 내 PC에 SOCKS 프록시를 엽니다. 바인드 주소를 비우면 localhost입니다.',
@@ -596,7 +584,6 @@ const en: Record<Key, string> = {
   'tb.multiPaste': 'Multi paste',
   'tb.multiPasteOff': 'Turn on multi input to use this',
   'tb.multiPasteTip': 'Paste the same text into several terminals ({key})',
-  'mp.title': 'Multi paste',
   'mp.content': 'Text to send',
   'mp.lines': 'lines',
   'mp.enter': 'Press Enter at the end (run it)',
@@ -733,7 +720,6 @@ const en: Record<Key, string> = {
   's3.plainWarn': 'An http:// endpoint is not encrypted: the Access Key and file contents travel over the network in plain text (the Secret Key itself is never sent). Use https:// when possible.',
   's3.badEndpoint': 'The endpoint must start with http:// or https:// and contain only the host (and port), without a path or query (e.g. https://minio.example.com:9000)',
   's3.bucketName': 'New bucket name',
-  's3.noChmod': 'S3 has no permissions (chmod)',
   'set.theme': 'Theme',
   'set.theme_dark': 'Dark',
   'set.theme_light': 'Light',
@@ -773,7 +759,6 @@ const en: Record<Key, string> = {
 
   'sb.search': 'Search sessions',
   'sb.newSession': 'New session',
-  'sb.newFolder': 'New folder',
   'sb.empty': 'No saved sessions',
   'sb.noMatch': 'No matches',
   'sb.root': 'No folder',
@@ -787,7 +772,6 @@ const en: Record<Key, string> = {
   'menu.favAdd': 'Add to favorites',
   'menu.favRemove': 'Remove from favorites',
 
-  'menu.connect': 'Connect',
   'menu.edit': 'Edit',
   'menu.duplicate': 'Duplicate',
   'menu.delete': 'Delete',
@@ -835,7 +819,6 @@ const en: Record<Key, string> = {
   'dlg.badPort': 'The port must be a whole number between 1 and 65535',
   'dlg.userHintSsh': 'Leave blank to be asked in the terminal',
 
-  'set.title': 'Settings',
   'set.general': 'General',
   'set.language': 'Language',
   'set.terminal': 'Terminal',
@@ -852,7 +835,6 @@ const en: Record<Key, string> = {
   'set.format': 'File name format',
   'set.formatHelp': '{T} type · {A} address · {U} user · {Y}{M}{D} date · {H}{m}{s} time',
   'set.browse': 'Browse',
-  'set.save': 'Save',
   'set.about': 'About',
   'set.licenses': 'Open-source licenses',
 
@@ -952,13 +934,12 @@ const en: Record<Key, string> = {
   'sftp.hideHidden': 'Hide hidden files',
   'sftp.transfers': 'Transfers',
   'sftp.clearDone': 'Clear finished',
-  'sftp.st_running': 'Transferring',
   'sftp.st_done': 'Done',
   'sftp.st_failed': 'Failed',
   'sftp.st_cancelled': 'Cancelled',
   'sftp.overwrite': '{n} files with the same name already exist: {names}\nOverwrite them?',
   'sftp.overwriteOk': 'Overwrite',
-  'sftp.skippedItems': 'Skipped {n} unreadable items (no permission, looping links, etc.)',
+  'sftp.skippedItems': 'Skipped {n} items that cannot be transferred (links, special files, unusable names, etc.)',
   'sftp.up': 'Up',
   'sftp.refresh': 'Refresh',
   'sftp.newFolder': 'New folder',
@@ -996,13 +977,11 @@ const en: Record<Key, string> = {
   'ok': 'OK',
 
   'welcome.sub': 'SSH · SFTP · FTP · S3 · RDP · VNC remote access and AI coding sessions',
-  'welcome.new': 'New session',
   'welcome.local': 'Local terminal',
   'welcome.recent': 'Recent',
   'welcome.saved': 'Saved sessions',
   'welcome.keys': '{new} quick SSH · {close} close tab · {next} next tab',
 
-  'imp.title': 'Import sessions',
   'imp.choose': 'Choose where to import from. You will see the list before anything is added.',
   'imp.ssh': 'SSH config file',
   'imp.puttyFile': 'a .reg file exported on Windows',
@@ -1092,7 +1071,6 @@ const en: Record<Key, string> = {
   'rdpclip.unsupported': 'This server does not support file copy (check its clipboard redirection setting)',
   'rdpclip.nothing': 'There are no files that can be received',
   'rdpclip.remoteFailed': 'Could not read "{name}" from the remote. The remote clipboard may have changed',
-  'rdpclip.badSize': 'The remote sent an invalid file size',
   'rdpclip.noFolder': 'Could not save to your Downloads folder: {e}',
   'rdpclip.noFolderMac': 'Could not save to your Downloads folder. Check SeonTerm in System Settings → Privacy & Security → Files and Folders: {e}',
   'rdpclip.failed': 'File copy failed: {e}',
@@ -1102,7 +1080,6 @@ const en: Record<Key, string> = {
   'vnc.closed': 'Connection closed',
   'sb.copyName': '{name} (copy)',
   'dlg.namePlaceholder': 'My server',
-  'a11y.close': 'Close',
   'a11y.clear': 'Clear',
   'a11y.showPassword': 'Show password',
   'rdp.options': 'RDP options',
@@ -1120,7 +1097,6 @@ const en: Record<Key, string> = {
   'fwd.kindD': 'Dynamic SOCKS (D)',
   'fwd.kind': 'Type',
   'fwd.bind': 'Bind address',
-  'fwd.port': 'Port',
   'fwd.destHost': 'Destination host',
   'fwd.destPort': 'Destination port',
   'fwd.hint': 'L: a local port to a destination seen from the server. R: a server port to a destination seen from this PC. D: a SOCKS proxy on this PC. A blank bind address means localhost.',
@@ -1146,7 +1122,7 @@ const en: Record<Key, string> = {
 
 export function t(key: Key, vars?: Record<string, string | number>): string {
   const dict: Record<Key, string> = app.settings.language === 'en' ? en : ko;
-  let s: string = dict[key] ?? key;
-  if (vars) for (const [k, v] of Object.entries(vars)) s = s.replaceAll(`{${k}}`, () => String(v)); // 함수로 넘겨야 이름에 든 $&, $$ 등이 그대로 나온다
-  return s;
+  const s: string = dict[key] ?? key;
+  // 한 번에, 함수로 바꿔야 이름에 든 {n}이나 $& 등이 그대로 나온다
+  return vars ? s.replace(/\{(\w+)\}/g, (all, k) => String(vars[k] ?? all)) : s;
 }

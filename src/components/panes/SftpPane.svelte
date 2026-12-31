@@ -11,16 +11,15 @@
   import ChmodDialog from './ChmodDialog.svelte';
   import FileList, { formatSize as size } from './FileList.svelte';
   import LocalPane from './LocalPane.svelte';
+  import PaneBar from './PaneBar.svelte';
   import { modalOpen } from '../Modal.svelte';
 
   let { tab, visible }: { tab: Tab; visible: boolean } = $props();
   // svelte-ignore state_referenced_locally
-  const id = tab.id; // 탭 id는 바뀌지 않음
+  const { id, kind } = tab; // 탭의 id와 종류는 바뀌지 않음
   // 이 화면은 SFTP·FTP·S3 탭이 같이 쓴다. 파일 작업 명령은 같고 접속만 다르다 (Rust가 세션 종류에 따라 나눠 처리)
-  // svelte-ignore state_referenced_locally
-  const isFtp = tab.kind === 'ftp'; // 탭 종류는 바뀌지 않음
-  // svelte-ignore state_referenced_locally
-  const isS3 = tab.kind === 's3';
+  const isFtp = kind === 'ftp';
+  const isS3 = kind === 's3';
 
   // ── 상태 ─────────────────────────────────────────────
   let path = $state('/');
@@ -32,41 +31,22 @@
   let showHidden = $state(false);
   let chmodTarget = $state<FileEntry | null>(null);
   let root: HTMLDivElement;
+  let fileList: FileList<FileEntry>;
   /** 서버 칸 (OS 파일 놓기·칸 사이 끌기의 대상 판정) */
   let remoteEl: HTMLDivElement;
   /** 한 번이라도 목록을 불러왔는지 (다시 연결하면 보던 폴더로 돌아가기 위해) */
   let loadedOnce = false;
 
   // ── 내 PC 칸 (설정으로 켜고 끔, 모든 SFTP 탭이 같이 따름) ──
-  const split = $derived(app.settings.sftp_local_pane !== false);
+  const split = $derived(app.settings.sftp_local_pane);
   let localPane: LocalPane | undefined = $state();
   let localEl: HTMLDivElement | undefined = $state();
-  let panesEl: HTMLDivElement;
-  const clampRatio = (v: number) => Math.min(0.8, Math.max(0.2, Number.isFinite(v) ? v : 0.5));
+  const clampRatio = (v: number) => Math.min(0.8, Math.max(0.2, v));
   /** 내 PC 칸 너비 비율 (0.2 ~ 0.8) */
   let ratio = $state(clampRatio(Number(localStore.get('sftpSplit')) || 0.5));
 
   function toggleLocal() {
     app.saveSettings({ ...app.settings, sftp_local_pane: !split }).catch((e) => app.toast(String(e), 'error'));
-  }
-
-  /** 가운데 경계선 끌어서 두 칸 너비 조절 (놓으면 저장) */
-  function splitDown(e: PointerEvent) {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    const el = e.currentTarget as HTMLElement;
-    el.setPointerCapture(e.pointerId);
-    const box = panesEl.getBoundingClientRect();
-    const move = (ev: PointerEvent) => (ratio = clampRatio((ev.clientX - box.left) / box.width));
-    const up = () => {
-      el.removeEventListener('pointermove', move);
-      el.removeEventListener('pointerup', up);
-      el.removeEventListener('pointercancel', up);
-      localStore.set('sftpSplit', String(ratio));
-    };
-    el.addEventListener('pointermove', move);
-    el.addEventListener('pointerup', up);
-    el.addEventListener('pointercancel', up);
   }
 
   interface Transfer {
@@ -107,7 +87,8 @@
   const visibleFiles = $derived(showHidden ? files : files.filter((f) => !f.name.startsWith('.')));
   const selectedEntries = $derived(visibleFiles.filter((f) => selected.has(f.path)));
 
-  const pct = (x: Transfer) => (x.total ? Math.min(100, Math.round((x.done / x.total) * 100)) : x.status === 'done' ? 100 : 0);
+  // 끝났으면 늘 가득 채운다: total에는 건너뛴 파일의 크기도 들어 있다
+  const pct = (x: Transfer) => (x.status === 'done' ? 100 : x.total ? Math.min(100, Math.round((x.done / x.total) * 100)) : 0);
 
   // ── 연결 ─────────────────────────────────────────────
   async function connect() {
@@ -117,6 +98,7 @@
     // (직접 입력해서 접속한 경우에는 저장된 값이 없으므로 입력한 값을 그대로 쓴다)
     if (isFtp || isS3) creds = initialCreds(s) ?? creds;
     if (!creds) return;
+    conns++;
     app.setStatus(id, 'connecting');
     try {
       const home = isFtp
@@ -134,19 +116,17 @@
       if (!(loadedOnce && path !== home && (await load(path)))) await load(home || '/');
     } catch (e) {
       if (disposed) return;
-      // 처음 보는 서버 / 키가 바뀐 서버 → 지문 확인 후 승인하면 다시 접속
-      if (api.parseHostKeyError(e)) {
+      // 처음 보는 서버 / 키나 인증서가 바뀐 서버 → 지문 확인 후 승인하면 다시 접속 (비밀번호는 승인 후에만 전송)
+      const cert = api.parseCertError(e);
+      if (cert || api.parseHostKeyError(e)) {
         app.setStatus(id, 'error', t('hostkey.waiting'));
-        if ((await app.confirmHostKey(e, tab.session)) && !disposed) return connect();
-        if (disposed) return;
-        app.setStatus(id, 'error', t('hostkey.rejected'));
-        return;
-      }
-      // FTPS: 처음 보는 / 바뀐 서버 인증서 → 지문 확인 후 승인하면 다시 접속 (비밀번호는 승인 후에만 전송)
-      const cert = isFtp ? api.parseFtpCertError(e) : null;
-      if (cert) {
-        app.setStatus(id, 'error', t('hostkey.waiting'));
-        if ((await confirmFtpCert(cert)) && !disposed) return connect();
+        try {
+          const ok = await (cert ? app.confirmCert(cert) : app.confirmHostKey(e, tab.session));
+          if (ok && !disposed) return connect();
+          app.setStatus(id, 'error', t('hostkey.rejected'));
+        } catch (e) {
+          app.setStatus(id, 'error', String(e));
+        }
         return;
       }
       app.setStatus(id, 'error', String(e));
@@ -161,54 +141,40 @@
     }
   }
 
-  /**
-   * FTPS 서버 인증서 승인. true = 저장 완료(다시 접속하면 됨)
-   * setStatus: 접속 중이면 거절·실패를 탭 상태로 보여 준다. 전송 중(제어 연결은 살아 있음)이면 false로 탭 상태를 건드리지 않는다
-   */
-  async function confirmFtpCert(c: { changed: boolean; host: string; port: number; fp: string }, setStatus = true): Promise<boolean> {
-    const msg = t(c.changed ? 'ftpcert.changed' : 'ftpcert.unknown', { host: `${c.host}:${c.port}`, fp: c.fp });
-    if (!(await app.confirm(msg, c.changed, t(c.changed ? 'hostkey.replace' : 'hostkey.trust')))) {
-      if (setStatus && !disposed) app.setStatus(id, 'error', t('hostkey.rejected'));
-      return false;
-    }
-    try {
-      await api.trustFtpCert(c.host, c.port, c.fp);
-      return true;
-    } catch (e) {
-      if (disposed) return false;
-      if (setStatus) app.setStatus(id, 'error', String(e));
-      else app.toast(String(e), 'error');
-      return false;
-    }
-  }
-
   function submitCreds(user: string, pw: string) {
     creds = { user, pw };
     connect();
   }
 
-  /** 연결이 끊긴 오류면 상태를 바꿔 다시 연결 버튼을 보여주고 true */
-  function handleLost(e: unknown): boolean {
-    if (!api.isSftpLost(e)) return false;
-    app.setStatus(id, 'error', String(e).replace(/SFTP_DISCONNECTED:\s*/, ''));
-    return true;
-  }
-
-  function fail(e: unknown) {
-    if (!handleLost(e)) app.toast(String(e), 'error');
+  /** 몇 번째 연결인가 */
+  let conns = 0;
+  /**
+   * 실패를 알리고 그 글을 돌려준다. 연결이 끊긴 것이면 다시 연결 단추를 보여 준다
+   * conn: 그 일을 시작할 때의 conns. 그사이 다시 연결했으면 끊긴 것은 앞 연결이므로 알리기만 한다
+   */
+  function fail(e: unknown, conn: number): string {
+    // FTP 서버가 SITE CHMOD를 지원하지 않음 (Windows IIS 등)
+    const msg = api.isFtpNoChmod(e) ? t('ftp.noChmod') : String(e).replace(/SFTP_DISCONNECTED:\s*/, '');
+    if (api.isSftpLost(e) && conn === conns) {
+      // 이미 끊긴 것을 보여 주고 있거나 다시 연결하는 중이면 그대로 둔다 (실패한 뒤 이어서 하는 목록 읽기의 "not connected"가 까닭을 덮지 않게)
+      if (tab.status === 'connected') app.setStatus(id, 'error', msg);
+    } else app.toast(msg, 'error');
+    return msg;
   }
 
   // 목록 요청 순번: 늦게 도착한 예전 응답이 나중 요청의 결과를 덮어쓰지 않게 마지막 요청만 반영한다
   let loadSeq = 0;
-  /** 보고 있거나 여는 중인 폴더. 전송이 끝나 새로 고칠 때 쓴다 (path로 하면 그사이 여는 폴더가 취소된다) */
+  /** 보고 있거나 여는 중인 폴더. 전송이나 파일 작업이 끝나 새로 고칠 때 쓴다 (path로 하면 그사이 여는 폴더가 취소된다) */
   let going = '/';
+  /** false: 열지 못했다. 그사이 다른 폴더를 열기 시작했으면 그쪽을 따르므로 true (다시 연결한 뒤 홈으로 돌아가지 않게) */
   async function load(p: string): Promise<boolean> {
     const seq = ++loadSeq;
+    const conn = conns;
     going = p;
     loading = true;
     try {
       const list = await api.sftpListDir(id, p);
-      if (seq !== loadSeq) return false;
+      if (seq !== loadSeq) return true;
       const same = p === path;
       files = list;
       path = p;
@@ -223,8 +189,8 @@
       }
       return true;
     } catch (e) {
-      if (seq !== loadSeq) return false;
-      fail(e);
+      if (seq !== loadSeq) return true;
+      fail(e, conn);
       pathInput = going = path;
       return false;
     } finally {
@@ -255,24 +221,22 @@
    * after: 끝난 뒤(성공·실패·취소 모두) 목록 새로 고침 등
    */
   async function runTransfer(x: Transfer, job: (overwrite: boolean) => Promise<api.TransferResult>, after?: () => unknown) {
+    let conn = conns;
     try {
       let r: api.TransferResult;
       let overwrite = false;
       for (;;) {
+        conn = conns; // 아래에서 묻는 사이에 다시 연결했을 수 있다
         try {
           r = await job(overwrite);
           break;
         } catch (e) {
-          // 목록을 만드는 사이에 탭을 닫았으면 묻지 않는다
-          if (disposed) {
-            x.status = 'cancelled';
-            return;
-          }
+          if (disposed) return; // 목록을 만드는 사이에 탭을 닫았으면 묻지 않는다
           // FTPS: 전송마다 새 연결을 맺으므로, 그 사이 서버 인증서가 바뀌면 여기서 처음 알게 된다
-          // → 접속할 때처럼 지문을 확인받고, 승인하면 같은 전송을 다시 시작한다
-          const cert = isFtp ? api.parseFtpCertError(e) : null;
+          // → 접속할 때처럼 지문을 확인받고, 승인하면 같은 전송을 다시 시작한다 (제어 연결은 살아 있으므로 탭 상태는 그대로)
+          const cert = api.parseCertError(e);
           if (cert) {
-            if (await confirmFtpCert(cert, false)) continue;
+            if (await app.confirmCert(cert)) continue;
             x.status = 'failed';
             x.error = t('hostkey.rejected');
             return;
@@ -287,15 +251,13 @@
         }
       }
       x.status = 'done';
-      x.files_done = r.files;
-      app.toast(t(x.upload ? 'sftp.uploaded' : 'sftp.downloaded', { n: r.files, name: x.label }), 'success');
+      app.toast(t(x.upload ? 'sftp.uploaded' : 'sftp.downloaded', { n: r.files }), 'success');
       if (r.skipped) app.toast(t('sftp.skippedItems', { n: r.skipped }), 'error');
     } catch (e) {
       if (api.isCancelled(e)) x.status = 'cancelled';
       else {
         x.status = 'failed';
-        x.error = String(e);
-        fail(e);
+        x.error = fail(e, conn);
       }
     } finally {
       if (after && !disposed) await after();
@@ -336,10 +298,12 @@
     }
     const label = items.length === 1 ? items[0].name : t('sftp.nItems', { n: items.length });
     const x = newTransfer(label, false);
+    // 링크는 목록에 링크 자신의 크기(몇십 바이트)로 나오므로 모르는 것(0)으로 보낸다
+    const list = items.map(({ path, is_dir, size, permissions }) => ({ path, is_dir, size: permissions.startsWith('l') ? 0 : size }));
     await runTransfer(
       x,
       (overwrite) =>
-        api.sftpDownload({ sessionId: id, transferId: x.id, items: items.map((f) => ({ path: f.path, is_dir: f.is_dir })), localDir, localFile, overwrite }),
+        api.sftpDownload({ sessionId: id, transferId: x.id, items: list, localDir, localFile, overwrite }),
       here ? () => localPane?.reload() : undefined,
     );
   }
@@ -353,59 +317,41 @@
   }
 
   // ── 파일 작업 ─────────────────────────────────────────
+  /** 서버에 시키고 목록을 새로 고친다. 실패해도 새로 고친다 (여럿을 지우다 실패하면 앞의 것은 지워져 있다) */
+  async function change(job: () => Promise<unknown>) {
+    const conn = conns;
+    try {
+      await job();
+    } catch (e) {
+      fail(e, conn);
+    }
+    await load(going);
+  }
+
   async function mkdir() {
     // S3 맨 위("/")는 버킷 목록이므로 새 폴더 = 새 버킷
-    const name = await app.prompt(isS3 && path === '/' ? t('s3.bucketName') : t('sftp.folderName'), '');
-    if (!name?.trim()) return;
-    try {
-      await api.sftpMkdir(id, join(path, name.trim()));
-      await load(path);
-    } catch (e) {
-      fail(e);
-    }
+    const name = (await app.prompt(isS3 && path === '/' ? t('s3.bucketName') : t('sftp.folderName'), ''))?.trim();
+    if (name) await change(() => api.sftpMkdir(id, join(path, name)));
   }
 
   async function rename(f: FileEntry) {
     const name = await app.prompt(t('sftp.newName'), f.name);
-    if (!name?.trim() || name === f.name) return;
-    try {
-      await api.sftpRename(id, f.path, join(parent(f.path), name.trim()));
-      await load(path);
-    } catch (e) {
-      fail(e);
-    }
+    if (name?.trim() && name !== f.name) await change(() => api.sftpRename(id, f.path, join(parent(f.path), name.trim())));
   }
 
   async function remove(items: FileEntry[]) {
-    if (!items.length) return;
     const label = items.length === 1 ? items[0].name : t('sftp.nItems', { n: items.length });
     const hasDir = items.some((f) => f.is_dir);
     if (!(await app.confirm(t(hasDir ? 'sftp.confirmDeleteDir' : 'sftp.confirmDelete', { name: label }), true))) return;
-    for (const f of items) {
-      try {
-        await api.sftpDelete(id, f.path, f.is_dir);
-      } catch (e) {
-        fail(e);
-        break;
-      }
-    }
-    await load(path);
+    await change(async () => {
+      for (const f of items) await api.sftpDelete(id, f.path, f.is_dir);
+    });
   }
 
   async function chmod(mode: number) {
     const f = chmodTarget;
     chmodTarget = null;
-    if (!f) return;
-    try {
-      await api.sftpChmod(id, f.path, mode);
-      await load(path);
-    } catch (e) {
-      // FTP 서버가 SITE CHMOD를 지원하지 않음 (Windows IIS 등)
-      if (api.isFtpNoChmod(e)) app.toast(t('ftp.noChmod'), 'error');
-      // S3에는 권한 개념이 없다 (목록의 권한이 비어 있어 메뉴도 숨기지만 혹시 오면 알려 준다)
-      else if (api.isS3NoChmod(e)) app.toast(t('s3.noChmod'), 'error');
-      else fail(e);
-    }
+    if (f) await change(() => api.sftpChmod(id, f.path, mode));
   }
 
   function openEntry(f: FileEntry) {
@@ -491,7 +437,8 @@
   function dragMove(e: PointerEvent) {
     if (!press) return;
     // 왼쪽 버튼이 이미 떼어져 있으면(창 밖에서 놓음) 끌기를 취소한다. 다음 클릭이 전송을 일으키지 않게
-    if ((e.buttons & 1) === 0) return endPress();
+    // 메뉴가 떠 있을 때도 그렇다: Mac의 Ctrl+클릭은 왼쪽 단추를 누른 것이기도 하다 (사이드바·탭 줄과 같다)
+    if ((e.buttons & 1) === 0 || app.menu) return endPress();
     if (!drag) {
       // 5px 넘게 움직여야 끌기로 본다 (그냥 누르면 클릭으로 선택)
       if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < 5) return;
@@ -530,7 +477,7 @@
   function pressRemote(e: PointerEvent, f: FileEntry) {
     startPress(e, 'remote', () => {
       if (tab.status !== 'connected') return 0;
-      if (!selected.has(f.path)) selected = new Set([f.path]);
+      if (!selected.has(f.path)) fileList.pickOne(f);
       return selectedEntries.length;
     });
   }
@@ -540,54 +487,34 @@
   onMount(() => {
     connect();
     app.moving.set(id, () => transfers.filter((x) => x.status === 'running').map((x) => ({ upload: x.upload, label: x.label, percent: pct(x) })));
-    let unlisten: (() => void) | undefined;
-    let unlistenProgress: (() => void) | undefined;
-    api
-      .onSftpProgress((p) => {
-        if (p.session_id !== id) return;
-        const x = transfers.find((x) => x.id === p.transfer_id);
-        if (!x) return;
-        x.name = p.name;
-        x.done = p.done;
-        x.total = p.total;
-        x.files_done = p.files_done;
-        x.files_total = p.files_total;
-      })
-      // 리스너 등록을 기다리는 사이에 탭이 닫혔으면 바로 해제
-      .then((u) => (disposed ? u() : (unlistenProgress = u)));
-    // OS 탐색기에서 끌어다 놓기 → 업로드 (파일·폴더 모두, 이 탭이 보일 때만)
-    // 놓은 위치가 이 SFTP 칸의 서버 쪽일 때만 받는다 (내 PC 칸, 분할 화면의 다른 칸, 사이드바에 놓으면 무시)
     const inside = (pos: { x: number; y: number }) =>
       within(split ? remoteEl : root, pos.x / window.devicePixelRatio, pos.y / window.devicePixelRatio);
-    getCurrentWebview()
-      .onDragDropEvent((ev) => {
-        const p = ev.payload;
-        if (p.type === 'leave') {
-          dragging = false;
-          return;
-        }
-        const ok = visible && tab.status === 'connected' && !modalOpen() && inside(p.position);
-        if (p.type === 'over' || p.type === 'enter') dragging = ok;
-        else if (p.type === 'drop') {
-          dragging = false;
-          if (ok && p.paths?.length) upload(p.paths);
-        }
-      })
-      .then((u) => (disposed ? u() : (unlisten = u)));
+    const off = [
+      api.onSftpProgress((p) => {
+        const x = transfers.find((x) => x.id === p.transfer_id);
+        if (x) Object.assign(x, p);
+      }),
+      // OS 탐색기에서 끌어다 놓기 → 업로드 (파일·폴더 모두, 이 탭이 보일 때만)
+      // 놓은 위치가 이 SFTP 칸의 서버 쪽일 때만 받는다 (내 PC 칸, 분할 화면의 다른 칸, 사이드바에 놓으면 무시)
+      getCurrentWebview().onDragDropEvent(({ payload: p }) => {
+        const ok = p.type !== 'leave' && visible && tab.status === 'connected' && !modalOpen() && inside(p.position);
+        dragging = ok && p.type !== 'drop';
+        if (ok && p.type === 'drop') upload(p.paths);
+      }),
+    ];
     return () => {
       disposed = true;
       app.moving.delete(id);
       endPress();
-      unlisten?.();
-      unlistenProgress?.();
-      for (const x of transfers) if (x.status === 'running') api.sftpCancel(x.id).catch(() => {});
+      off.forEach((o) => void o.then((f) => f()));
+      for (const x of transfers) if (x.status === 'running') cancel(x);
       api.disconnectSftp(id).catch(() => {});
     };
   });
 </script>
 
 <div class="sftp" class:moving={!!drag} bind:this={root}>
-  <div class="panes" bind:this={panesEl}>
+  <div class="panes">
     {#if split}
       <div class="side local" style:width="{ratio * 100}%" bind:this={localEl}>
         <LocalPane
@@ -598,43 +525,53 @@
           onpress={(e, pick) => startPress(e, 'local', pick)}
         />
       </div>
+      <!-- 끌어서 두 칸 너비 조절, 놓으면 저장. 목록이 포커스를 잃지 않게 mousedown을 막는다 (App.svelte의 경계선과 같다) -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="splitter" onpointerdown={splitDown}></div>
+      <div
+        class="splitter"
+        onmousedown={(e) => e.preventDefault()}
+        onpointerdown={(e) => e.button === 0 && e.currentTarget.setPointerCapture(e.pointerId)}
+        onpointermove={(e) => {
+          if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+          const box = e.currentTarget.parentElement!.getBoundingClientRect();
+          ratio = clampRatio((e.clientX - box.left) / box.width);
+        }}
+        onlostpointercapture={() => localStore.set('sftpSplit', String(ratio))}
+      ></div>
     {/if}
 
     <div class="side remote" bind:this={remoteEl}>
-      <div class="bar">
-        <button class="icon-btn" class:on={split} title={split ? t('sftp.hideLocal') : t('sftp.showLocal')} onclick={toggleLocal}>
-          <i class="ti ti-layout-sidebar"></i>
-        </button>
-        {#if split}<span class="title"><i class="ti {isS3 ? 'ti-bucket' : 'ti-server'}"></i>{t('sftp.remotePane')}</span>{/if}
-        <button class="icon-btn" title={t('sftp.up')} onclick={() => load(parent(path))} disabled={path === '/'}><i class="ti ti-arrow-up"></i></button>
-        <button class="icon-btn" title={t('sftp.refresh')} onclick={() => load(path)}><i class="ti ti-refresh"></i></button>
-        <div class="path">
-          <i class="ti ti-folder"></i>
-          <input bind:value={pathInput} spellcheck="false" onkeydown={(e) => e.key === 'Enter' && !e.isComposing && load(pathInput.trim() || '/')} />
-        </div>
-        <button class="icon-btn" class:on={showHidden} title={showHidden ? t('sftp.hideHidden') : t('sftp.showHidden')} onclick={() => (showHidden = !showHidden)}>
-          <i class="ti {showHidden ? 'ti-eye' : 'ti-eye-off'}"></i>
-        </button>
-        {#if split}
-          <button class="icon-btn" title={t('sftp.newFolder')} onclick={mkdir}><i class="ti ti-folder-plus"></i></button>
-          <button class="btn small" disabled={!selectedEntries.length} title={t('sftp.toLocal')} onclick={() => download(selectedEntries, true)}>
-            <i class="ti ti-arrow-left"></i>{t('sftp.recvLeft')}{selectedEntries.length > 1 ? ` (${selectedEntries.length})` : ''}
+      <PaneBar bind:pathInput bind:showHidden {loading} ongo={(p) => load(p || '/')}>
+        {#snippet lead()}
+          <button class="icon-btn" class:on={split} title={split ? t('sftp.hideLocal') : t('sftp.showLocal')} onclick={toggleLocal}>
+            <i class="ti ti-layout-sidebar"></i>
           </button>
-        {:else}
-          <button class="btn small" onclick={mkdir}><i class="ti ti-folder-plus"></i>{t('sftp.newFolder')}</button>
-          <button class="btn small" onclick={() => pickUpload(false)}><i class="ti ti-upload"></i>{t('sftp.upload')}</button>
-          <button class="btn small" onclick={() => pickUpload(true)}><i class="ti ti-folder-up"></i>{t('sftp.uploadFolder')}</button>
-          <button class="btn small" disabled={!selectedEntries.length} onclick={() => download(selectedEntries)}>
-            <i class="ti ti-download"></i>{t('sftp.download')}{selectedEntries.length > 1 ? ` (${selectedEntries.length})` : ''}
-          </button>
-        {/if}
-      </div>
+          {#if split}<span class="title"><i class="ti {isS3 ? 'ti-bucket' : 'ti-server'}"></i>{t('sftp.remotePane')}</span>{/if}
+          <button class="icon-btn" title={t('sftp.up')} onclick={() => load(parent(path))} disabled={path === '/'}><i class="ti ti-arrow-up"></i></button>
+          <button class="icon-btn" title={t('sftp.refresh')} onclick={() => load(path)}><i class="ti ti-refresh"></i></button>
+        {/snippet}
+        {#snippet tail()}
+          {#if split}
+            <button class="icon-btn" title={t('sftp.newFolder')} onclick={mkdir}><i class="ti ti-folder-plus"></i></button>
+            <button class="btn small" disabled={!selectedEntries.length} title={t('sftp.toLocal')} onclick={() => download(selectedEntries, true)}>
+              <i class="ti ti-arrow-left"></i>{t('sftp.recvLeft')}{selectedEntries.length > 1 ? ` (${selectedEntries.length})` : ''}
+            </button>
+          {:else}
+            <button class="btn small" onclick={mkdir}><i class="ti ti-folder-plus"></i>{t('sftp.newFolder')}</button>
+            <button class="btn small" onclick={() => pickUpload(false)}><i class="ti ti-upload"></i>{t('sftp.upload')}</button>
+            <button class="btn small" onclick={() => pickUpload(true)}><i class="ti ti-folder-up"></i>{t('sftp.uploadFolder')}</button>
+            <button class="btn small" disabled={!selectedEntries.length} onclick={() => download(selectedEntries)}>
+              <i class="ti ti-download"></i>{t('sftp.download')}{selectedEntries.length > 1 ? ` (${selectedEntries.length})` : ''}
+            </button>
+          {/if}
+        {/snippet}
+      </PaneBar>
 
       <FileList
+        bind:this={fileList}
         entries={visibleFiles}
         bind:selected
+        folder={path}
         showUp={path !== '/'}
         showPerm={!isS3}
         compact={split}
@@ -650,9 +587,6 @@
         onpress={pressRemote}
       />
 
-      {#if loading}
-        <div class="busy"><div class="spinner small"></div></div>
-      {/if}
       {#if dragging}
         <div class="drop"><i class="ti ti-upload"></i>{t('sftp.drop')}<code>{path}</code></div>
       {/if}
@@ -672,7 +606,6 @@
           {t('sftp.transfers')}
           {#if running}<span class="badge">{running}</span>{/if}
         </button>
-        <span class="grow"></span>
         <button class="link" onclick={clearFinished}>{t('sftp.clearDone')}</button>
       </div>
       {#if showTransfers}
@@ -694,8 +627,6 @@
               </span>
               {#if x.status === 'running'}
                 <button class="icon-btn" title={t('dlg.cancel')} onclick={() => cancel(x)}><i class="ti ti-x"></i></button>
-              {:else}
-                <span class="icon-pad"></span>
               {/if}
             </div>
           {/each}
@@ -721,52 +652,6 @@
     flex-direction: column;
     min-width: 0;
     background: var(--bg-app);
-    position: relative;
-  }
-  .bar {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 8px;
-    border-bottom: 1px solid var(--border);
-    flex-wrap: wrap;
-  }
-  .path {
-    flex: 1;
-    min-width: 120px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    background: var(--bg-input);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding-left: 8px;
-    color: var(--warn);
-    margin: 0 4px;
-  }
-  .path:focus-within {
-    border-color: var(--accent);
-  }
-  .path input {
-    flex: 1;
-    min-width: 0;
-    border: none;
-    background: none;
-    font-family: var(--font-mono);
-    font-size: 12px;
-    padding: 6px 8px 6px 0;
-  }
-  .icon-btn.on {
-    color: var(--accent);
-  }
-  .btn.small {
-    height: 28px;
-    padding: 0 10px;
-    font-size: 12px;
-  }
-  .btn:disabled {
-    opacity: 0.45;
-    cursor: default;
   }
   /* 두 칸 (왼쪽 내 PC, 오른쪽 서버) */
   .panes {
@@ -802,19 +687,6 @@
     background-color: var(--accent);
     padding: 0 1px;
   }
-  .title {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 12px;
-    color: var(--text-dim);
-    margin-right: 4px;
-    white-space: nowrap;
-  }
-  .icon-btn:disabled {
-    opacity: 0.45;
-    cursor: default;
-  }
   .sftp.moving,
   .sftp.moving :global(*) {
     cursor: grabbing !important;
@@ -848,6 +720,7 @@
   .xhead {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     padding: 4px 10px;
   }
   .xtoggle {
@@ -863,9 +736,6 @@
     border-radius: 8px;
     padding: 0 6px;
     font-size: 11px;
-  }
-  .grow {
-    flex: 1;
   }
   .link {
     color: var(--text-mute);
@@ -911,8 +781,6 @@
     border-radius: 3px;
     background: var(--bg-input);
     overflow: hidden;
-    padding: 0;
-    border: none;
   }
   .fill {
     display: block;
@@ -929,25 +797,6 @@
   }
   .xrow.failed .xinfo {
     color: var(--danger);
-  }
-  .icon-pad {
-    width: 26px;
-  }
-  .busy {
-    position: absolute;
-    right: 12px;
-    top: 52px;
-    display: flex;
-    align-items: center;
-    padding: 6px;
-    background: var(--bg-bar);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-  }
-  .spinner.small {
-    width: 14px;
-    height: 14px;
-    border-width: 2px;
   }
   .drop {
     position: absolute;

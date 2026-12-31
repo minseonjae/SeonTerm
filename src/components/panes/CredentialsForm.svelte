@@ -17,12 +17,12 @@
   let password = $state('');
   const isS3 = $derived(session.session_type === 'S3');
 
+  // 아직 보낼 수 없는가 (S3는 Secret Key 없이는 서명할 수 없다)
+  const blocked = $derived((!passwordOnly && !username.trim()) || (isS3 && !password.trim()));
+
   function submit(e: Event) {
     e.preventDefault();
-    if (!passwordOnly && !username.trim()) return;
-    // S3는 Secret Key 없이는 서명할 수 없다
-    if (isS3 && !password.trim()) return;
-    onsubmit(username.trim(), password);
+    if (!blocked) onsubmit(username.trim(), password);
   }
 
   function focus(el: HTMLInputElement, on: boolean) {
@@ -49,7 +49,7 @@
       <span>{isS3 ? t('s3.secretKeyShort') : t('dlg.password')}</span>
       <input type="password" bind:value={password} use:focus={!!session.username || passwordOnly} />
     </label>
-    <button class="btn primary" type="submit" disabled={(!passwordOnly && !username.trim()) || (isS3 && !password.trim())}><i class="ti ti-plug-connected"></i>{t('dlg.connect')}</button>
+    <button class="btn primary" type="submit" disabled={blocked}><i class="ti ti-plug-connected"></i>{t('dlg.connect')}</button>
   </form>
 </div>
 

@@ -1,36 +1,23 @@
 //! 다른 앱이 남긴 파일의 글자 풀기. UTF-8이 아닐 수 있다 (한글 Windows의 ANSI는 코드 페이지 949). 글자표는 OS의 것을 쓴다
 
-#[allow(dead_code)] // page와 unsure는 시험에서 본다
-pub struct Decoded {
-    pub text: String,
-    /// 쓴 코드 페이지. None이면 UTF-8이나 UTF-16
-    pub page: Option<u32>,
-    /// 어느 방식인지 확실하지 않아서, 글자가 깨져 보이면 바꿀 수 있게 고르는 칸을 보여 줄지
-    pub unsure: bool,
-}
-
-/// picked: 사용자가 고른 코드 페이지. fallback: UTF-8이 아닐 때 쓸 코드 페이지 (default_page)
-pub fn decode(bytes: &[u8], picked: Option<u32>, fallback: u32) -> Decoded {
-    let sure = |text| Decoded { text, page: None, unsure: false };
+/// MobaXterm 파일을 글로 바꾼다. UTF-8이 아니면 이 PC의 코드 페이지로 본다
+pub fn decode(bytes: &[u8], korean: bool) -> String {
     match bytes {
-        [0xEF, 0xBB, 0xBF, rest @ ..] => return sure(String::from_utf8_lossy(rest).into_owned()),
-        [0xFF, 0xFE, rest @ ..] => return sure(utf16(rest, u16::from_le_bytes)),
-        [0xFE, 0xFF, rest @ ..] => return sure(utf16(rest, u16::from_be_bytes)),
-        _ if bytes.is_ascii() => return sure(String::from_utf8_lossy(bytes).into_owned()),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => return String::from_utf8_lossy(rest).into_owned(),
+        [0xFF, 0xFE, rest @ ..] => return utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => return utf16(rest, u16::from_be_bytes),
         _ => {}
     }
-    if let Some(page) = picked {
-        return Decoded { text: by_line(bytes, page), page: Some(page), unsure: true };
-    }
+    let page = default_page(korean);
     if let Ok(s) = std::str::from_utf8(bytes) {
         // CP949로 적은 "체크"(C3 BC C5 A9)나 "회화"는 우연히 UTF-8로도 맞다. 진짜 UTF-8 한글·한자는 모두 세 바이트(U+0800 이상)이므로,
         // 두 바이트 글자뿐이고 그 코드 페이지로도 맞으면 코드 페이지로 본다
-        let short_only = s.chars().all(|c| c < '\u{800}');
-        if !(short_only && fallback != 1252 && ansi(bytes, fallback).is_some()) {
-            return Decoded { text: s.to_string(), page: None, unsure: true };
+        let short_only = !s.is_ascii() && s.chars().all(|c| c < '\u{800}');
+        if !(short_only && page != 1252 && ansi(bytes, page).is_some()) {
+            return s.to_string();
         }
     }
-    Decoded { text: by_line(bytes, fallback), page: Some(fallback), unsure: true }
+    by_line(bytes, page)
 }
 
 /// 줄마다 따로 푼다: 한 줄이 깨졌어도(끝이 잘린 파일 등) 나머지는 제대로 읽는다.
@@ -66,12 +53,12 @@ fn broken_line(line: &[u8], page: u32) -> String {
 }
 
 fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| unit([c[0], c[1]])).collect();
+    let units: Vec<u16> = bytes.as_chunks().0.iter().map(|c| unit(*c)).collect();
     String::from_utf16_lossy(&units)
 }
 
-/// UTF-8이 아닌 파일을 이 컴퓨터에서 먼저 어떻게 볼지. languages: 화면 언어와 OS 언어 ("ko-KR" 등, 앞이 먼저)
-pub fn default_page(languages: &[&str]) -> u32 {
+/// UTF-8이 아닌 파일을 이 컴퓨터에서 어떻게 볼지. korean: 화면 언어가 한국어인가
+fn default_page(korean: bool) -> u32 {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
@@ -84,16 +71,7 @@ pub fn default_page(languages: &[&str]) -> u32 {
             return acp;
         }
     }
-    let by = |l: &&str| {
-        let l = l.to_lowercase();
-        match l.split('-').next()? {
-            "ko" => Some(949),
-            "ja" => Some(932),
-            "zh" => Some(if l.contains("tw") || l.contains("hk") || l.contains("hant") { 950 } else { 936 }),
-            _ => None,
-        }
-    };
-    languages.iter().find_map(by).unwrap_or(1252)
+    if korean { 949 } else { 1252 }
 }
 
 /// 코드 페이지 → 글. 잘못된 바이트가 있으면 None

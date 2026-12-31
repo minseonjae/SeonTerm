@@ -15,19 +15,9 @@
 
   // 사이드바와 같은 순서로 펼친 폴더 트리 (맨 앞은 "폴더 없음")
   const rows = $derived.by(() => {
-    const ids = new Set(app.folders.map((f) => f.id));
-    const children = new Map<string, typeof app.folders>();
-    for (const f of app.folders) {
-      const p = f.parent && ids.has(f.parent) && f.parent !== f.id ? f.parent : '';
-      if (!children.has(p)) children.set(p, []);
-      children.get(p)!.push(f);
-    }
     const out: Row[] = [{ id: '', label: t('sb.root'), path: t('sb.root'), depth: 0 }];
-    const seen = new Set<string>();
     const walk = (pid: string, depth: number) => {
-      for (const f of children.get(pid) ?? []) {
-        if (seen.has(f.id)) continue;
-        seen.add(f.id);
+      for (const f of app.childFolders.get(pid) ?? []) {
         out.push({ id: f.id, label: f.name, path: app.folderPaths.get(f.id) ?? f.name, depth });
         walk(f.id, depth + 1);
       }
@@ -39,11 +29,8 @@
   const excluded = $derived(new Set(pick.exclude));
 
   // 검색 중에는 경로 전체를 보여 주고 들여쓰기를 없앤다
-  const shown = $derived.by(() => {
-    const q = folded(query.trim());
-    const list = rows.filter((r) => !excluded.has(r.id));
-    return q ? list.filter((r) => folded(r.path).includes(q)) : list;
-  });
+  const q = $derived(folded(query.trim()));
+  const shown = $derived(rows.filter((r) => !excluded.has(r.id) && folded(r.path).includes(q)));
 
   // 방향키로 움직이면 고른 줄이 보이게 스크롤
   $effect(() => {
@@ -78,23 +65,23 @@
 <Modal title={pick.title} width={420} onclose={close}>
   <div class="search">
     <i class="ti ti-search"></i>
-    <!-- svelte-ignore a11y_autofocus -->
-    <input bind:value={query} placeholder={t('move.search')} spellcheck="false" autofocus oninput={() => (cursor = 0)} onkeydown={onKeydown} />
+    <input bind:value={query} placeholder={t('move.search')} spellcheck="false" oninput={() => (cursor = 0)} onkeydown={onKeydown} />
   </div>
-  <div class="list" bind:this={listEl} role="listbox">
+  <!-- 목록을 눌러도 포커스가 검색칸에 남게 한다 (빠지면 ↑↓·Enter가 듣지 않는다) -->
+  <div class="list" bind:this={listEl} role="listbox" tabindex="-1" onmousedown={(e) => e.preventDefault()}>
     {#each shown as r, i (r.id)}
       <button
         class="opt"
         class:cur={i === cursor}
         class:here={r.id === pick.current}
-        style:padding-left="{10 + (query.trim() ? 0 : r.depth * 16)}px"
+        style:padding-left="{10 + (q ? 0 : r.depth * 16)}px"
         role="option"
         aria-selected={i === cursor}
-        onmouseenter={() => (cursor = i)}
+        onmousemove={() => (cursor = i)}
         onclick={() => choose(r)}
       >
         <i class="ti {r.id ? 'ti-folder' : 'ti-folder-off'}"></i>
-        <span class="name">{query.trim() ? r.path : r.label}</span>
+        <span class="name">{q ? r.path : r.label}</span>
         {#if r.id === pick.current}<span class="tag">{t('move.current')}</span>{/if}
       </button>
     {:else}
