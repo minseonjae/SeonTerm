@@ -140,9 +140,10 @@ function walkNpm(name) {
 for (const d of Object.keys(rootPkg.dependencies || {})) walkNpm(d);
 walkNpm('svelte'); // devDependency지만 런타임 코드가 번들에 포함됨
 
-// noVNC는 lib/vendor 아래에 다른 라이브러리(pako 등)를 품고 있다
-const novncVendor = path.join(ROOT, 'node_modules', '@novnc', 'novnc', 'lib', 'vendor');
-if (fs.existsSync(novncVendor)) {
+// noVNC는 vendor 아래에 다른 라이브러리(pako 등)를 품고 있다
+const novncVendor = path.join(ROOT, 'node_modules', '@novnc', 'novnc', 'vendor');
+if (!fs.existsSync(novncVendor)) throw new Error('noVNC의 vendor 폴더가 없습니다. 품고 있는 라이브러리의 라이선스가 빠지므로 위치를 확인하세요: ' + novncVendor);
+{
   for (const v of fs.readdirSync(novncVendor)) {
     const dir = path.join(novncVendor, v);
     if (!fs.statSync(dir).isDirectory()) continue;

@@ -28,7 +28,7 @@
   let path = $state('');
   let pathInput = $state('');
   let parentPath = $state<string | null>(null);
-  let files = $state<LocalEntry[]>([]);
+  let files = $state.raw<LocalEntry[]>([]); // 통째로만 바꾼다
   let selected = $state<Set<string>>(new Set());
   let showHidden = $state(false);
   let loading = $state(false);
@@ -42,11 +42,14 @@
 
   // 목록 요청 순번: 늦게 도착한 예전 응답이 나중 요청의 결과를 덮어쓰지 않게 한다
   let loadSeq = 0;
+  /** 보고 있거나 여는 중인 폴더 (까닭은 SftpPane과 같다) */
+  let going = '';
   async function load(p: string): Promise<boolean> {
     // Windows에서 "C:"만 입력하면 드라이브 루트 "C:\\"로 바꾼다.
     // 그대로 두면 받기 대상이 "C:이름"(드라이브 기준 상대 경로)이 되어 엉뚱한 폴더에 저장된다
     if (/^[A-Za-z]:$/.test(p)) p += '\\';
     const seq = ++loadSeq;
+    going = p;
     loading = true;
     try {
       const [list, par] = await Promise.all([api.localListDir(p), api.localParent(p)]);
@@ -65,7 +68,7 @@
     } catch (e) {
       if (seq !== loadSeq) return false;
       app.toast(String(e), 'error');
-      pathInput = path;
+      pathInput = going = path;
       return false;
     } finally {
       if (seq === loadSeq) loading = false;
@@ -74,7 +77,7 @@
 
   /** 지금 폴더 다시 읽기 (받기가 끝난 뒤 부모가 부름) */
   export function reload() {
-    if (path) load(path);
+    if (going) load(going);
   }
   /** 지금 보고 있는 로컬 폴더 (받기 대상) */
   export function currentPath(): string {

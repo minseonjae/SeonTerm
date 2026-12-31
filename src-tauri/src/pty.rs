@@ -44,7 +44,10 @@ pub async fn spawn_pty(
 ) -> Result<(), String> {
     dlog!("Spawning PTY for session {}: {} {:?}", session_id, command, args);
 
-    let project = cwd.as_deref().map(crate::ai::project_dir).transpose()?;
+    let project = match cwd {
+        Some(dir) => Some(crate::ai::check_dir(dir).await?),
+        None => None,
+    };
 
     let pair = NativePtySystem::default()
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
@@ -196,15 +199,13 @@ pub async fn spawn_pty(
             dlog!("PTY process for {} exited", sid);
             // 읽기 스레드·로그 작업에 남은 마지막 출력("logout" 등)이 로그에 쓰일 시간을 준다
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let app2 = app.clone();
-            let sid2 = sid.clone();
-            tauri::async_runtime::block_on(async move {
-                let state = app2.state::<crate::AppState>();
+            tauri::async_runtime::block_on(async {
+                let state = app.state::<crate::AppState>();
                 // master를 놓으면 읽기 스레드도 정리된다.
                 // 항목은 잠금을 놓은 뒤에 버린다 (PTY 닫기가 오래 걸려도 다른 탭의 입력·크기 조절이 막히지 않게)
-                let entry = state.pty_manager.ptys.lock().unwrap().remove(&sid2);
+                let entry = state.pty_manager.ptys.lock().unwrap().remove(&sid);
                 drop(entry);
-                state.ssh_log_manager.lock().await.stop_log(&sid2);
+                state.ssh_log_manager.lock().await.stop_log(&sid);
             });
             let _ = app.emit(&format!("pty-exit-{}", sid), ());
         });

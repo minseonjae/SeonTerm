@@ -604,12 +604,15 @@ fn split_forward(args: &[String]) -> Option<(String, String, String)> {
 
 /// %토큰과 ${환경 변수}를 푼다. 맨 앞의 %d는 홈 폴더이므로 "~"로 바꿔 다른 PC에서도 맞게 둔다. 모르는 것이 있으면 None
 fn expand(s: &str, env: &Env, known: &dyn Fn(char) -> Option<String>) -> Option<String> {
-    let mut text = s.to_string();
-    while let Some(at) = text.find("${") {
-        let end = text[at..].find('}')? + at;
-        let value = (env.var)(&text[at + 2..end])?;
-        text.replace_range(at..=end, &value);
+    // 앞에서부터 한 번만 푼다. 값에 ${...}가 또 들어 있어도 글자 그대로 둔다 (자기 이름이 든 값이면 끝나지 않는다)
+    let (mut text, mut rest) = (String::new(), s);
+    while let Some(at) = rest.find("${") {
+        let end = rest[at..].find('}')? + at;
+        text.push_str(&rest[..at]);
+        text.push_str(&(env.var)(&rest[at + 2..end])?);
+        rest = &rest[end + 1..];
     }
+    text.push_str(rest);
     if text.starts_with("%d/") || text.starts_with("%d\\") {
         text.replace_range(..2, "~");
     }
@@ -649,7 +652,7 @@ fn matches_any<'a>(s: &str, patterns: impl Iterator<Item = &'a str>) -> bool {
 }
 
 /// '*'(아무것이나)와 '?'(한 글자)만 있는 패턴
-fn matches_glob(s: &str, pattern: &str) -> bool {
+pub fn matches_glob(s: &str, pattern: &str) -> bool {
     let (s, p) = (s.as_bytes(), pattern.as_bytes());
     let (mut i, mut j) = (0, 0);
     let mut star: Option<(usize, usize)> = None;

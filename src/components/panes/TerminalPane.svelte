@@ -93,7 +93,7 @@
   /** 다른 서버를 거쳐야 하는 서버의 키를, 탭 안에서 다시 접속하며 확인하는 중. sent: 확인한 지문으로 답했다 */
   let trust: { request: api.KeyRequest; temp: string; sent: boolean } | null = null;
   const decoder = new TextDecoder();
-  const highlight = createHighlighter();
+  let highlight = createHighlighter();
 
   // ── 찾기 (Ctrl+Shift+F) ──────────────────────────────
   let search: SearchAddon;
@@ -819,6 +819,7 @@
     const s = app.refreshSession(id)!;
     user = username;
     mode = 'live';
+    highlight = createHighlighter(); // 끊길 때 켜져 있던 색을 이어받으면 새 접속의 글자를 강조하지 않는다
     passwordSent = false;
     logEnabled = false;
     enterCount = 0;

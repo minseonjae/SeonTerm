@@ -12,6 +12,7 @@ use crate::session::{Folder, PortForward, Session, SessionStore, SessionType};
 use crate::transfer::{key_of, ImportResult};
 use crate::AppState;
 use found::Found;
+pub use ssh_config::matches_glob;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -239,10 +240,13 @@ pub async fn import_read(state: tauri::State<'_, AppState>, path: String) -> Res
 /// 고른 세션을 넣는다. into: 넣을 폴더 id (비면 맨 위), new_folder: 그 자리에 새로 만들 폴더 이름 (비면 만들지 않음)
 #[tauri::command]
 pub async fn import_add(state: tauri::State<'_, AppState>, items: Vec<Picked>, into: String, new_folder: String) -> Result<ImportResult, String> {
-    let mut store = state.session_store.lock().await;
+    state.session_store.lock().await.change(|store| add(store, items, into, new_folder))
+}
+
+fn add(store: &mut SessionStore, items: Vec<Picked>, into: String, new_folder: String) -> ImportResult {
     let mut result = ImportResult { added: 0, skipped: 0, invalid: 0, folders_added: 0 };
-    let before: (HashSet<String>, HashSet<String>) = (store.get_all().into_iter().map(|s| s.id).collect(), store.get_folders().into_iter().map(|f| f.id).collect());
-    let into = if before.1.contains(&into) { into } else { String::new() }; // 그사이 지운 폴더
+    // 그사이 지운 폴더면 맨 위에 넣는다
+    let into = if store.get_folders().iter().any(|f| f.id == into) { into } else { String::new() };
     let mut have: HashSet<_> = store.get_all().iter().map(key_of).collect();
     for Picked { mut session, folder } in items {
         // 화면이 보여 준 뒤에 다른 곳에서 같은 것을 넣었을 수 있다
@@ -263,12 +267,7 @@ pub async fn import_add(state: tauri::State<'_, AppState>, items: Vec<Picked>, i
         store.insert_session(session);
         result.added += 1;
     }
-    if let Err(e) = store.save() {
-        // 저장하지 못했으면 넣기 전으로 되돌린다 (남겨 두면 다음에 다른 것을 저장할 때 함께 들어간다)
-        store.keep_only(&before.0, &before.1);
-        return Err(e);
-    }
-    Ok(result)
+    result
 }
 
 /// 점프 호스트 칸에 적힌 것 → 실제로 거치는 서버들. ~/.ssh/config의 이름이면 그 설정의 주소·사용자·포트·키를 쓴다.

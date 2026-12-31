@@ -74,7 +74,6 @@
 
   function resetShortcut(id: ActionId) {
     delete draft.shortcuts[id];
-    draft.shortcuts = { ...draft.shortcuts };
   }
 
   const fonts = [

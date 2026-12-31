@@ -92,7 +92,7 @@ fn calc_cpu_percent(prev: &[u64], curr: &[u64]) -> f64 {
     if total_diff == 0.0 {
         return 0.0;
     }
-    ((total_diff - idle_diff) / total_diff * 100.0).min(100.0).max(0.0)
+    ((total_diff - idle_diff) / total_diff * 100.0).clamp(0.0, 100.0)
 }
 
 fn parse_meminfo(meminfo: &str) -> (u64, u64) {
@@ -212,128 +212,122 @@ pub async fn start_monitor(
         let _ = app_handle.emit("monitor-stopped", &sid);
     });
 
-    // 같은 탭의 이전 작업이 남아 있으면 멈추고 바꾼다 (고아 작업 방지)
-    if let Some(old) = manager.tasks.insert(session_id, task) {
-        old.abort();
-    }
+    manager.tasks.insert(session_id, task);
 
     Ok(())
 }
 
 /// 모니터링 본체: 접속한 뒤 2초마다 값을 보낸다. 끊기거나 Linux가 아닌 서버면 돌아온다
 async fn run_monitor(app_handle: &tauri::AppHandle, sid: &str, opts: &crate::ssh_client::ConnectOpts) {
-    {
-        let sid = sid.to_string();
-        // 모니터링 전용 SSH 연결 (SFTP와 같은 호환 접속 모듈).
-        // known_hosts에 이미 있는 서버만 접속한다 (터미널 로그인 때 사용자가 확인한 서버).
-        let conn = match crate::ssh_client::connect(opts, crate::ssh_client::HostKeyPolicy::KnownOnly).await {
-            Ok(c) => c,
-            Err(e) => {
-                dlog!("Monitor {}: {}", sid, e);
-                return;
+    // 모니터링 전용 SSH 연결 (SFTP와 같은 호환 접속 모듈).
+    // known_hosts에 이미 있는 서버만 접속한다 (터미널 로그인 때 사용자가 확인한 서버).
+    let conn = match crate::ssh_client::connect(opts, crate::ssh_client::HostKeyPolicy::KnownOnly).await {
+        Ok(c) => c,
+        Err(e) => {
+            dlog!("Monitor {}: {}", sid, e);
+            return;
+        }
+    };
+    let handle = &conn.handle;
+    let mut prev_cpu: Option<Vec<u64>> = None;
+    // 직전 네트워크 누적값과 잰 시각 (속도 = 차이 / 실제 경과 시간)
+    let mut prev_net: Option<(u64, u64, std::time::Instant)> = None;
+    // 연속으로 실패한 횟수. 서버 연결이 끊기면 명령이 계속 실패하므로 3번 연속이면 멈춘다
+    // (예전에는 끊긴 뒤에도 2초마다 0% 값을 계속 보냈음)
+    let mut failures = 0;
+
+    loop {
+        // 명령 하나로 모두 모은다 (예전에는 2초마다 채널 6개를 열었음)
+        // 명령이 응답 없이 멈추면 값이 굳으므로 15초 제한을 둔다
+        let result = match tokio::time::timeout(std::time::Duration::from_secs(15), exec_command(handle, STATS_CMD)).await {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!("timed out")),
+        };
+        let out = match result {
+            Ok(s) => {
+                failures = 0;
+                s
+            }
+            Err(_) if handle.is_closed() => break,
+            Err(_) => {
+                failures += 1;
+                if failures >= 3 {
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                continue;
             }
         };
-        let handle = &conn.handle;
-        let mut prev_cpu: Option<Vec<u64>> = None;
-        // 직전 네트워크 누적값과 잰 시각 (속도 = 차이 / 실제 경과 시간)
-        let mut prev_net: Option<(u64, u64, std::time::Instant)> = None;
-        // 연속으로 실패한 횟수. 서버 연결이 끊기면 명령이 계속 실패하므로 3번 연속이면 멈춘다
-        // (예전에는 끊긴 뒤에도 2초마다 0% 값을 계속 보냈음)
-        let mut failures = 0;
+        // 구분 표시는 echo가 찍은 한 줄이라, 나누면 다음 부분 맨 앞에 그 줄바꿈이 남는다. 떼지 않으면 빈 줄이
+        // 첫 줄이 되어, 첫 줄로 읽는 가동 시간과 제목 한 줄을 건너뛰는 디스크 값을 읽지 못한다
+        let mut parts = out.split(SECTION);
+        let mut next = || parts.next().unwrap_or("").trim_start_matches(['\r', '\n']);
+        let (stat, meminfo, df, net_dev, uptime_raw, loadavg) = (next(), next(), next(), next(), next(), next());
 
-        loop {
-            // 명령 하나로 모두 모은다 (예전에는 2초마다 채널 6개를 열었음)
-            // 명령이 응답 없이 멈추면 값이 굳으므로 15초 제한을 둔다
-            let result = match tokio::time::timeout(std::time::Duration::from_secs(15), exec_command(handle, STATS_CMD)).await {
-                Ok(r) => r,
-                Err(_) => Err(anyhow::anyhow!("timed out")),
-            };
-            let out = match result {
-                Ok(s) => {
-                    failures = 0;
-                    s
-                }
-                Err(_) if handle.is_closed() => break,
-                Err(_) => {
-                    failures += 1;
-                    if failures >= 3 {
-                        break;
-                    }
-                    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                    continue;
-                }
-            };
-            // 구분 표시는 echo가 찍은 한 줄이라, 나누면 다음 부분 맨 앞에 그 줄바꿈이 남는다. 떼지 않으면 빈 줄이
-            // 첫 줄이 되어, 첫 줄로 읽는 가동 시간과 제목 한 줄을 건너뛰는 디스크 값을 읽지 못한다
-            let mut parts = out.split(SECTION);
-            let mut next = || parts.next().unwrap_or("").trim_start_matches(['\r', '\n']);
-            let (stat, meminfo, df, net_dev, uptime_raw, loadavg) = (next(), next(), next(), next(), next(), next());
-
-            // Parse CPU — /proc/stat이 없으면 Linux가 아닌 서버(macOS, BSD, 네트워크 장비)이므로 멈춘다
-            let curr_cpu = parse_cpu_stats(stat);
-            if curr_cpu.is_none() {
-                dlog!("Monitor {}: /proc/stat not available, stopping", sid);
-                break;
-            }
-            let cpu_percent = if let (Some(prev), Some(curr)) = (&prev_cpu, &curr_cpu) {
-                calc_cpu_percent(prev, curr)
-            } else {
-                0.0
-            };
-            prev_cpu = curr_cpu;
-
-            // Parse memory
-            let (mem_total_mb, mem_used_mb) = parse_meminfo(meminfo);
-            let mem_percent = if mem_total_mb > 0 {
-                (mem_used_mb as f64 / mem_total_mb as f64 * 100.0).min(100.0)
-            } else {
-                0.0
-            };
-
-            // Parse disk
-            let (disk_total_kb, disk_used_kb) = parse_df(df);
-            let disk_percent = if disk_total_kb > 0.0 {
-                (disk_used_kb / disk_total_kb * 100.0).min(100.0)
-            } else {
-                0.0
-            };
-
-            // Parse network
-            let (rx, tx) = parse_net_dev(net_dev);
-            let now = std::time::Instant::now();
-            let (net_rx_speed, net_tx_speed) = match prev_net {
-                Some((prev_rx, prev_tx, at)) => {
-                    let secs = now.duration_since(at).as_secs_f64().max(0.001);
-                    (rx.saturating_sub(prev_rx) as f64 / secs, tx.saturating_sub(prev_tx) as f64 / secs)
-                }
-                None => (0.0, 0.0),
-            };
-            prev_net = Some((rx, tx, now));
-
-            let uptime = parse_uptime(uptime_raw);
-            let load_avg = loadavg
-                .split_whitespace()
-                .take(3)
-                .collect::<Vec<&str>>()
-                .join(" ");
-
-            let data = MonitorData {
-                session_id: sid.clone(),
-                cpu_percent,
-                mem_percent,
-                disk_percent,
-                net_rx_speed,
-                net_tx_speed,
-                load_avg,
-                uptime,
-            };
-
-            if app_handle.emit("monitor-data", &data).is_err() {
-                break;
-            }
-
-            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+        // Parse CPU — /proc/stat이 없으면 Linux가 아닌 서버(macOS, BSD, 네트워크 장비)이므로 멈춘다
+        let curr_cpu = parse_cpu_stats(stat);
+        if curr_cpu.is_none() {
+            dlog!("Monitor {}: /proc/stat not available, stopping", sid);
+            break;
         }
+        let cpu_percent = if let (Some(prev), Some(curr)) = (&prev_cpu, &curr_cpu) {
+            calc_cpu_percent(prev, curr)
+        } else {
+            0.0
+        };
+        prev_cpu = curr_cpu;
+
+        // Parse memory
+        let (mem_total_mb, mem_used_mb) = parse_meminfo(meminfo);
+        let mem_percent = if mem_total_mb > 0 {
+            (mem_used_mb as f64 / mem_total_mb as f64 * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+
+        // Parse disk
+        let (disk_total_kb, disk_used_kb) = parse_df(df);
+        let disk_percent = if disk_total_kb > 0.0 {
+            (disk_used_kb / disk_total_kb * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+
+        // Parse network
+        let (rx, tx) = parse_net_dev(net_dev);
+        let now = std::time::Instant::now();
+        let (net_rx_speed, net_tx_speed) = match prev_net {
+            Some((prev_rx, prev_tx, at)) => {
+                let secs = now.duration_since(at).as_secs_f64().max(0.001);
+                (rx.saturating_sub(prev_rx) as f64 / secs, tx.saturating_sub(prev_tx) as f64 / secs)
+            }
+            None => (0.0, 0.0),
+        };
+        prev_net = Some((rx, tx, now));
+
+        let uptime = parse_uptime(uptime_raw);
+        let load_avg = loadavg
+            .split_whitespace()
+            .take(3)
+            .collect::<Vec<&str>>()
+            .join(" ");
+
+        let data = MonitorData {
+            session_id: sid.to_string(),
+            cpu_percent,
+            mem_percent,
+            disk_percent,
+            net_rx_speed,
+            net_tx_speed,
+            load_avg,
+            uptime,
+        };
+
+        if app_handle.emit("monitor-data", &data).is_err() {
+            break;
+        }
+
+        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
     }
 }
 

@@ -100,11 +100,6 @@
   const selectedEntries = $derived(view.filter((f) => selected.has(f.path)));
   const isHidden = (f: T) => f.hidden ?? f.name.startsWith('.');
 
-  /** 목록에 키보드 초점 주기 */
-  export function focus() {
-    listEl?.focus();
-  }
-
   function sortBy(k: SortKey) {
     if (sortKey === k) sortAsc = !sortAsc;
     else {
@@ -128,6 +123,7 @@
       anchor = f.path;
     }
     selected = next;
+    lastKeyPath = f.path; // 이어서 누른 Shift+화살표가 전에 방향키로 간 줄이 아니라 누른 줄에서 넓어지게
   }
 
   /** 방향키로 선택 이동 (Shift면 범위 선택) */
@@ -161,7 +157,9 @@
     else if (e.key === 'ArrowUp') moveCursor(-1, e.shiftKey);
     else if (e.key === 'Home') moveCursor(-view.length, e.shiftKey);
     else if (e.key === 'End') moveCursor(view.length, e.shiftKey);
-    else if (e.key === 'Enter' && one) onopen(one);
+    else if (e.key === 'Enter' && one) {
+      if (!e.repeat) onopen(one); // 누르고 있으면 같은 파일을 여러 번 받는다
+    }
     else if (e.key === 'F2' && one) onrename(one);
     else if (e.key === 'F5') onrefresh();
     // 삭제: Delete 키, Mac은 ⌘+delete(Finder와 같음). Mac 키보드의 delete 키만 누르면 상위 폴더
@@ -175,7 +173,7 @@
   function rowMenu(e: MouseEvent, f: T) {
     if (!selected.has(f.path)) {
       selected = new Set([f.path]);
-      anchor = f.path;
+      anchor = lastKeyPath = f.path;
     }
     const items = selectedEntries.length ? selectedEntries : [f];
     onmenu(e, f, items);

@@ -57,10 +57,7 @@ fn load(kind: PinKind) -> Result<HashMap<String, String>, String> {
 }
 
 /// 목록 파일을 읽고 고쳐 쓰는 동안 잡는 잠금 (두 승인이 겹쳐 한쪽이 다른 쪽을 덮어쓰지 않게)
-fn store_lock() -> &'static Mutex<()> {
-    static L: Mutex<()> = Mutex::new(());
-    &L
-}
+static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 승인 대기 중인 인증서 지문 ((종류, "host:port") → 지문)
 fn pending() -> &'static Mutex<HashMap<(PinKind, String), String>> {
@@ -107,7 +104,7 @@ pub fn trust(kind: PinKind, host: &str, port: u16, fingerprint: &str) -> Result<
         }
     };
     // 읽기부터 쓰기까지 한 잠금 안에서 한다. 목록을 읽지 못하면 덮어쓰지 않고 오류
-    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut certs = load(kind)?;
     certs.insert(id, fp);
     let text = serde_json::to_string_pretty(&certs).map_err(|e| e.to_string())?;

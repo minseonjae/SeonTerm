@@ -25,7 +25,7 @@
   // ── 상태 ─────────────────────────────────────────────
   let path = $state('/');
   let pathInput = $state('/');
-  let files = $state<FileEntry[]>([]);
+  let files = $state.raw<FileEntry[]>([]); // 통째로만 바꾼다 (파일이 수천 개여도 하나하나 감싸지 않게)
   let loading = $state(false);
   let selected = $state<Set<string>>(new Set());
   let dragging = $state(false);
@@ -161,7 +161,6 @@
     }
   }
 
-  /** FTPS 서버 인증서 승인. true = 저장 완료(다시 접속하면 됨) */
   /**
    * FTPS 서버 인증서 승인. true = 저장 완료(다시 접속하면 됨)
    * setStatus: 접속 중이면 거절·실패를 탭 상태로 보여 준다. 전송 중(제어 연결은 살아 있음)이면 false로 탭 상태를 건드리지 않는다
@@ -201,8 +200,11 @@
 
   // 목록 요청 순번: 늦게 도착한 예전 응답이 나중 요청의 결과를 덮어쓰지 않게 마지막 요청만 반영한다
   let loadSeq = 0;
+  /** 보고 있거나 여는 중인 폴더. 전송이 끝나 새로 고칠 때 쓴다 (path로 하면 그사이 여는 폴더가 취소된다) */
+  let going = '/';
   async function load(p: string): Promise<boolean> {
     const seq = ++loadSeq;
+    going = p;
     loading = true;
     try {
       const list = await api.sftpListDir(id, p);
@@ -223,7 +225,7 @@
     } catch (e) {
       if (seq !== loadSeq) return false;
       fail(e);
-      pathInput = path;
+      pathInput = going = path;
       return false;
     } finally {
       if (seq === loadSeq) loading = false;
@@ -261,11 +263,15 @@
           r = await job(overwrite);
           break;
         } catch (e) {
+          // 목록을 만드는 사이에 탭을 닫았으면 묻지 않는다
+          if (disposed) {
+            x.status = 'cancelled';
+            return;
+          }
           // FTPS: 전송마다 새 연결을 맺으므로, 그 사이 서버 인증서가 바뀌면 여기서 처음 알게 된다
           // → 접속할 때처럼 지문을 확인받고, 승인하면 같은 전송을 다시 시작한다
           const cert = isFtp ? api.parseFtpCertError(e) : null;
           if (cert) {
-            if (disposed) throw e;
             if (await confirmFtpCert(cert, false)) continue;
             x.status = 'failed';
             x.error = t('hostkey.rejected');
@@ -301,7 +307,7 @@
     const label = localPaths.length === 1 ? localPaths[0].split(/[\\/]/).pop()! : t('sftp.nItems', { n: localPaths.length });
     const x = newTransfer(label, true);
     const dir = path;
-    await runTransfer(x, (overwrite) => api.sftpUpload(id, x.id, localPaths, dir, overwrite), () => load(path));
+    await runTransfer(x, (overwrite) => api.sftpUpload(id, x.id, localPaths, dir, overwrite), () => load(going));
   }
 
   async function pickUpload(folder: boolean) {
@@ -659,7 +665,7 @@
   </div>
 
   {#if transfers.length}
-    <div class="xfers" class:collapsed={!showTransfers}>
+    <div class="xfers">
       <div class="xhead">
         <button class="xtoggle" onclick={() => (showTransfers = !showTransfers)}>
           <i class="ti {showTransfers ? 'ti-chevron-down' : 'ti-chevron-up'}"></i>
@@ -679,7 +685,7 @@
                 {#if x.status === 'running' && x.name && x.name !== x.label}<small>· {x.name}</small>{/if}
               </span>
               <span class="bar"><span class="fill" style:width="{pct(x)}%"></span></span>
-              <span class="mono xinfo">
+              <span class="xinfo">
                 {#if x.status === 'running'}
                   {pct(x)}% · {size(x.done)}{x.total ? ' / ' + size(x.total) : ''}{x.files_total > 1 ? ` · ${x.files_done}/${x.files_total}` : ''}
                 {:else}

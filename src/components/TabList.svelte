@@ -1,5 +1,6 @@
 <script lang="ts">
   // 전체 탭 목록 (탭이 많을 때 검색해서 바로 이동)
+  import { untrack } from 'svelte';
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
   import { folded, lookOf, sessionAddr, tabName, type Tab } from '../lib/types';
@@ -20,11 +21,13 @@
     );
   });
 
-  // 검색어가 바뀌면 첫 항목, 처음 열 때는 지금 탭에 커서
+  // 검색어가 바뀌면 첫 항목, 처음 열 때는 지금 탭에 커서. 탭이 닫힐 때는 있던 자리에 둔다 (여러 개를 이어서 닫을 수 있게)
   $effect(() => {
-    void query;
-    const idx = filtered.findIndex((tab) => tab.id === app.activeId);
-    cursor = query ? 0 : Math.max(0, idx);
+    const searching = !!query;
+    untrack(() => (cursor = searching ? 0 : Math.max(0, filtered.findIndex((tab) => tab.id === app.activeId))));
+  });
+  $effect(() => {
+    if (cursor >= filtered.length) cursor = Math.max(0, filtered.length - 1);
   });
 
   $effect(() => {

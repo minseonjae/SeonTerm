@@ -170,7 +170,7 @@
     <div class="list">
       {#each rows as r, i (i)}
         {#if 'folder' in r}
-          <label class="row dir" class:off={!r.items.length} style:padding-left="{12 + r.depth * 22}px">
+          <label class="row" class:off={!r.items.length} style:padding-left="{12 + r.depth * 22}px">
             <input type="checkbox" checked={every(r.items)} indeterminate={some(r.items) && !every(r.items)} disabled={!r.items.length} onchange={(e) => set(r.items, e.currentTarget.checked)} />
             <i class="ti ti-folder"></i><b>{r.folder}</b>
           </label>

@@ -25,7 +25,7 @@ use tauri::Manager;
 
 use crate::cert_pin::{self, PinKind, PinnedCertVerifier};
 use crate::sftp::{
-    cancel_set, create_part_blocking, exists_error, format_permissions, format_time, is_cancelled, join, safe_local_name, FileEntry,
+    cancel_set, check_existing, create_part_blocking, exists_error, format_permissions, format_time, is_cancelled, join, not_cancelled, safe_local_name, FileEntry,
     RemoteItem, Tracker, TransferResult, CANCELLED, CHUNK, LOST,
 };
 use crate::AppState;
@@ -604,17 +604,6 @@ struct Raw {
     permissions: String,
 }
 
-/// 그레고리력 날짜 → 1970-01-01부터 날 수 (Howard Hinnant의 days-from-civil)
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
 /// MLSD 시각 "YYYYMMDDHHMMSS[.sss]" (UTC) → 유닉스 시간
 fn parse_mlsd_time(v: &str) -> Option<i64> {
     let d = v.get(..14)?;
@@ -622,7 +611,7 @@ fn parse_mlsd_time(v: &str) -> Option<i64> {
         return None;
     }
     let n = |r: std::ops::Range<usize>| d[r].parse::<i64>().ok();
-    let days = days_from_civil(n(0..4)?, n(4..6)?, n(6..8)?);
+    let days = crate::s3::sigv4::days_from_civil(n(0..4)?, n(4..6)?, n(6..8)?);
     Some(days * 86400 + n(8..10)? * 3600 + n(10..12)? * 60 + n(12..14)?)
 }
 
@@ -832,12 +821,7 @@ pub async fn delete(conn: Arc<FtpConn>, path: String, is_dir: bool) -> Result<()
 
 /// SFTP 작업 로그 한 줄 (blocking 스레드에서)
 fn log_blocking(app: &tauri::AppHandle, id: &str, msg: &str) {
-    let state = app.state::<AppState>();
-    let mut lm = state.ssh_log_manager.blocking_lock();
-    if lm.is_logging(id) {
-        let line = format!("[{}] {}\n", crate::ssh_logger::SshLogManager::timestamp(), msg);
-        lm.write_log(id, &line);
-    }
+    app.state::<AppState>().ssh_log_manager.blocking_lock().write_line(id, msg);
 }
 
 /// 전송 연결의 데이터 소켓에도 제한 시간을 건다 (액티브 모드로 받은 소켓 등)
@@ -848,11 +832,12 @@ fn stream_timeouts(s: &suppaftp::TransferStream<TlsSock>) {
 /// 원격 폴더 아래 모든 파일을 (원격 경로, 상대 경로, 크기)로, 폴더를 상대 경로로 모은다.
 /// 받을 때만 쓰므로 서버가 준 이름을 검사하고, 폴더를 가리키는 링크는 건너뛴다.
 /// 로컬 이름으로 쓸 수 없는 항목은 그 항목만(폴더면 그 안까지) 건너뛰고 `skipped`에 더한다
-fn walk_remote(c: &mut Client, root: &str, skipped: &mut usize) -> Result<(Vec<(String, String, u64)>, Vec<String>), OpErr> {
+fn walk_remote(c: &mut Client, root: &str, skipped: &mut usize, transfer_id: &str) -> Result<(Vec<(String, String, u64)>, Vec<String>), OpErr> {
     let mut files = Vec::new();
     let mut dirs = vec![String::new()];
     let mut stack = vec![(root.to_string(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
+        not_cancelled(transfer_id)?;
         for e in list_raw(c, &dir)? {
             if safe_local_name(&e.name).is_err() {
                 *skipped += 1;
@@ -861,6 +846,7 @@ fn walk_remote(c: &mut Client, root: &str, skipped: &mut usize) -> Result<(Vec<(
             let full = join(&dir, &e.name);
             let rel_path = if rel.is_empty() { e.name.clone() } else { format!("{}/{}", rel, e.name) };
             if e.is_link {
+                not_cancelled(transfer_id)?;
                 if link_is_dir(c, &full) {
                     *skipped += 1;
                     continue;
@@ -1055,7 +1041,7 @@ fn download_blocking(
         }
         if item.is_dir {
             let base = Path::new(local_dir.ok_or("No target folder")?).join(&name);
-            let (files, dirs) = walk_remote(c, &item.path, &mut skipped)?;
+            let (files, dirs) = walk_remote(c, &item.path, &mut skipped, transfer_id)?;
             make_dirs.extend(dirs.iter().map(|d| base.join(d)));
             jobs.extend(files.into_iter().map(|(r, rel, size)| (r, base.join(rel), size)));
         } else {
@@ -1063,6 +1049,7 @@ fn download_blocking(
                 (Some(f), 1) => PathBuf::from(f),
                 _ => Path::new(local_dir.ok_or("No target folder")?).join(&name),
             };
+            not_cancelled(transfer_id)?;
             let size = c.ftp.size(&item.path).map(|n| n as u64).unwrap_or(0);
             jobs.push((item.path.clone(), target, size));
         }
@@ -1070,14 +1057,8 @@ fn download_blocking(
     // 같은 이름의 로컬 파일이 있으면 먼저 묻는다 (다른 이름으로 저장은 저장 창이 이미 물어봄)
     let save_as = local_file.is_some() && items.len() == 1 && !items[0].is_dir;
     if !overwrite && !save_as {
-        let existing: Vec<String> = jobs
-            .iter()
-            .filter(|j| j.1.exists())
-            .map(|j| j.1.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
-            .collect();
-        if !existing.is_empty() {
-            return Err(exists_error(&existing).into());
-        }
+        not_cancelled(transfer_id)?;
+        check_existing(jobs.iter().map(|j| &j.1))?;
     }
     for d in &make_dirs {
         std::fs::create_dir_all(d).map_err(|e| format!("Failed to create {}: {}", d.display(), e))?;
@@ -1148,6 +1129,7 @@ fn upload_blocking(
         let mut listed: HashMap<String, HashSet<String>> = HashMap::new();
         let mut existing = Vec::new();
         for (_, remote, _) in &jobs {
+            not_cancelled(transfer_id)?;
             let (dir, name) = remote.rsplit_once('/').unwrap_or(("", remote));
             let dir = if dir.is_empty() { "/" } else { dir };
             if !listed.contains_key(dir) {
@@ -1170,6 +1152,7 @@ fn upload_blocking(
         }
     }
     for d in &make_dirs {
+        not_cancelled(transfer_id)?;
         // 이미 있으면 실패해도 무시
         let _ = c.ftp.mkdir(d);
     }

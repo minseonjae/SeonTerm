@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-use crate::session::{Folder, Session};
+use crate::session::{Folder, Session, SessionStore};
 use crate::AppState;
 
 #[derive(Serialize)]
@@ -90,7 +90,12 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
         return Err("Not a valid session file".into());
     };
 
-    let mut store = state.session_store.lock().await;
+    // 다 넣은 뒤 한 번만 저장한다
+    state.session_store.lock().await.change(|store| merge(store, raw_sessions, raw_folders))
+}
+
+/// 파일에서 읽은 항목들을 목록에 합친다
+fn merge(store: &mut SessionStore, raw_sessions: Vec<Value>, raw_folders: Vec<Value>) -> ImportResult {
     let mut result = ImportResult { added: 0, skipped: 0, invalid: 0, folders_added: 0 };
 
     // 폴더: 상위 폴더부터 차례로 처리. 같은 위치에 같은 이름이 있으면 재사용, 없으면 새로 만든다 (옛 id → 새 id)
@@ -154,8 +159,5 @@ pub async fn import_sessions(state: tauri::State<'_, AppState>, path: String) ->
         existing.insert(key);
         result.added += 1;
     }
-
-    // 다 넣은 뒤 한 번만 저장 (예전에는 항목마다 파일 전체를 다시 썼음)
-    store.save()?;
-    Ok(result)
+    result
 }

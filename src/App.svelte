@@ -40,8 +40,6 @@
   // 열린 탭·사이드바 폭 저장 (탭은 초기 복원이 끝난 뒤부터)
   $effect(() => {
     if (!app.ready) return;
-    void app.tabs.map((t) => t.id).join();
-    void app.activeId;
     app.persistTabs();
   });
   $effect(() => {
@@ -72,16 +70,8 @@
   });
 
   // 테마 적용 ('system'이면 OS 설정이 바뀔 때도 따라감)
-  let systemTick = $state(0);
   $effect(() => {
-    void systemTick;
     document.documentElement.dataset.theme = resolveTheme(app.settings.theme);
-  });
-  onMount(() => {
-    const mq = window.matchMedia('(prefers-color-scheme: light)');
-    const onChange = () => systemTick++;
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
   });
 
   // ── 창 크기·위치 기억 ─────────────────────────────
@@ -94,7 +84,6 @@
       // 창이 놓인 모니터의 작업 영역(메뉴 막대·Dock·작업 표시줄 제외)을 논리 크기로 구한다
       const mon = await currentMonitor();
       // 화면보다 큰 창이 되지 않게 줄인다 (창 테두리·제목 표시줄 여유 40px)
-      // 기준은 창이 놓일 모니터의 작업 영역(메뉴 막대·Dock·작업 표시줄 제외)
       const fitTo = (m: typeof mon) => {
         const area = m
           ? m.workArea.size.toLogical(m.scaleFactor)

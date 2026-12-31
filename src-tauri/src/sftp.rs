@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures_util::stream::{self, StreamExt};
 use russh_sftp::client::SftpSession;
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -34,7 +35,7 @@ impl SftpManager {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FileEntry {
     pub name: String,
     pub path: String,
@@ -156,11 +157,7 @@ pub(crate) async fn start_file_log(
 
 /// SFTP 작업 한 줄 기록 (로그가 꺼져 있으면 아무것도 안 함)
 pub(crate) async fn log(state: &tauri::State<'_, AppState>, id: &str, msg: &str) {
-    let mut lm = state.ssh_log_manager.lock().await;
-    if lm.is_logging(id) {
-        let line = format!("[{}] {}\n", crate::ssh_logger::SshLogManager::timestamp(), msg);
-        lm.write_log(id, &line);
-    }
+    state.ssh_log_manager.lock().await.write_line(id, msg);
 }
 
 /// 작업 결과를 기록하고 그대로 돌려준다
@@ -171,6 +168,9 @@ pub(crate) async fn log_result<T>(state: &tauri::State<'_, AppState>, id: &str, 
     }
     r
 }
+
+/// 목록에서 심볼릭 링크를 한꺼번에 몇 개씩 확인할지 (하나씩 하면 링크가 많은 폴더는 먼 서버에서 몇 초씩 걸린다)
+const LINK_PARALLEL: usize = 16;
 
 #[tauri::command]
 pub async fn sftp_list_dir(state: tauri::State<'_, AppState>, session_id: String, path: String) -> Result<Vec<FileEntry>, String> {
@@ -183,30 +183,31 @@ pub async fn sftp_list_dir(state: tauri::State<'_, AppState>, session_id: String
     let sftp = session(&state, &session_id).await?;
     let entries = sftp.read_dir(&path).await.map_err(|e| err("Failed to list directory", e))?;
 
-    let mut files: Vec<FileEntry> = Vec::new();
-    for entry in entries {
-        let name = entry.file_name();
-        if name == "." || name == ".." {
-            continue;
-        }
-        let full_path = join(&path, &name);
-        let meta = entry.metadata();
-        let mut is_dir = entry.file_type().is_dir();
-        // 심볼릭 링크는 가리키는 대상이 폴더인지 확인
-        if entry.file_type().is_symlink() {
-            if let Ok(target) = sftp.metadata(&full_path).await {
-                is_dir = target.is_dir();
+    let (sftp, path) = (&sftp, &path);
+    let mut files: Vec<FileEntry> = stream::iter(entries.filter(|e| !matches!(e.file_name().as_str(), "." | "..")))
+        .map(|entry| async move {
+            let name = entry.file_name();
+            let full_path = join(path, &name);
+            let meta = entry.metadata();
+            let mut is_dir = entry.file_type().is_dir();
+            // 심볼릭 링크는 가리키는 대상이 폴더인지 확인
+            if entry.file_type().is_symlink() {
+                if let Ok(target) = sftp.metadata(&full_path).await {
+                    is_dir = target.is_dir();
+                }
             }
-        }
-        files.push(FileEntry {
-            name,
-            path: full_path,
-            is_dir,
-            size: meta.size.unwrap_or(0),
-            modified: meta.mtime.map(|t| format_time(t as i64)).unwrap_or_default(),
-            permissions: format_permissions(meta.permissions.unwrap_or(0)),
-        });
-    }
+            FileEntry {
+                name,
+                path: full_path,
+                is_dir,
+                size: meta.size.unwrap_or(0),
+                modified: meta.mtime.map(|t| format_time(t as i64)).unwrap_or_default(),
+                permissions: format_permissions(meta.permissions.unwrap_or(0)),
+            }
+        })
+        .buffered(LINK_PARALLEL)
+        .collect()
+        .await;
 
     files.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(files)
@@ -233,6 +234,15 @@ pub fn sftp_cancel(transfer_id: String) {
 }
 
 pub(crate) const CANCELLED: &str = "CANCELLED";
+
+/// 취소했으면 오류로 멈춘다
+pub(crate) fn not_cancelled(transfer_id: &str) -> Result<(), String> {
+    if is_cancelled(transfer_id) {
+        Err(CANCELLED.into())
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RemoteItem {
@@ -333,21 +343,8 @@ fn part_path(local: &std::path::Path, n: u32) -> std::path::PathBuf {
 /// 임시 파일 이름을 몇 개까지 바꿔 가며 시도할지
 const PART_TRIES: u32 = 100;
 
-/// 받는 동안 쓸 임시 파일을 새로 만든다 (SFTP·S3용).
+/// 받는 동안 쓸 임시 파일을 새로 만든다.
 /// 같은 이름의 파일이 이미 있으면 사용자의 파일일 수 있으므로 덮어쓰지 않고 다른 이름("<이름>.1.part"…)을 쓴다.
-pub(crate) async fn create_part(local: &std::path::Path) -> Result<(std::path::PathBuf, tokio::fs::File), String> {
-    for n in 0..PART_TRIES {
-        let part = part_path(local, n);
-        match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&part).await {
-            Ok(f) => return Ok((part, f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Failed to create {}: {}", part.display(), e)),
-        }
-    }
-    Err(format!("Failed to create a temporary file for {}: too many .part files", local.display()))
-}
-
-/// create_part의 동기 버전 (FTP용, blocking 스레드에서)
 pub(crate) fn create_part_blocking(local: &std::path::Path) -> Result<(std::path::PathBuf, std::fs::File), String> {
     for n in 0..PART_TRIES {
         let part = part_path(local, n);
@@ -360,6 +357,26 @@ pub(crate) fn create_part_blocking(local: &std::path::Path) -> Result<(std::path
     Err(format!("Failed to create a temporary file for {}: too many .part files", local.display()))
 }
 
+/// create_part_blocking을 작업 스레드에서 (SFTP·S3용)
+pub(crate) async fn create_part(local: &std::path::Path) -> Result<(std::path::PathBuf, tokio::fs::File), String> {
+    let local = local.to_path_buf();
+    let (part, f) = tokio::task::spawn_blocking(move || create_part_blocking(&local)).await.map_err(|e| format!("Internal error: {}", e))??;
+    Ok((part, tokio::fs::File::from_std(f)))
+}
+
+/// 받을 자리에 같은 이름의 파일이 있으면 덮어쓸지 묻게 하는 오류를 돌려준다
+pub(crate) fn check_existing<'a>(targets: impl Iterator<Item = &'a std::path::PathBuf>) -> Result<(), String> {
+    let existing: Vec<String> = targets
+        .filter(|p| p.exists())
+        .map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+        .collect();
+    if existing.is_empty() {
+        Ok(())
+    } else {
+        Err(exists_error(&existing))
+    }
+}
+
 /// 서버가 "그런 파일·폴더가 없다"고 분명히 답한 오류인지
 fn is_not_found(e: &russh_sftp::client::error::Error) -> bool {
     matches!(e, russh_sftp::client::error::Error::Status(s) if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile)
@@ -369,16 +386,19 @@ fn is_not_found(e: &russh_sftp::client::error::Error) -> bool {
 /// `check_names`: 받기처럼 로컬에 파일을 만들 때만 서버가 준 이름을 검사한다 (삭제에는 필요 없음)
 /// 받기에서 로컬 이름으로 쓸 수 없는 항목은 그 항목만(폴더면 그 안까지) 건너뛰고 `skipped`에 더한다.
 /// 하위의 심볼릭 링크는 따라가지 않는다: 삭제는 링크만 지우고, 받기는 폴더를 가리키는 링크를 건너뛴다(건너뛴 수는 `skipped`에 더함).
+/// `transfer_id`: 목록을 만드는 사이에 취소하면 멈춘다 (삭제는 빈 글)
 async fn walk_remote(
     sftp: &SftpSession,
     root: &str,
     check_names: bool,
     skipped: &mut usize,
+    transfer_id: &str,
 ) -> Result<(Vec<(String, String, u64)>, Vec<String>), String> {
     let mut files = Vec::new();
     let mut dirs = vec![String::new()];
     let mut stack = vec![(root.to_string(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
+        not_cancelled(transfer_id)?;
         let entries = sftp.read_dir(&dir).await.map_err(|e| err(&format!("Failed to list {}", dir), e))?;
         for e in entries {
             let name = e.file_name();
@@ -393,6 +413,7 @@ async fn walk_remote(
             let rel_path = if rel.is_empty() { name.clone() } else { format!("{}/{}", rel, name) };
             // 받기: 폴더를 가리키는 링크는 파일처럼 열면 실패하므로 건너뛴다
             if check_names && e.file_type().is_symlink() {
+                not_cancelled(transfer_id)?;
                 if matches!(sftp.metadata(&full).await, Ok(m) if m.is_dir()) {
                     *skipped += 1;
                     continue;
@@ -590,7 +611,7 @@ async fn download_inner(
         }
         if item.is_dir {
             let base = std::path::Path::new(local_dir.ok_or("No target folder")?).join(&name);
-            let (files, dirs) = walk_remote(&sftp, &item.path, true, &mut skipped).await?;
+            let (files, dirs) = walk_remote(&sftp, &item.path, true, &mut skipped, transfer_id).await?;
             make_dirs.extend(dirs.iter().map(|d| base.join(d)));
             jobs.extend(files.into_iter().map(|(r, rel, size)| (r, base.join(rel), size)));
         } else {
@@ -598,6 +619,7 @@ async fn download_inner(
                 (Some(f), 1) => std::path::PathBuf::from(f),
                 _ => std::path::Path::new(local_dir.ok_or("No target folder")?).join(&name),
             };
+            not_cancelled(transfer_id)?;
             let size = sftp.metadata(&item.path).await.ok().and_then(|m| m.size).unwrap_or(0);
             jobs.push((item.path.clone(), target, size));
         }
@@ -605,14 +627,8 @@ async fn download_inner(
     // 같은 이름의 로컬 파일이 있으면 먼저 묻는다 (다른 이름으로 저장은 저장 창이 이미 물어봄)
     let save_as = local_file.is_some() && items.len() == 1 && !items[0].is_dir;
     if !overwrite && !save_as {
-        let existing: Vec<String> = jobs
-            .iter()
-            .filter(|j| j.1.exists())
-            .map(|j| j.1.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
-            .collect();
-        if !existing.is_empty() {
-            return Err(exists_error(&existing));
-        }
+        not_cancelled(transfer_id)?;
+        check_existing(jobs.iter().map(|j| &j.1))?;
     }
     for d in &make_dirs {
         tokio::fs::create_dir_all(d).await.map_err(|e| format!("Failed to create {}: {}", d.display(), e))?;
@@ -743,6 +759,7 @@ async fn upload_inner(
         let mut listed: HashMap<String, Option<HashSet<String>>> = HashMap::new();
         let mut existing = Vec::new();
         for (_, remote, _) in &jobs {
+            not_cancelled(transfer_id)?;
             let (dir, name) = remote.rsplit_once('/').unwrap_or(("", remote));
             let dir = if dir.is_empty() { "/" } else { dir };
             if !listed.contains_key(dir) {
@@ -771,6 +788,7 @@ async fn upload_inner(
         }
     }
     for d in &make_dirs {
+        not_cancelled(transfer_id)?;
         // 이미 있으면 실패해도 무시
         let _ = sftp.create_dir(d).await;
     }
@@ -811,7 +829,7 @@ pub async fn sftp_delete(state: tauri::State<'_, AppState>, session_id: String, 
         // 폴더를 가리키는 링크는 목록에 폴더로 보이지만, 링크만 지워야 한다 (대상 내용은 건드리지 않음)
         let is_link = sftp.symlink_metadata(&path).await.map(|m| m.is_symlink()).unwrap_or(false);
         if is_dir && !is_link {
-            let (files, mut dirs) = walk_remote(&sftp, &path, false, &mut 0).await?;
+            let (files, mut dirs) = walk_remote(&sftp, &path, false, &mut 0, "").await?;
             for (f, _, _) in files {
                 sftp.remove_file(&f).await.map_err(|e| err(&format!("Failed to delete {}", f), e))?;
             }

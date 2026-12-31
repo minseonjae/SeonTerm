@@ -19,7 +19,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::sftp::{
-    cancel_set, create_part, exists_error, format_time, is_cancelled, log, log_result, safe_local_name, FileEntry, RemoteItem,
+    cancel_set, check_existing, create_part, exists_error, format_time, is_cancelled, log, log_result, not_cancelled, safe_local_name, FileEntry, RemoteItem,
     Tracker, TransferResult, CANCELLED,
 };
 use crate::AppState;
@@ -690,7 +690,7 @@ impl S3Conn {
             let region = self.region_for(bucket);
             let (scheme, host, uri) = self.target(bucket, key, &region)?;
             let cq = sigv4::canonical_query(&query);
-            let b = body.as_ref().map(|b| b.as_slice()).unwrap_or(&[]);
+            let b = body.as_deref().unwrap_or(&[]);
             let payload_hash = if b.is_empty() {
                 EMPTY_SHA256.to_string()
             } else if unsigned && scheme == "https" {
@@ -1262,6 +1262,8 @@ pub async fn delete(c: Arc<S3Conn>, path: String, is_dir: bool) -> Result<(), St
             return Err(format!("Bucket {} is not empty. Delete its contents first.", bucket));
         }
         c.send(Req::new(Method::DELETE, Some(&bucket), "")).await?;
+        // 같은 이름으로 다른 리전에 다시 만들 수 있다
+        c.regions.lock().unwrap_or_else(|e| e.into_inner()).remove(&bucket);
         return Ok(());
     }
     if is_dir {
@@ -1423,7 +1425,7 @@ async fn download_inner(
             let base = Path::new(local_dir.ok_or("No target folder")?).join(&name);
             make_dirs.push(base.clone());
             let prefix = dir_prefix(&key);
-            for o in c.list_all(&bucket, &prefix).await? {
+            for o in cancellable(transfer_id, c.list_all(&bucket, &prefix)).await?? {
                 // 접두어로 시작하지 않는 키(비정상 응답)는 어디에 둘지 알 수 없어 건너뛴다
                 let Some(rel) = o.key.strip_prefix(prefix.as_str()) else {
                     skipped += 1;
@@ -1454,21 +1456,15 @@ async fn download_inner(
                 (Some(f), 1) => PathBuf::from(f),
                 _ => Path::new(local_dir.ok_or("No target folder")?).join(&name),
             };
-            let size = c.head_object(&bucket, &key).await.ok().flatten().unwrap_or(0);
+            let size = cancellable(transfer_id, c.head_object(&bucket, &key)).await?.ok().flatten().unwrap_or(0);
             jobs.push((bucket, key, target, size));
         }
     }
     // 같은 이름의 로컬 파일이 있으면 먼저 묻는다 (다른 이름으로 저장은 저장 창이 이미 물어봄)
     let save_as = local_file.is_some() && items.len() == 1 && !items[0].is_dir;
     if !overwrite && !save_as {
-        let existing: Vec<String> = jobs
-            .iter()
-            .filter(|j| j.2.exists())
-            .map(|j| j.2.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
-            .collect();
-        if !existing.is_empty() {
-            return Err(exists_error(&existing));
-        }
+        not_cancelled(transfer_id)?;
+        check_existing(jobs.iter().map(|j| &j.2))?;
     }
     make_dirs.sort();
     make_dirs.dedup();
@@ -1519,24 +1515,8 @@ async fn download_inner(
 /// 폴더(접두어)에 있는 이름들 (파일과 폴더)
 async fn names_in(c: &S3Conn, bucket: &str, prefix: &str) -> Result<HashSet<String>, S3Err> {
     let (objs, prefixes) = c.list_objects(bucket, prefix, true, None).await?;
-    let mut names = HashSet::new();
-    for o in objs {
-        if let Some(rest) = o.key.strip_prefix(prefix) {
-            let n = rest.trim_end_matches('/');
-            if !n.is_empty() {
-                names.insert(n.to_string());
-            }
-        }
-    }
-    for p in prefixes {
-        if let Some(rest) = p.strip_prefix(prefix) {
-            let n = rest.trim_end_matches('/');
-            if !n.is_empty() {
-                names.insert(n.to_string());
-            }
-        }
-    }
-    Ok(names)
+    let paths = objs.into_iter().map(|o| o.key).chain(prefixes);
+    Ok(paths.filter_map(|p| p.strip_prefix(prefix).map(|n| n.trim_end_matches('/').to_string())).filter(|n| !n.is_empty()).collect())
 }
 
 /// 로컬 파일·폴더들을 원격 폴더(remote_dir)로 올린다 (sftp_upload와 같은 규칙)
@@ -1579,7 +1559,7 @@ async fn upload_inner(
             let (dir, name) = remote.rsplit_once('/').unwrap_or(("", remote));
             if !listed.contains_key(dir) {
                 let names = match split(dir) {
-                    (Some(b), k) => match names_in(c, &b, &dir_prefix(&k)).await {
+                    (Some(b), k) => match cancellable(transfer_id, names_in(c, &b, &dir_prefix(&k))).await? {
                         Ok(n) => n,
                         // 목록 권한이 없는 키(올리기만 되는 키 등, 403)나 없는 버킷(404)은 확인할 방법이 없다.
                         // 정상 올리기가 막히지 않게 겹치는 것이 없는 것으로 본다 (S3는 없는 폴더의 목록을 오류가 아니라 빈 목록으로 준다)
@@ -1595,6 +1575,7 @@ async fn upload_inner(
                 existing.push(name.to_string());
             }
         }
+        not_cancelled(transfer_id)?;
         if !existing.is_empty() {
             return Err(exists_error(&existing));
         }

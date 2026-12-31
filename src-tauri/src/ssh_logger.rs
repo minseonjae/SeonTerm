@@ -215,8 +215,15 @@ impl SshLogManager {
         self.logs.contains_key(session_id)
     }
 
+    /// 파일 전송 작업 한 줄 (로그가 꺼져 있으면 아무것도 안 함)
+    pub fn write_line(&mut self, session_id: &str, msg: &str) {
+        if self.is_logging(session_id) {
+            self.write_log(session_id, &format!("[{}] {}\n", Self::timestamp(), msg));
+        }
+    }
+
     /// "YYYY-MM-DD HH:MM:SS" (이 PC의 시간대)
-    pub fn timestamp() -> String {
+    fn timestamp() -> String {
         let (y, m, d, h, min, s) = local_now();
         format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, h, min, s)
     }
@@ -367,21 +374,12 @@ pub fn set_utc_offset(minutes: i32) {
     UTC_OFFSET_MIN.store(minutes.clamp(-14 * 60, 14 * 60), Ordering::Relaxed);
 }
 
-/// 유닉스 시간(초) → 이 PC 시간대의 (년, 월, 일, 시, 분, 초). 날짜 계산은 Howard Hinnant의 civil-from-days
+/// 유닉스 시간(초) → 이 PC 시간대의 (년, 월, 일, 시, 분, 초)
 pub fn local_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let local = secs + i64::from(UTC_OFFSET_MIN.load(Ordering::Relaxed)) * 60;
-    let days = local.div_euclid(86400);
+    let local = secs + utc_offset_secs();
+    let (y, m, d) = crate::s3::sigv4::civil_from_days(local.div_euclid(86400));
     let rem = local.rem_euclid(86400);
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    (y, m as u32, d as u32, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
 }
 
 /// 이 PC의 UTC 기준 시차(초)

@@ -101,7 +101,7 @@
         });
         r.addEventListener('disconnect', async () => {
           clearTimeout(timer);
-          askPw = null;
+          if (askPw === r) askPw = null; // 앞 연결이 늦게 닫히며 새 연결의 비밀번호 칸을 지우지 않게
           if (!connected) reject(new Error(await failReason(t('vnc.closed'))));
           else {
             app.setStatus(id, 'disconnected');
@@ -166,7 +166,6 @@
   $effect(() => {
     if (visible && rfb && app.activeId === id) {
       requestAnimationFrame(() => {
-        window.dispatchEvent(new Event('resize'));
         if (canTakeFocus()) rfb?.focus();
       });
     }
@@ -175,16 +174,10 @@
 
 <div class="vnc" role="presentation" data-remote-input={tab.status === 'connected' ? '' : undefined} onkeydowncapture={onKeydown} onfocusin={syncClipboard} onmouseenter={syncClipboard}>
   <div class="screen" bind:this={screen}></div>
-  {#if closedReason}
-    <div class="closed">
-      <span>{closedReason}</span>
-      <button class="btn" onclick={connect}><i class="ti ti-refresh"></i>{t('conn.retry')}</button>
-    </div>
-  {/if}
   {#if askPw && tab.session}
     <CredentialsForm session={tab.session} passwordOnly onsubmit={submitPw} />
   {:else}
-    <ConnOverlay {tab} onretry={connect} />
+    <ConnOverlay {tab} closed={closedReason} onretry={connect} />
   {/if}
 </div>
 
@@ -201,17 +194,5 @@
     min-width: 0;
     min-height: 0;
     overflow: hidden;
-  }
-  .closed {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-    background: rgba(0, 0, 0, 0.75);
-    color: var(--text-strong);
-    z-index: 4;
   }
 </style>

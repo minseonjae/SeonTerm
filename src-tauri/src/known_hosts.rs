@@ -4,6 +4,7 @@
 //! - 같은 이름의 줄 가운데 하나라도 키가 같으면 아는 서버다. 종류가 다른 키만 적혀 있어도 "바뀜"이다
 //! - `@revoked`로 적힌 키를 내미는 서버에는 접속하지 않는다. `@revoked`·`@cert-authority` 줄은 고치지 않는다
 
+use crate::import::matches_glob;
 use hmac::{Hmac, KeyInit, Mac};
 use russh::keys::ssh_key::known_hosts::HostPatterns;
 use russh::keys::{parse_public_key_base64, Algorithm, HashAlg, PublicKey};
@@ -56,8 +57,8 @@ pub fn fingerprint(key: &PublicKey) -> String {
 }
 
 /// ssh가 화면에 적는 것과 같은 짧은 종류 이름
-pub fn algo_label(key: &PublicKey) -> String {
-    match key.algorithm() {
+pub fn algo_label(algo: &Algorithm) -> String {
+    match algo {
         Algorithm::Ed25519 => "ED25519".into(),
         Algorithm::Ecdsa { .. } => "ECDSA".into(),
         Algorithm::Rsa { .. } => "RSA".into(),
@@ -115,17 +116,6 @@ fn parse(raw: &[u8]) -> Option<Entry> {
     Some(Entry { marker, hosts, key })
 }
 
-/// `*`와 `?`가 든 이름 견주기
-fn glob(name: &[u8], pattern: &[u8]) -> bool {
-    match (pattern.first(), name.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => glob(name, &pattern[1..]) || (!name.is_empty() && glob(&name[1..], pattern)),
-        (Some(b'?'), Some(_)) => glob(&name[1..], &pattern[1..]),
-        (Some(a), Some(b)) if a == b => glob(&name[1..], &pattern[1..]),
-        _ => false,
-    }
-}
-
 fn hit(hosts: &str, name: &str) -> Hit {
     if hosts.starts_with('|') {
         let Ok(HostPatterns::HashedName { salt, hash }) = hosts.parse() else { return Hit::No };
@@ -136,12 +126,12 @@ fn hit(hosts: &str, name: &str) -> Hit {
     for p in hosts.split(',') {
         let p = p.to_lowercase();
         if let Some(not) = p.strip_prefix('!') {
-            if glob(name.as_bytes(), not.as_bytes()) {
+            if matches_glob(name, not) {
                 return Hit::No;
             }
         } else if p == name {
             found = Hit::Exact;
-        } else if found == Hit::No && glob(name.as_bytes(), p.as_bytes()) {
+        } else if found == Hit::No && matches_glob(name, &p) {
             found = Hit::Pattern;
         }
     }
@@ -173,7 +163,7 @@ pub fn state(files: &[PathBuf], name: &str, offered: impl Fn(&PublicKey) -> bool
                 Marker::None => old.push(SavedKey {
                     file: file.clone(),
                     line: i + 1,
-                    algo: algo_label(&key),
+                    algo: algo_label(&key.algorithm()),
                     fp: fingerprint(&key),
                     pattern: hit == Hit::Pattern,
                 }),

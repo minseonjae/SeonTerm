@@ -76,7 +76,7 @@ fn compose_hangul(s: &str) -> String {
                 continue;
             }
             // 받침 없는 음절 + 종성
-            if (0xAC00..=0xD7A3).contains(&l) && (l - 0xAC00) % 28 == 0 && (0x11A8..=0x11C2).contains(&u) {
+            if (0xAC00..=0xD7A3).contains(&l) && (l - 0xAC00).is_multiple_of(28) && (0x11A8..=0x11C2).contains(&u) {
                 *out.last_mut().unwrap() = char::from_u32(l + (u - 0x11A7)).unwrap_or(c);
                 continue;
             }

@@ -58,7 +58,7 @@ fn tool_args(o: &AiOptions) -> Option<(&'static str, Vec<String>)> {
 #[tauri::command]
 pub async fn ai_command(options: AiOptions) -> Result<ShellInfo, String> {
     let (program, args) = tool_args(&options).ok_or("AI_UNKNOWN_TOOL|")?;
-    let dir = project_dir(&options.dir)?.to_string_lossy().to_string();
+    let dir = check_dir(options.dir).await?.to_string_lossy().to_string();
     Ok(wrap(program, args, dir, options.missing))
 }
 
@@ -91,7 +91,7 @@ pub const OUTER_SESSION: [&str; 22] = [
 ];
 
 /// 프로젝트 폴더의 전체 경로. 없는 폴더를 그대로 넘기면 portable-pty가 말없이 홈 폴더에서 켜므로 먼저 확인한다
-pub fn project_dir(path: &str) -> Result<PathBuf, String> {
+fn project_dir(path: &str) -> Result<PathBuf, String> {
     // Windows 탐색기의 [경로로 복사]는 큰따옴표로 감싸서 준다
     let path = path.trim().trim_matches('"').trim();
     let dir = crate::ssh_client::expand_home(path);
@@ -102,10 +102,15 @@ pub fn project_dir(path: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// 프로젝트 폴더가 있는지 확인한다 (세션을 저장할 때). 끊긴 네트워크 폴더는 답이 늦으므로 작업 스레드에서 본다
+/// project_dir를 작업 스레드에서. 끊긴 네트워크 폴더는 답이 늦어서 그대로 기다리면 다른 탭까지 멈칫한다
+pub async fn check_dir(path: String) -> Result<PathBuf, String> {
+    tauri::async_runtime::spawn_blocking(move || project_dir(&path)).await.map_err(|e| e.to_string())?
+}
+
+/// 프로젝트 폴더가 있는지 확인한다 (세션을 저장할 때)
 #[tauri::command]
 pub async fn check_project_dir(path: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || project_dir(&path).map(|_| ())).await.map_err(|e| e.to_string())?
+    check_dir(path).await.map(|_| ())
 }
 
 /// zsh와 bash가 똑같이 읽는 글만 쓴다. 폴더와 인자는 글에 끼워 넣지 않고 따로 넘겨서 특수 문자가 들어 있어도 그대로 전달된다.

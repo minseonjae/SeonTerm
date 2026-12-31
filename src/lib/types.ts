@@ -309,10 +309,8 @@ export const KIND_ICONS: Record<TabKind, string> = {
   vnc: 'ti-screen-share',
 };
 
-/** 세션 종류 고르기 버튼의 순서와 아이콘 (도구 모음·세션 창·일괄 생성 창에서 같이 쓴다) */
-export const SESSION_TYPES: readonly { type: SessionType; icon: string }[] = (['SSH', 'SFTP', 'FTP', 'S3', 'RDP', 'VNC'] as const).map(
-  (type) => ({ type, icon: KIND_ICONS[kindOf(type)] }),
-);
+/** 세션 종류를 고르는 메뉴와 단추의 순서 */
+export const SESSION_TYPES: readonly SessionType[] = ['SSH', 'SFTP', 'FTP', 'S3', 'RDP', 'VNC'];
 
 /** 탭·세션의 아이콘, 색 이름, 종류 표시. AI는 도구마다 다르다 (이 버전이 모르는 도구면 공통 모양) */
 export function lookOf(kind: TabKind, session?: Session | null): { icon: string; tone: string; tag: string } {

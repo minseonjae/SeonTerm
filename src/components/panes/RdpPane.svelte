@@ -338,8 +338,8 @@
 
   /** 여러 키를 순서대로 누르고 거꾸로 뗀다 (예: Ctrl+Alt+Del) */
   function sendCombo(codes: string[]) {
-    for (const code of codes) send({ type: 'key', code, key: '', down: true });
-    for (const code of [...codes].reverse()) send({ type: 'key', code, key: '', down: false });
+    for (const code of codes) send({ type: 'key', code, down: true });
+    for (const code of [...codes].reverse()) send({ type: 'key', code, down: false });
     canvas.focus();
   }
 
@@ -529,16 +529,10 @@
       {/if}
     </div>
   {/if}
-  {#if closedReason}
-    <div class="closed">
-      <span>{closedReason}</span>
-      <button class="btn" onclick={connect}><i class="ti ti-refresh"></i>{t('conn.retry')}</button>
-    </div>
-  {/if}
   {#if !creds && tab.session}
     <CredentialsForm session={tab.session} onsubmit={submitCreds} />
   {:else}
-    <ConnOverlay {tab} onretry={connect} />
+    <ConnOverlay {tab} closed={closedReason} onretry={connect} />
   {/if}
 </div>
 
@@ -594,17 +588,5 @@
   }
   .clipbar .btn {
     flex: none;
-  }
-  .closed {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-    background: rgba(0, 0, 0, 0.75);
-    color: var(--text-strong);
-    z-index: 4;
   }
 </style>

@@ -1,16 +1,15 @@
 // 앱 테마(다크/라이트/시스템)와 터미널 색 구성
 import type { ITheme } from '@xterm/xterm';
+import { MediaQuery } from 'svelte/reactivity';
 
 export type ResolvedTheme = 'dark' | 'light';
 
-/** 설정값('dark'|'light'|'system') → 실제 적용할 테마 */
+const osLight = new MediaQuery('(prefers-color-scheme: light)');
+
+/** 설정값('dark'|'light'|'system') → 실제 적용할 테마. $effect·$derived에서 부르면 OS 설정이 바뀔 때 다시 계산된다 */
 export function resolveTheme(setting: string): ResolvedTheme {
   if (setting === 'light' || setting === 'dark') return setting;
-  try {
-    return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-  } catch {
-    return 'dark';
-  }
+  return osLight.current ? 'light' : 'dark';
 }
 
 export const TERMINAL_THEMES: Record<ResolvedTheme, ITheme> = {

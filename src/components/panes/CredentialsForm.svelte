@@ -25,8 +25,8 @@
     onsubmit(username.trim(), password);
   }
 
-  function focus(el: HTMLInputElement) {
-    setTimeout(() => namingTab() || modalOpen() || el.focus(), 30);
+  function focus(el: HTMLInputElement, on: boolean) {
+    if (on) setTimeout(() => namingTab() || modalOpen() || el.focus(), 30);
   }
 </script>
 
@@ -42,20 +42,12 @@
     {#if !passwordOnly}
       <label>
         <span>{isS3 ? t('s3.accessKeyShort') : t('dlg.user')}</span>
-        {#if session.username}
-          <input bind:value={username} spellcheck="false" />
-        {:else}
-          <input bind:value={username} spellcheck="false" use:focus />
-        {/if}
+        <input bind:value={username} spellcheck="false" use:focus={!session.username} />
       </label>
     {/if}
     <label>
       <span>{isS3 ? t('s3.secretKeyShort') : t('dlg.password')}</span>
-      {#if session.username || passwordOnly}
-        <input type="password" bind:value={password} use:focus />
-      {:else}
-        <input type="password" bind:value={password} />
-      {/if}
+      <input type="password" bind:value={password} use:focus={!!session.username || passwordOnly} />
     </label>
     <button class="btn primary" type="submit" disabled={(!passwordOnly && !username.trim()) || (isS3 && !password.trim())}><i class="ti ti-plug-connected"></i>{t('dlg.connect')}</button>
   </form>

@@ -84,7 +84,7 @@ impl client::Handler for CheckingHandler {
         if self.policy == HostKeyPolicy::KnownOnly {
             anyhow::bail!("Host key of {} {}", id, if changed { "has changed" } else { "is not in known_hosts" });
         }
-        let (fp, algo) = (key_fingerprint(&server_key), known_hosts::algo_label(&server_key));
+        let (fp, algo) = (key_fingerprint(&server_key), known_hosts::algo_label(&server_key.algorithm()));
         pending().lock().unwrap().insert(name, server_key);
         anyhow::bail!("HOSTKEY_{}|{}|{}|{}|{}", if changed { "CHANGED" } else { "UNKNOWN" }, self.host, self.port, fp, algo)
     }
@@ -146,18 +146,10 @@ const CIPHERS: &[cipher::Name] = &[
 fn key_order(host: &str, port: u16) -> Vec<Algorithm> {
     let saved = match known_hosts::state(&known_hosts::default_files(), &known_hosts::host_name(host, port), |_| false) {
         Ok(State::Changed(keys)) => keys.into_iter().map(|k| k.algo).collect(),
-        _ => vec![],
+        _ => Vec::<String>::new(),
     };
     let mut list = Preferred::DEFAULT.key.to_vec();
-    list.sort_by_key(|a| {
-        let label = match a {
-            Algorithm::Rsa { .. } => "RSA",
-            Algorithm::Ecdsa { .. } => "ECDSA",
-            Algorithm::Ed25519 => "ED25519",
-            _ => a.as_str(),
-        };
-        !saved.iter().any(|s| s == label)
-    });
+    list.sort_by_key(|a| !saved.contains(&known_hosts::algo_label(a)));
     list
 }
 

@@ -2,6 +2,7 @@
   // 세션·폴더를 옮길 폴더를 고르는 창 (폴더가 많아도 검색해서 고른다)
   import { app } from '../lib/state.svelte';
   import { t } from '../lib/i18n';
+  import { folded } from '../lib/types';
   import Modal from './Modal.svelte';
 
   let { pick }: { pick: NonNullable<typeof app.movePick> } = $props();
@@ -39,9 +40,9 @@
 
   // 검색 중에는 경로 전체를 보여 주고 들여쓰기를 없앤다
   const shown = $derived.by(() => {
-    const q = query.trim().toLowerCase();
+    const q = folded(query.trim());
     const list = rows.filter((r) => !excluded.has(r.id));
-    return q ? list.filter((r) => r.path.toLowerCase().includes(q)) : list;
+    return q ? list.filter((r) => folded(r.path).includes(q)) : list;
   });
 
   // 방향키로 움직이면 고른 줄이 보이게 스크롤
@@ -54,8 +55,9 @@
 
   function choose(r: Row) {
     if (r.id === pick.current) return;
+    const move = pick.pick; // 창을 닫으면 pick도 없어진다
     close();
-    pick.pick(r.id);
+    move(r.id);
   }
 
   function onKeydown(e: KeyboardEvent) {
@@ -68,7 +70,7 @@
       cursor = Math.max(cursor - 1, 0);
     } else if (e.key === 'Enter' && shown[cursor]) {
       e.preventDefault();
-      choose(shown[cursor]);
+      if (!e.repeat) choose(shown[cursor]); // 메뉴에서 이 창을 연 Enter가 이어져 첫 폴더(맨 위)로 옮기지 않게
     }
   }
 </script>

@@ -24,7 +24,7 @@
 
   const MAX = 256;
   // S3는 IP 범위로 만들 대상이 아니므로(엔드포인트·키로 접속) 종류 목록에서 뺀다
-  const BULK_TYPES = SESSION_TYPES.filter((tp) => tp.type !== 'S3');
+  const BULK_TYPES = SESSION_TYPES.filter((tp) => tp !== 'S3');
 
   function parseIp(s: string): number[] | null {
     const parts = s.trim().split('.');
@@ -111,7 +111,7 @@
   <div class="form">
     <div class="types" role="radiogroup">
       {#each BULK_TYPES as tp}
-        <button class="type" class:on={type === tp.type} role="radio" aria-checked={type === tp.type} onclick={() => pickType(tp.type)}>{tp.type}</button>
+        <button class="type" class:on={type === tp} role="radio" aria-checked={type === tp} onclick={() => pickType(tp)}>{tp}</button>
       {/each}
     </div>
     <div class="row">

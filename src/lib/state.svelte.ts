@@ -96,8 +96,8 @@ interface AskState {
   resolve: (v: string | null) => void;
 }
 
-/** 터미널 탭이 등록하는 입력 처리기 (동시 입력 시 다른 탭에서도 호출됨) */
-/** fromSelf: 이 탭에서 직접 친 입력인지 (false면 동시입력으로 다른 탭에서 온 것) */
+/** 터미널 탭이 등록하는 입력 처리기 (동시 입력 시 다른 탭에서도 호출됨).
+ *  fromSelf: 이 탭에서 직접 친 입력인지 (false면 동시입력으로 다른 탭에서 온 것) */
 type InputHandler = (data: string, fromSelf: boolean) => void;
 
 /** 로그인한 터미널에서 커서가 있는 줄의 상태:
@@ -176,7 +176,6 @@ export const localStore = {
 };
 
 const RECENT_MAX = 15;
-
 
 let tabSeq = 0;
 let toastSeq = 0;
@@ -432,7 +431,7 @@ class AppStore {
   newSessionItems(folder: string, mode: 'new' | 'quick' = 'new'): MenuItem[] {
     return [
       { head: t('sb.newSession') },
-      ...SESSION_TYPES.map(({ type }) => this.typeItem(type, () => (this.dialog = mode === 'new' ? { mode, type, folder } : { mode, type }))),
+      ...SESSION_TYPES.map((type) => this.typeItem(type, () => (this.dialog = mode === 'new' ? { mode, type, folder } : { mode, type }))),
       { divider: true },
       ...AI_TOOLS.map((tool) => ({
         label: tool.name,
@@ -615,11 +614,17 @@ class AppStore {
     await this.store(() => api.deleteSessions(list.map((s) => s.id)));
   }
 
-  /** 여러 세션을 한 폴더로 이동 */
-  async moveSessions(ids: string[], folder: string) {
+  /** 세션들을 folder로 옮겨 targetId 세션의 앞(before)/뒤(after)에 원래 순서대로 놓는다 (없으면 맨 뒤) */
+  async moveSessions(ids: string[], folder: string, targetId?: string, position: 'before' | 'after' = 'before') {
     const moving = new Set(ids);
-    const picked = this.sessions.filter((s) => moving.has(s.id)).map((s) => ({ ...s, folder }));
-    await this.saveOrder([...this.sessions.filter((s) => !moving.has(s.id)).map((s) => ({ ...s })), ...picked]);
+    if (targetId && moving.has(targetId)) return;
+    const list = this.sessions.filter((s) => !moving.has(s.id)).map((s) => ({ ...s }));
+    const moved = this.sessions.filter((s) => moving.has(s.id)).map((s) => ({ ...s, folder }));
+    if (!moved.length) return;
+    let to = targetId ? list.findIndex((s) => s.id === targetId) : -1;
+    if (to !== -1 && position === 'after') to++;
+    list.splice(to === -1 ? list.length : to, 0, ...moved);
+    await this.saveOrder(list);
   }
 
   /** 세션 목록 순서대로 순서 번호를 1부터 매기고, 순서나 폴더가 바뀐 세션만 한 번에 저장 */
@@ -1289,21 +1294,6 @@ class AppStore {
   }
 
   /**
-   * 세션을 folder로 옮긴다. targetId가 있으면 그 세션의 앞(before)/뒤(after)에, 없으면 맨 뒤에.
-   */
-  async moveSession(sessionId: string, folder: string, targetId?: string, position: 'before' | 'after' = 'before') {
-    const list = this.sessions.map((s) => ({ ...s }));
-    const from = list.findIndex((s) => s.id === sessionId);
-    if (from === -1 || sessionId === targetId) return;
-    const [moved] = list.splice(from, 1);
-    moved.folder = folder;
-    let to = targetId ? list.findIndex((s) => s.id === targetId) : -1;
-    if (to !== -1 && position === 'after') to++;
-    list.splice(to === -1 ? list.length : to, 0, moved);
-    await this.saveOrder(list);
-  }
-
-  /**
    * 폴더를 parent 아래로 옮긴다. targetId(같은 parent 안의 폴더)가 있으면 그 앞/뒤에, 없으면 맨 뒤에.
    * 같은 parent 안 형제 폴더들의 순서 번호를 1부터 다시 매긴다.
    */
@@ -1386,7 +1376,7 @@ class AppStore {
   // ── 세션 내보내기 / 불러오기 ──────────────────
   async exportSessions(includePasswords: boolean) {
     if (includePasswords && !(await this.confirm(t('xfer.pwWarning')))) return;
-    const date = new Date().toISOString().slice(0, 10);
+    const date = new Date().toLocaleDateString('sv-SE'); // 이 PC의 날짜, YYYY-MM-DD
     const path = await saveFile({
       defaultPath: `seonterm-sessions-${date}.json`,
       filters: [{ name: 'SeonTerm sessions', extensions: ['json'] }],
@@ -1519,21 +1509,6 @@ class AppStore {
     return new Promise((resolve) => {
       this.showAsk({ kind: 'prompt', message, value, danger: false, resolve });
     });
-  }
-
-  /**
-   * 여러 세션을 folder로 옮겨 targetId 세션의 앞(before)/뒤(after)에 원래 순서대로 놓는다 (없으면 맨 뒤).
-   * 사이드바에서 여러 개를 골라 끌어다 놓을 때 쓴다.
-   */
-  async moveSessionsAt(ids: string[], folder: string, targetId?: string, position: 'before' | 'after' = 'before') {
-    const moving = new Set(ids);
-    if (targetId && moving.has(targetId)) return;
-    const list = this.sessions.filter((s) => !moving.has(s.id)).map((s) => ({ ...s }));
-    const moved = this.sessions.filter((s) => moving.has(s.id)).map((s) => ({ ...s, folder }));
-    let to = targetId ? list.findIndex((s) => s.id === targetId) : -1;
-    if (to !== -1 && position === 'after') to++;
-    list.splice(to === -1 ? list.length : to, 0, ...moved);
-    await this.saveOrder(list);
   }
 }
 

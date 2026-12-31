@@ -266,7 +266,7 @@
       },
       { divider: true },
     ];
-    items.push(moveItem(s.name || s.host, [], s.folder ?? '', (to) => app.moveSession(s.id, to)));
+    items.push(moveItem(s.name || s.host, [], s.folder ?? '', (to) => app.moveSessions([s.id], to)));
     items.push({ divider: true }, { label: t('menu.delete'), icon: 'ti-trash', danger: true, action: () => app.removeSession(s) });
     app.openMenu(e, items);
   }
@@ -459,16 +459,9 @@
 
     if (d.kind === 'session') {
       const pos = kind === 'sb' ? 'before' : 'after';
-      if (d.ids.length > 1) {
-        // 여러 세션: 원래 순서를 지키며 한꺼번에 옮긴다
-        if (kind === 'sb' || kind === 'sa') await app.moveSessionsAt(d.ids, folderOf(id), id, pos);
-        else if (kind === 'fi') await app.moveSessions(d.ids, id);
-        else if (kind === 'root') await app.moveSessions(d.ids, '');
-      } else {
-        if (kind === 'sb' || kind === 'sa') await app.moveSession(d.id, folderOf(id), id, pos);
-        else if (kind === 'fi') await app.moveSession(d.id, id);
-        else if (kind === 'root') await app.moveSession(d.id, '');
-      }
+      if (kind === 'sb' || kind === 'sa') await app.moveSessions(d.ids, folderOf(id), id, pos);
+      else if (kind === 'fi') await app.moveSessions(d.ids, id);
+      else if (kind === 'root') await app.moveSessions(d.ids, '');
     } else {
       if (kind === 'fb' || kind === 'fa') await app.placeFolder(d.id, parentOf(id), id, kind === 'fb' ? 'before' : 'after');
       else if (kind === 'fi') await app.placeFolder(d.id, id);
@@ -889,13 +882,11 @@
     outline: none;
     border-top: 2px solid transparent;
     border-bottom: 2px solid transparent;
+    user-select: none;
+    -webkit-user-select: none;
   }
   .row:hover {
     background: var(--bg-hover);
-  }
-  .row {
-    user-select: none;
-    -webkit-user-select: none;
   }
   .row:focus-visible {
     box-shadow: inset 0 0 0 2px var(--accent);

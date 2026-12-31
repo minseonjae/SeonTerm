@@ -100,8 +100,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(quit::on_window_event)
         .setup(|app| {
-            // 창은 숨긴 채로 시작하고 화면 코드(App.svelte)가 크기를 맞춘 뒤 보여 준다.
-            // 화면 코드가 실패해도 창이 계속 숨어 있지 않도록 3초 뒤에 안 보이면 여기서 띄운다.
             let handle = app.handle().clone();
             // macOS: 기본 메뉴에서 "창 닫기(⌘W)"를 뺀 메뉴를 쓴다.
             // 기본 메뉴에 있으면 ⌘W 한 번에 창 전체가 닫혀 열린 세션이 모두 끝난다.
@@ -114,6 +112,8 @@ pub fn run() {
             tauri::async_runtime::block_on(async {
                 tauri::Manager::state::<AppState>(app.handle()).ssh_log_manager.lock().await.set_app(handle.clone());
             });
+            // 창은 숨긴 채로 시작하고 화면 코드(App.svelte)가 크기를 맞춘 뒤 보여 준다.
+            // 화면 코드가 실패해도 창이 계속 숨어 있지 않도록 3초 뒤에 안 보이면 여기서 띄운다.
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(3));
                 if let Some(win) = tauri::Manager::get_webview_window(&handle, "main") {

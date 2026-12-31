@@ -58,10 +58,7 @@ fn check_name(name: &str) -> Result<&str, String> {
 
 fn format_time(t: std::time::SystemTime) -> String {
     match t.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => {
-            let (y, m, day, h, min, _) = crate::ssh_logger::local_parts(d.as_secs() as i64);
-            format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, day, h, min)
-        }
+        Ok(d) => crate::sftp::format_time(d.as_secs() as i64),
         Err(_) => String::new(),
     }
 }

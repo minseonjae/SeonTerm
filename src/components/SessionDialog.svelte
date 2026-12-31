@@ -135,7 +135,7 @@
     app.dropMenu(
       e,
       'type',
-      SESSION_TYPES.map((x) => ({ ...app.typeItem(x.type, () => pickType(x.type)), ...(x.type === type && { icon: 'ti-check' }) })),
+      SESSION_TYPES.map((x) => ({ ...app.typeItem(x, () => pickType(x)), ...(x === type && { icon: 'ti-check' }) })),
     );
   }
 

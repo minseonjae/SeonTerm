@@ -2,7 +2,8 @@
   import { t } from '../../lib/i18n';
   import type { Tab } from '../../lib/types';
 
-  let { tab, onretry }: { tab: Tab; onretry?: () => void } = $props();
+  /** closed: 접속된 뒤 끊긴 까닭. 마지막 화면이 비치게 그 위에 보여 준다 (RDP·VNC) */
+  let { tab, closed = null, onretry }: { tab: Tab; closed?: string | null; onretry: () => void } = $props();
 </script>
 
 {#if tab.status === 'connecting'}
@@ -15,7 +16,12 @@
     <i class="ti ti-plug-connected-x err"></i>
     <strong>{t('conn.failed')}</strong>
     {#if tab.error}<code>{tab.error}</code>{/if}
-    {#if onretry}<button class="btn" onclick={onretry}><i class="ti ti-refresh"></i>{t('conn.retry')}</button>{/if}
+    <button class="btn" onclick={onretry}><i class="ti ti-refresh"></i>{t('conn.retry')}</button>
+  </div>
+{:else if closed}
+  <div class="closed">
+    <span>{closed}</span>
+    <button class="btn" onclick={onretry}><i class="ti ti-refresh"></i>{t('conn.retry')}</button>
   </div>
 {/if}
 
@@ -33,6 +39,18 @@
     color: var(--text-dim);
     padding: 24px;
     text-align: center;
+  }
+  .closed {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    background: rgba(0, 0, 0, 0.75);
+    color: var(--text-strong);
+    z-index: 4;
   }
   .err {
     font-size: 36px;

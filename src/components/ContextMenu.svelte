@@ -45,7 +45,9 @@
     else if (e.key === 'ArrowUp') items[(i - 1 + items.length) % items.length]?.focus();
     else if (e.key === 'Home') items[0]?.focus();
     else if (e.key === 'End') items[items.length - 1]?.focus();
-    else if (e.key === 'Enter' || e.key === ' ') (document.activeElement as HTMLElement)?.click();
+    else if (e.key === 'Enter' || e.key === ' ') {
+      if (!e.repeat) (document.activeElement as HTMLElement)?.click(); // 메뉴를 연 Enter가 이어져 첫 항목까지 고르지 않게
+    }
     else if (e.key === 'Tab') close();
     else handled = false;
     if (handled) {

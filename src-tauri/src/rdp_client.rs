@@ -71,7 +71,7 @@ struct RdpParams {
     options: RdpOptions,
 }
 
-/// RDP 세션 시작. 반환값: 화면 데이터를 받을 로컬 WebSocket 포트.
+/// RDP 세션 시작. 반환값: 화면 데이터를 받을 로컬 WebSocket의 포트와 토큰.
 /// width/height는 프런트가 정한 실제 해상도 ("fit"이면 창 크기).
 #[tauri::command]
 pub async fn start_rdp_session(
@@ -95,7 +95,7 @@ pub async fn start_rdp_session(
         .map_err(|e| format!("cannot read local port: {e}"))?
         .port();
 
-    // RDP 해상도 제약: 200~8192, 너비는 짝수(일부 서버가 홀수 너비를 거부)
+    // 너비는 짝수로 (일부 서버가 홀수 너비를 거부)
     let width = (width.clamp(640, 7680) / 2) * 2;
     let height = height.clamp(480, 4320);
     let params = RdpParams {
@@ -145,9 +145,7 @@ pub async fn start_rdp_session(
 
 // ─── WebSocket ↔ RDP Bridge ──────────────────────────────────────────────────
 
-/// Receives a raw TCP socket from Tauri's async listener, upgrades it to WebSocket,
-/// then runs the blocking RDP client in a dedicated thread and bridges frames
-/// via an MPSC channel.
+/// 이미 붙은 화면 연결(WebSocket)과, 따로 띄운 스레드의 RDP 클라이언트를 채널로 잇는다
 async fn handle_frontend(
     ws_stream: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
     params: RdpParams,
@@ -169,18 +167,13 @@ async fn handle_frontend(
         if let Err(e) = rdp_blocking_thread(params, frame_tx.clone(), input_rx) {
             rdp_log!("[RDP] Blocking thread error: {:#?}", e);
             // 오류 내용을 프런트에 알리고 WS 종료
-            let msg = serde_json::json!({ "type": "error", "message": format!("{:#}", e) }).to_string();
-            let _ = frame_tx.blocking_send(msg.into_bytes());
+            send_json(&frame_tx, serde_json::json!({ "type": "error", "message": format!("{:#}", e) }));
         }
-        let _ = frame_tx.blocking_send(b"__CLOSED__".to_vec());
     });
 
     // Async pump: forward pixel frames to WebSocket  ──────────────────────────
     let fwd = tokio::spawn(async move {
         while let Some(frame) = frame_rx.recv().await {
-            if &frame == b"__CLOSED__" {
-                break;
-            }
             let msg = if frame.starts_with(b"{") {
                 // JSON은 문자열에서 만든 바이트라 그대로 되돌린다 (복사 없음). 혹시 UTF-8이 아니면 예전처럼 바꿔서 보낸다
                 let text = String::from_utf8(frame).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
@@ -192,7 +185,7 @@ async fn handle_frontend(
                 break;
             }
         }
-        // RDP 스레드가 비정상 종료하면 "__CLOSED__" 없이 채널만 닫힌다. 그때도 화면이 "연결 중"에 멈추지 않게 닫는다
+        // RDP 스레드가 끝나면(비정상 종료 포함) 채널이 닫힌다. 화면이 "연결 중"에 멈추지 않게 닫는다
         let _ = ws_tx.send(Message::Close(None)).await;
     });
 
@@ -397,33 +390,18 @@ fn rdp_blocking_thread(
                         // 텍스트를 새로 복사했으므로 미뤄 둔 파일 알림은 버린다
                         offer_pending = false;
                         // 원격 클립보드가 내 텍스트로 바뀌므로 받기 전인 원격 파일 목록은 내린다
-                        if remote_files.take().is_some() {
-                            send_json(&frame_tx, serde_json::json!({ "type": "clip_files_gone" }));
-                        }
-                        let msgs = active_stage
-                            .get_svc_processor_mut::<CliprdrClient>()
-                            .and_then(|c| c.initiate_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]).ok());
-                        if let Some(msgs) = msgs {
-                            if let Ok(frame) = active_stage.process_svc_processor_messages(msgs) {
-                                if tls_framed.write_all(&frame).is_err() {
-                                    break 'main;
-                                }
-                            }
+                        drop_remote_list(&mut remote_files, &frame_tx);
+                        if !clip_send(&mut active_stage, &mut tls_framed, |c| c.initiate_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)])) {
+                            break 'main;
                         }
                         continue;
                     }
                     // 내 PC 클립보드에 파일이 있음 → 파일 목록을 원격에 알린다 (내용은 원격이 붙여넣을 때 요청)
                     if val["type"] == "clipboard_files" {
                         // 받는 중에 알리면 원격 클립보드가 바뀌어 받던 파일의 잠금이 풀린다 → 받기가 끝날 때까지 미룬다
-                        if download.is_some() {
-                            offer_pending = true;
-                            continue;
-                        }
-                        match offer_local_files(&mut active_stage, &mut tls_framed, &frame_tx, placed) {
-                            Offer::Lost => break 'main,
-                            Offer::Sent => drop_remote_list(&mut remote_files, &frame_tx),
-                            Offer::NotReady => offer_pending = true,
-                            Offer::Skipped => {}
+                        offer_pending = true;
+                        if !flush_pending_offer(&mut offer_pending, &download, &mut active_stage, &mut tls_framed, &frame_tx, placed, &mut remote_files) {
+                            break 'main;
                         }
                         continue;
                     }
@@ -583,15 +561,13 @@ fn rdp_blocking_thread(
                     .and_then(|c| paste_tracked(c, ClipboardFormatId::CF_UNICODETEXT, true)),
                 // 원격 텍스트 도착 → 프런트로 보내 내 PC 클립보드에 넣는다
                 ClipEvent::RemoteText(text) => {
-                    let msg = serde_json::json!({ "type": "clipboard", "text": text }).to_string();
-                    let _ = frame_tx.blocking_send(msg.into_bytes());
+                    send_json(&frame_tx, serde_json::json!({ "type": "clipboard", "text": text }));
                     None
                 }
                 // 원격에서 붙여넣기 → 내 PC 클립보드 텍스트를 보낸다
                 ClipEvent::ServerWantsText => active_stage
                     .get_svc_processor::<CliprdrClient>()
                     .and_then(|c| c.submit_format_data(FormatDataResponse::new_unicode_string(&local_clip)).ok()),
-                // 채널 준비 완료 → 이미 받아 둔 내 PC 텍스트가 있으면 알린다
                 // 채널 초기화: 첫 initiate_copy가 초기화 묶음을 보낸다. 내 PC 텍스트가 없어도 빈 목록으로 반드시 보낸다
                 // (안 보내면 채널이 열리지 않아 양방향 복사가 모두 멈춤)
                 ClipEvent::Ready => {
@@ -606,14 +582,8 @@ fn rdp_blocking_thread(
                 }
                 // 채널이 열림 → 준비 전에 들어온 파일 알림이 있으면 이제 보낸다
                 ClipEvent::Opened => {
-                    if offer_pending && download.is_none() {
-                        offer_pending = false;
-                        match offer_local_files(&mut active_stage, &mut tls_framed, &frame_tx, placed) {
-                            Offer::Lost => break 'main,
-                            Offer::Sent => drop_remote_list(&mut remote_files, &frame_tx),
-                            Offer::NotReady => offer_pending = true,
-                            Offer::Skipped => {}
-                        }
+                    if !flush_pending_offer(&mut offer_pending, &download, &mut active_stage, &mut tls_framed, &frame_tx, placed, &mut remote_files) {
+                        break 'main;
                     }
                     None
                 }
@@ -627,9 +597,7 @@ fn rdp_blocking_thread(
                         .and_then(|c| paste_tracked(c, format, false))
                 }
                 ClipEvent::RemoteNoFiles => {
-                    if remote_files.take().is_some() {
-                        send_json(&frame_tx, serde_json::json!({ "type": "clip_files_gone" }));
-                    }
+                    drop_remote_list(&mut remote_files, &frame_tx);
                     None
                 }
                 // 파일 목록 도착 → 화면에 "받기" 안내
@@ -932,8 +900,7 @@ fn handle_step(
 
 /// 끊긴 이유를 화면 코드로 보낸다 (화면은 "연결 종료" 대신 이 문구를 보여 줌)
 fn send_closed(frame_tx: &mpsc::Sender<Vec<u8>>, reason: &str) {
-    let msg = serde_json::json!({ "type": "closed", "message": reason }).to_string();
-    let _ = frame_tx.blocking_send(msg.into_bytes());
+    send_json(frame_tx, serde_json::json!({ "type": "closed", "message": reason }));
 }
 
 type TlsFramed = ironrdp_blocking::Framed<TlsStream>;
@@ -1034,7 +1001,7 @@ impl MouseThrottle {
     const INTERVAL: Duration = Duration::from_millis(16);
 
     fn ready(&self) -> bool {
-        self.last.map_or(true, |t| t.elapsed() >= Self::INTERVAL)
+        self.last.is_none_or(|t| t.elapsed() >= Self::INTERVAL)
     }
 
     /// 지금 보낼 수 있으면 true. 아니면 위치를 보관한다

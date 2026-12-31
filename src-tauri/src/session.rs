@@ -43,14 +43,10 @@ pub fn app_config_dir() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join("seonterm");
     let legacy = base.join("sunjterm");
-    if !dir.exists() && legacy.is_dir() {
-        if fs::create_dir_all(&dir).is_ok() {
-            if let Ok(entries) = fs::read_dir(&legacy) {
-                for e in entries.flatten() {
-                    if e.path().is_file() {
-                        let _ = fs::copy(e.path(), dir.join(e.file_name()));
-                    }
-                }
+    if !dir.exists() && legacy.is_dir() && fs::create_dir_all(&dir).is_ok() {
+        for e in fs::read_dir(&legacy).into_iter().flatten().flatten() {
+            if e.path().is_file() {
+                let _ = fs::copy(e.path(), dir.join(e.file_name()));
             }
         }
     }
@@ -482,7 +478,7 @@ impl SessionStore {
     }
 
     /// 지금 내용을 파일에 저장
-    pub fn save(&mut self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), String> {
         let main = MainFile {
             sessions: self.sessions.iter().filter(|(_, s)| s.session_type != SessionType::AI).collect(),
             folders: &self.folders,
@@ -512,21 +508,24 @@ impl SessionStore {
         sessions
     }
 
-    pub fn add(&mut self, session: Session) -> Result<Session, String> {
-        let before = self.sessions.get(&session.id).cloned();
-        let session = self.insert_session(session);
+    /// f로 바꾼 뒤 저장한다. 저장하지 못하면 바꾸기 전으로 되돌린다
+    /// (남겨 두면 화면과 파일이 달라지고, 다음에 다른 것을 저장할 때 함께 들어간다)
+    pub fn change<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
+        let before = (self.sessions.clone(), self.folders.clone(), self.settings.clone());
+        let out = f(self);
         if let Err(e) = self.save() {
-            // 저장하지 못한 것을 목록에 남기면, 다시 눌렀을 때 같은 세션이 둘이 되고 다른 저장까지 실패로 보인다
-            match before {
-                Some(old) => self.sessions.insert(session.id.clone(), old),
-                None => self.sessions.remove(&session.id),
-            };
+            (self.sessions, self.folders, self.settings) = before;
+            let _ = self.save(); // 두 파일 가운데 하나만 써졌으면 그것도 되돌린다
             return Err(e);
         }
-        Ok(session)
+        Ok(out)
     }
 
-    /// 저장하지 않고 넣기만 한다 (여러 개를 넣은 뒤 save로 한 번에 저장)
+    pub fn add(&mut self, session: Session) -> Result<Session, String> {
+        self.change(|s| s.insert_session(session))
+    }
+
+    /// 저장하지 않고 넣기만 한다 (change 안에서 쓴다)
     pub fn insert_session(&mut self, mut session: Session) -> Session {
         if session.id.is_empty() {
             session.id = Uuid::new_v4().to_string();
@@ -541,11 +540,10 @@ impl SessionStore {
     }
 
     pub fn remove(&mut self, id: &str) -> Result<bool, String> {
-        let removed = self.sessions.remove(id).is_some();
-        if removed {
-            self.save()?;
+        if !self.sessions.contains_key(id) {
+            return Ok(false);
         }
-        Ok(removed)
+        self.change(|s| s.sessions.remove(id).is_some())
     }
 
     // Folders
@@ -554,12 +552,10 @@ impl SessionStore {
     }
 
     pub fn save_folder(&mut self, folder: Folder) -> Result<Folder, String> {
-        let folder = self.insert_folder(folder);
-        self.save()?;
-        Ok(folder)
+        self.change(|s| s.insert_folder(folder))
     }
 
-    /// 저장하지 않고 넣기만 한다
+    /// 저장하지 않고 넣기만 한다 (change 안에서 쓴다)
     pub fn insert_folder(&mut self, mut folder: Folder) -> Folder {
         if folder.id.is_empty() {
             folder.id = Uuid::new_v4().to_string();
@@ -574,12 +570,6 @@ impl SessionStore {
     }
 
     /// 폴더와 그 하위 폴더, 그 안의 세션을 모두 지운다
-    /// 이 id들만 남긴다 (여러 개를 넣다가 저장하지 못했을 때 되돌리기)
-    pub fn keep_only(&mut self, sessions: &HashSet<String>, folders: &HashSet<String>) {
-        self.sessions.retain(|id, _| sessions.contains(id));
-        self.folders.retain(|id, _| folders.contains(id));
-    }
-
     pub fn delete_folder(&mut self, id: &str) -> Result<bool, String> {
         if !self.folders.contains_key(id) {
             return Ok(false);
@@ -596,10 +586,11 @@ impl SessionStore {
                 break;
             }
         }
-        self.folders.retain(|k, _| !ids.contains(k));
-        self.sessions.retain(|_, s| !ids.contains(&s.folder));
-        self.save()?;
-        Ok(true)
+        self.change(|s| {
+            s.folders.retain(|k, _| !ids.contains(k));
+            s.sessions.retain(|_, x| !ids.contains(&x.folder));
+            true
+        })
     }
 
     // Settings
@@ -608,8 +599,7 @@ impl SessionStore {
     }
 
     pub fn save_settings(&mut self, settings: AppSettings) -> Result<(), String> {
-        self.settings = settings;
-        self.save()
+        self.change(|s| s.settings = settings)
     }
 }
 
@@ -646,20 +636,18 @@ pub async fn save_session(
 #[tauri::command]
 pub async fn save_sessions(state: tauri::State<'_, AppState>, sessions: Vec<Session>) -> Result<(), String> {
     let mut store = state.session_store.lock().await;
-    for s in sessions {
-        store.insert_session(s);
-    }
-    store.save()
+    store.change(|store| {
+        for s in sessions {
+            store.insert_session(s);
+        }
+    })
 }
 
 /// 여러 세션을 지우고 파일은 한 번만 저장한다
 #[tauri::command]
 pub async fn delete_sessions(state: tauri::State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
     let mut store = state.session_store.lock().await;
-    for id in &ids {
-        store.sessions.remove(id);
-    }
-    store.save()
+    store.change(|store| store.sessions.retain(|id, _| !ids.contains(id)))
 }
 
 /// sessions.json을 다 읽지 못했을 때의 안내 (없으면 null)
