@@ -58,6 +58,7 @@
     // 창이 떠 있는 동안 키 입력이 뒤의 터미널로 들어가지 않게 포커스를 창 안으로 옮긴다
     const before = document.activeElement as HTMLElement | null;
     const viewed = app.activeId;
+    const tick = app.focusTick;
     const timer = setTimeout(() => {
       if (dialog.contains(document.activeElement)) return;
       // 입력칸이 있으면 첫 입력칸, 없으면 확인 버튼(맨 오른쪽 버튼)
@@ -76,7 +77,8 @@
           return;
         }
         // 이 창에서 새 탭을 열었으면 앞의 곳으로 돌려주지 않는다: 이어서 친 ID나 비밀번호가 새 탭 대신 앞의 터미널이나 검색창에 들어간다
-        app.returnFocus(app.activeId === viewed ? before : null);
+        // 보던 탭으로 가기로 답했을 때([열린 탭으로 가기])도 같다: 터미널이 가져간 포커스를 목록으로 되돌리면 이어서 누른 Enter가 창을 또 띄운다
+        app.returnFocus(app.activeId === viewed && app.focusTick === tick ? before : null);
       }, 0);
     };
   });
