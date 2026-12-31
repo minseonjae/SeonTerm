@@ -23,8 +23,7 @@ docs/project.md
 .DS_Store
 Thumbs.db
 desktop.ini
-.vscode/*
-!.vscode/extensions.json
+.vscode/
 .idea/
 
 # 로그·환경 변수

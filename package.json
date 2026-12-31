@@ -9,7 +9,6 @@
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "notices": "node scripts/gen-notices.cjs",
-    "preview": "vite preview",
     "tauri": "tauri"
   },
   "dependencies": {

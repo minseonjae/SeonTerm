@@ -37,7 +37,7 @@ ironrdp-pdu = "0.11"
 ironrdp-blocking = "0.12"
 ironrdp-cliprdr = "0.9"
 ironrdp-core = "0.3"
-rustls = { version = "0.23", features = ["std", "ring"] }
+rustls = { version = "0.23", features = ["ring"] }
 sha2 = "0.11"
 # known_hosts의 해시한 이름을 확인하는 데 쓴다 (russh가 이미 쓰는 버전 그대로)
 sha1 = "0.11"
@@ -72,7 +72,6 @@ opt-level = 1
 
 # 배포 빌드: 라이브러리 경계를 넘어 최적화(LTO)하고 디버그 기호를 빼서 더 작고 빠르게
 [profile.release]
-opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true

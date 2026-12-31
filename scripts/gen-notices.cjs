@@ -66,7 +66,6 @@ const read = (f) => fs.readFileSync(f, 'utf8').replace(/^﻿/, '').replace(/\r\n
 const norm = (s) => s.replace(/\s+/g, ' ').trim();
 
 function licenseFiles(dir) {
-  if (!fs.existsSync(dir)) return [];
   return fs
     .readdirSync(dir)
     .filter((f) => LICENSE_FILE.test(f) && fs.statSync(path.join(dir, f)).isFile())
@@ -120,7 +119,6 @@ function walkNpm(name) {
   seen.add(name);
   const dir = path.join(ROOT, 'node_modules', name);
   const pj = path.join(dir, 'package.json');
-  if (!fs.existsSync(pj)) return;
   const p = JSON.parse(fs.readFileSync(pj, 'utf8'));
   const repo = typeof p.repository === 'string' ? p.repository : p.repository?.url;
   let license = p.license || (Array.isArray(p.licenses) ? p.licenses.map((l) => l.type).join(' OR ') : '');
@@ -143,21 +141,18 @@ walkNpm('svelte'); // devDependency지만 런타임 코드가 번들에 포함�
 // noVNC는 vendor 아래에 다른 라이브러리(pako 등)를 품고 있다
 const novncVendor = path.join(ROOT, 'node_modules', '@novnc', 'novnc', 'vendor');
 if (!fs.existsSync(novncVendor)) throw new Error('noVNC의 vendor 폴더가 없습니다. 품고 있는 라이브러리의 라이선스가 빠지므로 위치를 확인하세요: ' + novncVendor);
-{
-  for (const v of fs.readdirSync(novncVendor)) {
-    const dir = path.join(novncVendor, v);
-    if (!fs.statSync(dir).isDirectory()) continue;
-    const files = licenseFiles(dir);
-    pkgs.push({
-      kind: 'bundled in noVNC',
-      name: v,
-      version: '',
-      license: v === 'pako' ? 'MIT AND Zlib' : 'see noVNC',
-      authors: '',
-      repo: 'https://github.com/novnc/noVNC/tree/master/vendor',
-      files,
-    });
-  }
+for (const v of fs.readdirSync(novncVendor)) {
+  const dir = path.join(novncVendor, v);
+  if (!fs.statSync(dir).isDirectory()) continue;
+  pkgs.push({
+    kind: 'bundled in noVNC',
+    name: v,
+    version: '',
+    license: v === 'pako' ? 'MIT AND Zlib' : 'see noVNC',
+    authors: '',
+    repo: 'https://github.com/novnc/noVNC/tree/master/vendor',
+    files: licenseFiles(dir),
+  });
 }
 
 // ── 같은 라이선스 원문끼리 묶기 ─────────────────────────────────
@@ -180,7 +175,7 @@ for (const p of pkgs) {
 // ── 출력 ──────────────────────────────────────────────────────
 const line = '='.repeat(78);
 const out = [];
-const today = new Date().toISOString().slice(0, 10);
+const today = new Date().toLocaleDateString('sv-SE'); // 이 PC의 날짜, YYYY-MM-DD
 const count = (k) => pkgs.filter((p) => p.kind === k).length;
 
 out.push(`SeonTerm — Third-party software notices / 오픈소스 라이선스 고지

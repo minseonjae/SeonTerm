@@ -125,6 +125,8 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run tauri build -- --target universal-apple-darwin
 ```
 
+이때 결과물은 `src-tauri/target/universal-apple-darwin/release/bundle/` 아래에 생깁니다.
+
 빌드 결과물을 정리하는 방법은 [docs/BUILD_AND_CLEAN.md](docs/BUILD_AND_CLEAN.md)에 있습니다.
 
 ---
