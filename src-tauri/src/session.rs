@@ -30,15 +30,21 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    write_private(&tmp, data)?;
-    let mut tries = if cfg!(windows) { 5 } else { 0 };
-    loop {
-        match fs::rename(&tmp, path) {
-            Err(_) if tries > 0 => tries -= 1,
-            r => return r,
+    let done = write_private(&tmp, data).and_then(|()| {
+        let mut tries = if cfg!(windows) { 5 } else { 0 };
+        loop {
+            match fs::rename(&tmp, path) {
+                Err(_) if tries > 0 => tries -= 1,
+                r => return r,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
         }
-        std::thread::sleep(std::time::Duration::from_millis(40));
+    });
+    // 실패하면 임시 파일을 남기지 않는다 (비밀번호가 들어 있을 수 있음)
+    if done.is_err() {
+        fs::remove_file(&tmp).ok();
     }
+    done
 }
 
 /// 앱 설정 폴더 (<OS 설정 폴더>/seonterm)

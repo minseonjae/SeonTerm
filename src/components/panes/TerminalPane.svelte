@@ -8,7 +8,7 @@
   import { SearchAddon } from '@xterm/addon-search';
   import { WebglAddon } from '@xterm/addon-webgl';
   import { createHighlighter } from '../../lib/highlight';
-  import { resolveTheme, TERMINAL_THEMES } from '../../lib/theme';
+  import { resolveTheme, TERMINAL_CONTRAST, TERMINAL_THEMES } from '../../lib/theme';
   import { asksFor, changedKey, ESCAPES, type ChangedKey } from '../../lib/hostkey';
   import { IS_MAC } from '../../lib/shortcuts';
   import { app, LINE_END, MOUSE_REPORT, SOFT_ENTER, TEXT_INPUT, typedLength, type CursorState, type InputAim } from '../../lib/state.svelte';
@@ -1257,6 +1257,7 @@
     scrollback: app.settings.scrollback,
     macOptionIsMeta: IS_MAC && app.settings.mac_option_meta, // Option을 Meta로 (Option+B/F 단어 이동 등)
     theme: TERMINAL_THEMES[resolveTheme(app.settings.theme)],
+    minimumContrastRatio: TERMINAL_CONTRAST[resolveTheme(app.settings.theme)],
   });
   $effect(() => {
     term.options = options;
@@ -1332,6 +1333,12 @@
   }
   .term :global(.xterm-viewport) {
     background: transparent !important;
+  }
+  /* WebGL 없이 그릴 때 xterm은 기본색을 뒤집은 글자(less의 맨 아랫줄 등)의 명암비를 잘못 재서 회색(#8c8c92, 흐린 글자는 #606067)으로 만든다 → 원래 색인 바탕색으로.
+     다른 색은 xterm이 옳게 고른 것이라 그 회색일 때만 바꾼다. 회색은 theme.ts의 밝은 글자색과 명암비에서 나온 값이므로 그것을 바꾸면 함께 바꾼다
+     (xterm이 글자 사이를 맞춘 칸에는 rgb()로 적힌다). 네모 커서는 깜빡이며 색을 바꾸므로 뺀다 */
+  :global(:root[data-theme='light']) .term :global(.xterm-bg-257:is([style*='#8c8c92'], [style*='(140, 140, 146)'], [style*='#606067'], [style*='(96, 96, 103)']):not(.xterm-cursor-block)) {
+    color: var(--bg-term) !important;
   }
   .find {
     position: absolute;

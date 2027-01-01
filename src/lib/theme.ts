@@ -60,3 +60,6 @@ export const TERMINAL_THEMES: Record<ResolvedTheme, ITheme> = {
     brightWhite: '#ffffff',
   },
 };
+
+/** 글자와 바탕의 최소 명암비 (1이면 색을 바꾸지 않는다). 밝은 바탕에서는 흰색 글자(PowerShell에서 명령 뒤에 친 글자 등)가 묻히므로 잘 보일 만큼 진하게 그린다 */
+export const TERMINAL_CONTRAST: Record<ResolvedTheme, number> = { dark: 1, light: 4.5 };
