@@ -1069,7 +1069,10 @@
     // GPU(WebGL)로 그리기 — 출력이 많을 때 훨씬 부드럽다. 안 되는 PC면 기본 방식으로 자동 전환
     try {
       const webgl = new WebglAddon();
-      webgl.onContextLoss(() => webgl.dispose());
+      webgl.onContextLoss(() => {
+        webgl.dispose();
+        refit(); // 기본 방식은 한 칸이 더 넓어, 칸 수를 다시 세지 않으면 줄 끝이 잘린다
+      });
       term.loadAddon(webgl);
     } catch {
       /* WebGL 미지원 → 기본(DOM) 렌더러 사용 */
