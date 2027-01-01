@@ -202,7 +202,8 @@ export interface Tab {
   error?: string;
   /** 동시 입력(Multi)에서 제외 */
   excluded: boolean;
-  /** 로그인하면서 지금 묻고 있는 것 ('password', 'id', 'yes/no' 등). 묻고 있지 않으면 빈 문자열 */
+  /** 로그인하면서 지금 묻고 있는 것 ('password', 'id', 'yes/no' 등). 묻고 있지 않으면 빈 문자열.
+   *  대상 서버의 로그인 질문이 아니면(점프 서버의 비밀번호 등, 셸 안) 뒤에 " @묻는 곳"을 붙여, 말이 같아도 다른 탭의 질문과 구분한다 */
   asking: string;
   /** 이번 접속에서 로그인 질문이 나왔고 아직 로그인을 마치지 못했는가 */
   asked: boolean;

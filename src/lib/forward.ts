@@ -15,6 +15,14 @@ export function cleanHost(v: string): string {
   return /^\[.*\]$/.test(s) ? s.slice(1, -1) : s;
 }
 
+/** 점프 호스트 한 칸 "[사용자@]주소[:포트]"을 나눈다 (포트가 붙은 IPv6 주소는 [ ]로 감싼다) */
+export function parseHop(v: string): { user: string; host: string; port: number } {
+  const at = v.lastIndexOf('@');
+  const hp = v.slice(at + 1).trim();
+  const m = hp.match(/^\[(.+)\](?::(\d+))?$|^([^:]+)(?::(\d+))?$/);
+  return { user: v.slice(0, Math.max(at, 0)).trim(), host: m?.[1] ?? m?.[3] ?? hp, port: Number(m?.[2] ?? m?.[4] ?? 22) };
+}
+
 /** 호스트·바인드 주소 검사: '-'로 시작하거나 공백이 있으면 안 되고, ':'는 IPv6 주소에서만 쓸 수 있다.
  *  ssh 인자 안에서 다른 뜻으로 읽힐 수 있는 글자는 받지 않는다. 바인드 주소는 '*'(모든 주소)도 허용한다. */
 function hostOk(v: string, isBind: boolean): boolean {

@@ -17,7 +17,7 @@
   import * as api from '../../lib/api';
   import { isStatusQuery, ProgramStatus, STATUS_REPLY } from '../../lib/progstatus';
   import { AI_TOOLS, type Tab } from '../../lib/types';
-  import { cleanHost, describeForward, forwardArgs, isSafeHost, isSafeUser, validForwards } from '../../lib/forward';
+  import { cleanHost, describeForward, forwardArgs, isSafeHost, isSafeUser, parseHop, validForwards } from '../../lib/forward';
 
   let { tab, visible }: { tab: Tab; visible: boolean } = $props();
 
@@ -42,12 +42,13 @@
   let tailLine = '';
   /** tailLine에서 이스케이프 시퀀스를 떼기 전의 원본 (시퀀스가 조각 사이에서 잘려도 이어서 떼어 내기 위해) */
   let tailRaw = '';
-  /** 대상이 아닌 서버(점프 서버)가 묻고 있는가: ssh는 서버의 질문 앞에 "(사용자@호스트) "를 붙인다.
-   *  질문에는 줄바꿈도 넣을 수 있으므로, 답할 때까지는 그 뒤의 글도 그 서버가 보낸 것으로 본다. 그 앞에 대상 서버의 이름이 나온 것은
-   *  믿지 않는다: 점프 서버가 배너나 안내 글로 찍어 놓고 물을 수 있다 */
-  let jumpAsks = false;
-  /** 마지막 줄이 이미 답한 질문인가 (다음 줄부터 jumpAsks를 찾는다) */
-  let answered = false;
+  /** 점프 호스트를 거치는 세션에서, 마지막 Enter 뒤에 온 질문들에 ssh가 붙인 이름 (findAskers).
+   *  질문에는 줄바꿈도 넣을 수 있으므로, 답할 때까지는 그 뒤의 글도 그 서버가 보낸 것일 수 있다: 점프 서버가 대상 서버의 질문처럼 꾸밀 수 있다 */
+  const askers = new Set<string>();
+  /** 마지막 Enter 뒤에 ssh가 물은 것이 확실한가. askers에는 배너에 있는 메일 주소가 잘못 들어가기도 한다 (Windows) */
+  let sshAsks = false;
+  /** 마지막 줄(tailRaw)에서 마지막 Enter를 칠 때 와 있던 길이. 그 뒤에 온 것만 새 질문으로 본다 */
+  let answered = 0;
   /** 지금 줄에 치기 시작한 글자(text)와 치기 직전의 마지막 줄(before). 아직 치지 않았으면 null.
    *  신원 확인의 "yes"처럼 친 글자가 화면에 찍히면 tailLine 끝이 달라져, 질문인지 프롬프트인지 알아볼 수 없기 때문 */
   let typing: { before: string; text: string } | null = null;
@@ -59,8 +60,9 @@
   let connNo = 0;
   /** 서버가 비밀번호를 바꾸라고 했는가 (만료된 계정은 로그인한 뒤 셸 대신 새 비밀번호를 묻는다) */
   let mustChange = false;
-  /** 지금 묻고 있는 줄과, 답(Enter)을 보냈는지. 그 뒤에 무엇이 찍혀도(친 글자, '*') 줄이 바뀔 때까지는 같은 질문이다 */
-  let question: { line: string; answered: boolean } | null = null;
+  /** 지금 묻고 있는 줄과, 답(Enter)을 보냈는지. 그 뒤에 무엇이 찍혀도(친 글자, '*') 줄이 바뀔 때까지는 같은 질문이다.
+   *  askers: 질문이 나왔을 때의 askers 수, lasts: 줄이 바뀌어도 답할 때까지 같은 질문인가 (sshAsks) */
+  let question: { line: string; answered: boolean; askers: number; lasts: boolean } | null = null;
   /** 이미 셸 안인가 ("Last login"이 나왔거나, 로그인 질문이 아닌 줄에서 Enter를 침). 여기서 묻는 것은 sudo 등 이 탭만의 것이다 */
   let inShell = false;
   /** 이번 접속에서 "Last login"이 나왔는가 */
@@ -186,6 +188,11 @@
     } else void saveTrusted();
   }
 
+  /** 대상 서버의 이름을 ssh가 질문에 붙이는 꼴로 */
+  const targetName = () => `${user}@${cleanHost(tab.session?.host ?? '')}`.toLowerCase();
+  /** 점프 호스트 칸에 적은 서버들 */
+  const jumpHops = () => (tab.session?.jump_host?.trim() ? tab.session.jump_host.toLowerCase().split(',').map(parseHop) : []);
+
   /** 비밀번호 프롬프트가 이 세션의 대상 서버 로그인 프롬프트인지 확인한다.
    *  - "user@host's password:" / "(user@host) Password:" 는 host가 대상 서버와 같을 때만
    *  - 호스트가 안 적힌 "Password:" 는 점프 호스트를 쓰지 않고(점프 서버 프롬프트일 수 있음)
@@ -193,20 +200,81 @@
    *  sudo·su·mysql 같은 다른 프롬프트에는 보내지 않는다. */
   function isLoginPrompt(): boolean {
     const s = tab.session;
-    if (!s) return false;
-    // 조각 사이를 이어 붙인 마지막 줄로 본다 (프롬프트가 두 조각으로 나뉘어 와도 알아보게)
-    const line = tailLine;
-    const withHost = line.match(/([^\s@()]+)@([^\s'()]+)(?:'s password|\) password)[^:]*:\s*$/i);
+    // 점프 서버가 물었으면, 대상 서버의 질문처럼 보여도 보내지 않는다 (꾸민 것일 수 있다)
+    if (!s || [...askers].some((name) => name !== targetName())) return false;
+    const jump = !!s.jump_host?.trim();
+    // 조각 사이를 이어 붙인 마지막 줄로 본다 (프롬프트가 두 조각으로 나뉘어 와도 알아보게). 이미 답한 질문은 뺀다
+    const line = tailRaw.slice(answered).replace(ESCAPES, '');
+    // 이름과 콜론 사이에 '\r'이나 "'s "가 또 있으면, 줄바꿈 없이 끝난 배너에 다른 서버의 질문이 이어 붙은 것이다
+    const withHost = line.match(/([^\s()]+)@([^\s'()@]+)(?:'s password|\) password)(?:(?!'s )[^:\r])*:\s*$/i);
     if (withHost) {
-      const h = cleanHost(withHost[2]).toLowerCase();
       // 줄바꿈 없이 끝난 배너 뒤에 질문이 이어지면 이름 앞에 배너의 글자가 붙는다("only.user@host's password:").
       // 점프 호스트가 있으면 이름 끝이 같은 점프 서버의 계정일 수 있으므로 그대로 비교한다
-      const same = s.jump_host?.trim() ? withHost[1] === user : withHost[1].endsWith(user);
-      // 점프 서버가 대상 서버의 질문처럼 꾸며 물으면 보내지 않는다
-      if (s.jump_host?.trim() && (jumpAsks || answered)) return false;
-      return same && h === cleanHost(s.host).toLowerCase();
+      const same = jump ? withHost[1] === user : withHost[1].endsWith(user);
+      return same && cleanHost(withHost[2]).toLowerCase() === cleanHost(s.host).toLowerCase();
     }
-    return !s.jump_host?.trim() && enterCount === 0 && /^\s*password:\s*$/i.test(line);
+    return !jump && enterCount === 0 && /^\s*password:\s*$/i.test(line);
+  }
+
+  /** 질문에 ssh가 붙인 이름을 적어 둔다 (askers). raw: 지금 줄의 처음부터 방금 온 글까지.
+   *  서버가 만든 질문 앞에는 "(사용자@호스트) "를 붙이고(8.5 전의 ssh, 곧 Windows 10에 든 8.1 등은 붙이지 않는다), 비밀번호 인증은 "사용자@호스트's password: "로 스스로 묻는다 */
+  function findAskers(raw: string) {
+    const hops = jumpHops();
+    if (!hops.length) return;
+    const name = user.toLowerCase();
+    const text = raw.slice(raw[answered - 1] === '\r' ? answered - 1 : answered).replace(ESCAPES, '').toLowerCase();
+    // ssh가 스스로 묻는 것: 비밀번호 인증(만료되었으면 "Enter 사용자@호스트's old password: "), 키 암호, 신원 확인
+    const line = text.slice(text.lastIndexOf('\n') + 1).slice(-1024);
+    const own = line.match(/(\S+)@([^\s'@]+)'s (?:(?:old|new) )?password:[ \t]*$/);
+    if (own) {
+      const [, who, at] = own;
+      // 줄바꿈 없이 끝난 배너 뒤에 이어지면 사용자 이름 앞에 배너의 글자가 붙는다 → 대상 서버인지는 이름의 끝과 주소로 본다
+      const target = who.endsWith(name) && targetName().endsWith(`@${at}`) && !hops.some((h) => h.host === at && (!h.user || h.user === who));
+      askers.add(target ? targetName() : `${who}@${at}`);
+    }
+    if (own || /enter (?:passphrase|pin) for |connecting \(yes\/no|please type 'yes'/.test(line)) sshAsks = true;
+    // 배너에도 "(메일@주소) "가 있을 수 있으므로 ssh가 붙인 것만 고른다.
+    // Mac의 ssh는 질문 앞에 '\r'을 보낸다 → 바로 그 뒤에 오는 이름이 ssh가 붙인 것이다 (그 사이에 미리 친 글자가 찍힐 수 있다)
+    for (const m of text.matchAll(/(\r[^\r\n]*?)?\(([^\s()@]+@[^\s()]+)\)(?=\s|$)/g)) {
+      const { user: who, host: at } = parseHop(m[2]);
+      const first = !m.index || text[m.index - 1] === '\n'; // 줄의 맨 앞
+      // 점프 호스트 칸에 적은 서버인지. 주소는 ~/.ssh/config에 적힌 것으로 찍히기도 하므로(별칭) 사용자 이름을 적었으면 그것만 본다
+      const hop = hops.some((h) => (h.user ? h.user === who : h.host === at));
+      // Mac이라도 질문이 나오는 순간에 Enter를 치면 '\r' 뒤에서 줄이 바뀐다.
+      // Windows의 ssh는 '\r'을 보내지 않는다 → 이 세션에 적힌 이름인지로 본다. 대상 서버를 별칭으로 적었으면 주소가 다르게 찍히므로 사용자 이름이 같은 것도 넣되,
+      // 다른 이름이 먼저 나왔을 때만이다 ("(root@localhost) "가 있는 배너). 점프 호스트 칸에 사용자 이름이 없으면 별칭인지 알 수 없으므로 줄의 맨 앞에 있는 것은 모두 넣는다
+      const target = m[2] === targetName();
+      const asks = IS_MAC
+        ? m[1] === '\r' || (m[1] && typedAhead) || (first && hop)
+        : hop || target || (who === name && askers.size) || (first && hops.some((h) => !h.user));
+      if (asks && askers.size < 50) askers.add(m[2]);
+      // 배너에 있는 이름을 질문으로 보면 로그인한 뒤에도 묻는 중으로 남으므로 더 엄하게 본다
+      if (IS_MAC ? (m[1] && (m[1] === '\r' || typedAhead)) || (first && target) : target || (first && (hop || who === name))) sshAsks = true;
+    }
+  }
+
+  /** 묻는 서버를 가리는 말. 점프 서버가 묻는 것과 대상 서버가 묻는 것은 말이 같아도 답이 다르다. who: 지금 묻는 말 앞에 붙은 이름.
+   *  대상 서버면 빈 문자열, 다른 서버면 " @이름". 이름이 둘 이상 나왔으면 누가 묻는지 알 수 없으므로(점프 서버가 꾸몄을 수 있다) 이 탭만의 것으로 한다 */
+  function askedBy(who: string): string {
+    if (!jumpHops().length) return '';
+    const names = new Set(askers);
+    if (who) names.add(who);
+    if (names.size > 1) return ` @${id}`;
+    const [only] = names;
+    return only && only !== targetName() ? ` @${only}` : '';
+  }
+
+  /** 여기까지 나온 질문에는 답했다 */
+  function markAnswered() {
+    sshAsks = false;
+    answered = tailRaw.length;
+  }
+
+  /** 로그인 질문에 앱이 대신 답한다 (저장된 비밀번호, 확인받은 지문).
+   *  앞에 나온 이름(askers)은 잊지 않는다: 점프 서버가 꾸민 긴 질문의 앞부분만 보고 답한 것일 수 있다 */
+  function answerWith(text: string) {
+    markAnswered();
+    api.writePty(id, text + '\r').catch(() => {});
   }
 
   // ── 출력 ──────────────────────────────────────────
@@ -230,20 +298,23 @@
         // 빈 줄을 건너뛸 때는 줄바꿈 대신 아래쪽 줄의 맨 앞으로 커서를 옮긴다 → 줄바꿈으로 본다
         .replace(/\x1b\[\d+;1H/g, '\n');
     }
+    findAskers(raw);
+    // 점프 호스트를 거치면 ssh가 둘 이상이라, 하나가 답을 기다리는 동안 다른 것이 제 말(연결이 끊겼다는 것 등)을 찍기도 한다 → 이름이 붙은 질문은 답할 때까지 그대로 둔다.
+    // 이름이 없으면 질문이 아니라 줄 중간에서 끊겨 온 글("Password expires in: " 등)일 수 있으므로, 줄이 바뀌면 끝난 것으로 본다
+    const waiting = question?.lasts && !question.answered ? question : null;
     const lines = raw.split(/\r?\n/);
-    const target = `${user}@${cleanHost(tab.session?.host ?? '')}`.toLowerCase();
-    for (const l of answered ? lines.slice(1) : lines)
-      for (const [, who] of l.replace(ESCAPES, '').matchAll(/(?:^|\r)\(([^\s()]+@[^\s()]+)\) /g)) jumpAsks ||= who.toLowerCase() !== target;
     if (lines.length > 1) {
-      answered = false;
+      answered = 0;
       typing = null; // 앞에서 친 글자는 지난 줄의 것이다
       if (question?.answered && !/password|암호|비밀/i.test(question.line)) recheck = lastLogin;
-      question = null;
+      if (!waiting) question = null;
       lineNo++;
     }
-    tailRaw = lines[lines.length - 1].slice(-1024);
+    const rest = lines[lines.length - 1];
+    tailRaw = rest.slice(-1024);
+    answered = Math.max(0, answered - (rest.length - tailRaw.length));
     tailLine = tailRaw.replace(ESCAPES, '');
-    const loggedIn = /Last login:/.test(raw);
+    const loggedIn = !waiting && /Last login:/.test(raw); // 답하지 않았는데 로그인될 수는 없다 (점프 서버가 꾸민 글이다)
     if (loggedIn) passwordSent = inShell = lastLogin = true; // 이 뒤에 나오는 "Password:"는 로그인 질문이 아니다 (프로필에서 실행한 su 등)
     // 저장된 비밀번호는 로그인 단계의 대상 서버 프롬프트에 한 번만 자동 입력
     // (다른 계정으로 접속했거나 로그인이 끝난 뒤에는 보내지 않음)
@@ -251,13 +322,15 @@
     let autoAnswer = !!pw && !passwordSent && isLoginPrompt();
     if (autoAnswer) {
       passwordSent = true;
-      api.writePty(id, pw + '\r').catch(() => {});
+      answerWith(pw!);
     }
-    // 확인받은 서버 키인지 ssh가 묻는다. 'yes'가 아니라 확인받은 지문으로 답해서, 그 키일 때만 접속되게 한다
-    const asked = trust && !trust.sent ? asksFor(early, trust.request.name, trust.request.fp) : null;
-    if (asked === 'same') {
+    // 확인받은 서버 키인지 ssh가 묻는다. 'yes'가 아니라 확인받은 지문으로 답해서, 그 키일 때만 접속되게 한다.
+    // 답한 것이 점프 서버가 꾸민 글이었을 수 있으므로, 그 뒤에 다른 지문이 나오는지도 본다
+    const asked = trust ? asksFor(early, trust.request.name, trust.request.fp) : null;
+    if (asked === 'same' && !trust!.sent) {
       trust!.sent = autoAnswer = true;
-      api.writePty(id, trust!.request.fp + '\r').catch(() => {});
+      early = '';
+      answerWith(trust!.request.fp);
     } else if (asked === 'other') {
       const fp = early.match(/fingerprint is\s+(SHA256:\S+?)\.?\s/)?.[1] ?? '';
       trust = null;
@@ -297,11 +370,18 @@
     }
     // 무엇을 묻는지 알린다: 동시 입력은 같은 것을 묻는 탭끼리 함께 친다
     if (logEnabled) return;
-    const what = questionKind(tailLine);
-    if (question && tailLine.startsWith(question.line) && (!what || typing || question.answered)) return;
-    question = what ? { line: tailLine, answered: autoAnswer } : null;
+    let asks = tailLine;
+    let what = questionKind(asks);
+    const kept = !what && waiting;
+    if (kept) {
+      if (askers.size > kept.askers) askers.add(''); // 뒤에 찍힌 글에 새 이름이 있으면 누가 묻는지 알 수 없게 된다 (askedBy)
+      what = questionKind((asks = kept.line));
+    }
+    // 새 이름이 나오지 않았으면 같은 질문이다 (친 글자나 다른 ssh의 말이 뒤에 찍혔을 뿐이다)
+    if (question && askers.size <= question.askers && (kept || (asks.startsWith(question.line) && (!what || typing || question.answered)))) return;
+    question = what ? { line: asks, answered: autoAnswer, askers: askers.size, lasts: sshAsks } : null;
     if (what) line.open = false; // 질문이 나오면 ssh가 그 전에 친 글자를 버린다
-    if (what || tab.asking) app.setAsking(id, !what || autoAnswer ? '' : inShell ? `${what} ${id}` : what);
+    if (what || tab.asking) app.setAsking(id, !what || autoAnswer ? '' : inShell ? `${what} @${id}` : what);
   }
 
   /** ms 뒤에도 같은 접속이고 ok이면 로그인이 끝난 것으로 본다 */
@@ -330,20 +410,20 @@
     const target = cleanHost(tab.session?.host ?? '').toLowerCase();
     const who = q.match(/^\s*\(([^\s()]+)@([^\s()]+)\) (.*)$/); // ssh가 서버의 질문 앞에 붙이는 "(사용자@호스트) "
     if (who) q = who[3];
+    const by = askedBy(who ? `${who[1]}@${who[2]}`.toLowerCase() : '');
     if (!LOGIN_QUESTION.test(q) && !(inShell && SECRET.test(q))) {
       // 모르는 말이면 이 세션의 이름이 붙은 것만 질문으로 본다. 다른 이름이면 "(web@prod) ~ ❯ " 같은 셸 프롬프트일 수 있다
-      return who && who[1] === user && who[2].toLowerCase() === target ? q.trim().toLowerCase() : '';
+      return who && who[1] === user && who[2].toLowerCase() === target ? q.trim().toLowerCase() + by : '';
     }
     if (/\(yes\/no|'yes'/i.test(q)) return 'yes/no';
-    // 점프 서버를 거칠 때는, 점프 서버가 묻는 비밀번호와 대상 서버가 묻는 비밀번호가 다르다
-    const name = who ?? q.match(/([^\s@]+)@([^\s']+)'s /);
-    const via = tab.session?.jump_host?.trim() && name && name[2].toLowerCase() !== target ? ` ${name[1]}@${name[2]}` : '';
     const text = q.replace(/^.*[^\s@]+@[^\s']+'s /, '').replace(/[\s:>]+$/, '').trim().toLowerCase();
     if (/^(?:login|user ?name|user)$/.test(text)) return 'id';
     // 비밀번호라는 말이 있어도 로그인 비밀번호가 아닌 것: 새 비밀번호, 일회용 비밀번호, "Change now? [Y/N]" 등
     const other = /[?/]|\b(?:passphrase|pin|one[- ]?time|otp|token|code|new|again|retype|repeat|confirm|verify|current|old)\b|새|다시|현재|이전|확인|일회용/;
+    // 인증 코드는 어느 서버가 묻든 함께 친다 (한 번 쓰면 끝나고, 여러 서버가 같은 것을 받기도 한다)
+    if (/one[- ]?time|일회용|^(?!.*(?:password|암호|비밀)).*(?:\b(?:code|passcode|otp|token|yubikey)\b|인증)/.test(text)) return text;
     // "Password for 사용자@호스트:"처럼 뒤에 이름이 붙기도 한다
-    return /password|암호|비밀 ?번호/.test(text) && !other.test(text.replace(/ for \S+$/, '')) ? 'password' + via : text;
+    return (/password|암호|비밀 ?번호/.test(text) && !other.test(text.replace(/ for \S+$/, '')) ? 'password' : text) + by;
   }
 
   /** 셸 프롬프트 모양: $ # > % 한두 개로 끝난 줄 ("####" 같은 테두리는 아님) */
@@ -663,7 +743,8 @@
       }
       return;
     }
-    if (data.includes('\r')) {
+    // 줄이 바뀌어도 남는 질문은 Ctrl+J로 답한 것도 본다
+    if (data.includes('\r') || (question?.lasts && data.includes('\n'))) {
       const n = data.split('\r').length - 1;
       enterCount += n;
       // 셸에서 Enter를 두 번 쳤으면 로그인이 끝난 것으로 본다 (프롬프트 모양이 달라 못 알아본 경우 대비).
@@ -674,8 +755,8 @@
       }
       typing = null;
       typedAhead = false;
-      jumpAsks = false;
-      answered = !!tailLine;
+      askers.clear();
+      markAnswered();
       if (question) question.answered = true;
       if (tab.asking) app.setAsking(id, '');
       if (shellEnters >= 2) enableLog();
@@ -799,16 +880,8 @@
    *  점프 호스트를 쓰면 대상 서버 대신 점프 호스트로 확인한다. */
   async function askLogin() {
     const s = app.refreshSession(id)!;
-    let host = s.host;
-    let port = s.port;
     const jump = s.jump_host?.trim().split(',')[0];
-    if (jump) {
-      // [user@]host[:port] 또는 [user@][ipv6]:port
-      const hp = jump.slice(jump.lastIndexOf('@') + 1);
-      const m = hp.match(/^\[(.+)\](?::(\d+))?$|^([^:]+)(?::(\d+))?$/);
-      host = m?.[1] ?? m?.[3] ?? hp;
-      port = Number(m?.[2] ?? m?.[4] ?? 22);
-    }
+    const { host, port } = jump ? parseHop(jump) : s;
     const target = `${host}:${port}`;
     mode = 'checking';
     user = '';
@@ -847,7 +920,9 @@
     shellEnters = 0;
     tailLine = '';
     tailRaw = '';
-    jumpAsks = answered = false;
+    askers.clear();
+    sshAsks = false;
+    answered = 0;
     typing = null;
     typedAhead = false;
     mustChange = false;

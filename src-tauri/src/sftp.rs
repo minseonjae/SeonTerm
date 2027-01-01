@@ -6,10 +6,10 @@
 //! - FTP 세션(connect_ftp로 연결)도 같은 명령을 쓴다: 세션 id로 FTP 연결이 있으면 ftp 모듈로 넘긴다
 //! - S3 세션(connect_s3로 연결)도 마찬가지로 세션 id로 S3 연결이 있으면 s3 모듈로 넘긴다
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
@@ -21,6 +21,7 @@ use russh_sftp::protocol::StatusCode;
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::local_fs::blocking;
 use crate::ssh_client::{self, ConnectOpts, HostKeyPolicy, SshConn};
@@ -28,8 +29,12 @@ use crate::AppState;
 
 pub struct SftpConn {
     sftp: SftpSession,
+    /// 어느 서버인지 (Turn)
+    server: String,
     /// 지금 하고 있는 전송 수 (Moving)
     moving: Mutex<usize>,
+    /// 올리는 동안 읽기로 잡아 둔다 → 연결을 닫기 전에 올리던 것의 뒷정리를 기다린다 (disconnect_sftp)
+    uploading: tokio::sync::RwLock<()>,
     // 연결(점프 호스트 포함)을 들고 있어야 SSH 연결이 유지된다
     _ssh: SshConn,
 }
@@ -200,7 +205,8 @@ pub async fn connect_sftp(
     // 시작 폴더: 홈 디렉터리 (실패하면 /)
     let home = sftp.canonicalize(".").await.unwrap_or_else(|_| "/".to_string());
 
-    state.sftp_manager.insert(session_id.clone(), SftpConn { sftp, moving: Mutex::new(0), _ssh: ssh });
+    let server = format!("{}@{}:{} {}", opts.username, opts.host, opts.port, opts.jump_host);
+    state.sftp_manager.insert(session_id.clone(), SftpConn { sftp, server, moving: Mutex::new(0), uploading: Default::default(), _ssh: ssh });
     start_file_log(&state, &session_id, &opts.host, &opts.username, crate::session::SessionType::SFTP).await;
     log(&state, &session_id, &format!("CONNECT {}@{}:{} (home {})", opts.username, opts.host, opts.port, home)).await;
     Ok(home)
@@ -663,25 +669,56 @@ async fn stamp(sftp: &SftpSession, remote: &str) -> Option<(Option<u64>, Option<
     sftp.metadata(remote).await.ok().map(|m| (m.size, m.mtime))
 }
 
-/// 올리다 만(잘린) 원격 파일을 지운다. 파일은 닫아 둔 뒤에 부른다 (연결이 끊겼으면 지우기도 실패하고 넘어간다).
-/// 덮어쓰던 파일이 올리기 전(before) 그대로면 지우지 않는다: 다 받은 뒤에야 기존 파일과 바꾸는 서버는
-/// (S3에 저장하는 SFTP 서비스 등) 올리기가 실패하면 기존 파일을 그대로 지켜 둔다
-async fn remove_partial(sftp: &SftpSession, remote: &str, before: Option<(Option<u64>, Option<u32>)>) {
-    let work = async {
-        if before.is_some() {
-            let (now, link) = tokio::join!(stamp(sftp, remote), sftp.symlink_metadata(remote));
-            // 링크를 지우면 링크만 없어지고 잘린 실제 파일은 남으므로 그대로 둔다 (다시 올리면 제자리에 저장된다)
-            if now == before || (now.is_some() && link.is_ok_and(|m| m.is_symlink())) {
-                return;
+/// 원격 파일 하나를 올릴 차례 (SFTP·FTP). 같은 파일을 겹쳐 올리면 두 내용이 섞이고, 그만둔 쪽이 온전한 파일을 지울 수도 있다
+/// → 한 번에 하나만 올린다. 들고 있는 동안 내 차례이고, 나머지는 온 순서대로 기다린다 (다른 탭에서 올린 것도)
+pub(crate) struct Turn(OwnedMutexGuard<()>);
+
+impl Turn {
+    pub(crate) async fn wait(server: &str, remote: &str) -> Self {
+        static FILES: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+        let file = {
+            let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+            files.retain(|_, f| f.strong_count() > 0);
+            let key = format!("{} {}", server, remote);
+            files.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let f = Arc::default();
+                files.insert(key, Arc::downgrade(&f));
+                f
+            })
+        };
+        Turn(file.lock_owned().await)
+    }
+
+    /// 답이 오지 않을 때 뒷정리를 언제까지 기다릴지: 1분. 기다리는 것이 있으면 15초쯤 (그쪽이 비우고 새로 쓰므로 지우지 않아도 된다.
+    /// 더 짧으면 느린 회선에서 앞서 보낸 것(0.5MB까지)이 아직 가는 중인데 포기한다)
+    async fn give_up(&self) {
+        for n in 1..=12 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if n >= 3 && Arc::strong_count(OwnedMutexGuard::mutex(&self.0)) > 1 {
+                break;
             }
         }
-        let _ = sftp.remove_file(remote).await;
-    };
-    // 답은 함께 받는 자료 뒤에 줄을 서므로 늦을 수 있다. 1분까지만 기다리고, 그 안에 끝나지 않으면 지우기를 보내만 둔다
-    // (요청은 처음 한 번 실행할 때 나간다. 뒤에서 이어서 하게 두면, 그사이 다시 올린 파일을 지울 수 있다)
-    if tokio::time::timeout(Duration::from_secs(60), work).await.is_err() {
-        let _ = tokio::time::timeout(Duration::ZERO, sftp.remove_file(remote)).await;
     }
+}
+
+/// 올리다 만(잘린) 원격 파일을 지운다. 파일은 닫아 둔 뒤에 부른다. before: 올리기 전에 있던 파일의 정보, sent: 보내려 한 크기
+async fn remove_partial(sftp: &SftpSession, remote: &str, before: Option<(Option<u64>, Option<u32>)>, sent: u64, turn: &Turn) {
+    // 먼저 물어보고, 답을 듣지 못하면 지우기를 보내지 않는다: 회선이 죽었거나 함께 받는 자료가 밀려 있으면
+    // 한참 뒤에 닿아, 그사이 다시 올린 파일을 지운다
+    let ask = async { tokio::join!(stamp(sftp, remote), sftp.symlink_metadata(remote)) };
+    let (now, link) = tokio::select! {
+        r = ask => r,
+        _ = turn.give_up() => return,
+    };
+    // 올리기 전 그대로: 다 받은 뒤에야 기존 파일과 바꾸는 서버는(S3에 저장하는 SFTP 서비스 등) 올리기가 실패하면 기존 파일을 지켜 둔다
+    let kept = before.is_some() && now == before;
+    // 보낸 것보다 크면 그사이 다른 기기나 다른 주소로 올린 것이다
+    let other = now.and_then(|(size, _)| size).is_some_and(|n| n > sent);
+    // 링크를 지우면 링크만 없어지고 잘린 실제 파일은 남으므로 그대로 둔다 (다시 올리면 제자리에 저장된다)
+    if kept || other || link.is_ok_and(|m| m.is_symlink()) {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(60), sftp.remove_file(remote)).await;
 }
 
 /// 올리기의 한 걸음(조각 쓰기, 닫기)을 mins분까지만 기다린다. 올리는 중에 회선이 죽으면 보내던 것이 소켓에서 막혀
@@ -692,13 +729,15 @@ async fn step(mins: u64, fut: impl Future<Output = std::io::Result<()>>) -> std:
 
 /// 로컬 파일 하나를 원격으로. 취소되거나 실패하면 올리다 만 파일이 정상 이름으로 남지 않게 지운다
 async fn copy_up(
-    sftp: &SftpSession,
+    conn: &SftpConn,
     local: &Path,
     remote: &str,
     overwrite: bool,
     t: &mut Tracker<'_>,
     transfer_id: &str,
 ) -> Result<(), String> {
+    let sftp = &conn.sftp;
+    let turn = cancellable(transfer_id, Turn::wait(&conn.server, remote)).await?;
     let read_err = |e: std::io::Error| format!("Failed to read {}: {}", local.display(), e);
     let mut src = tokio::fs::File::open(local).await.map_err(read_err)?;
     let before = if overwrite { cancellable(transfer_id, stamp(sftp, remote)).await? } else { None };
@@ -707,10 +746,12 @@ async fn copy_up(
     let mut n = src.read(&mut buf).await.map_err(read_err)?;
     // 앞 파일을 마무리하는 동안 취소했을 때도 마찬가지다
     not_cancelled(transfer_id)?;
+    let mut sent = 0;
     let mut dst = sftp.create(remote).await.map_err(|e| err(&format!("Failed to create {}", remote), e))?;
-    let sent: Result<(), String> = async {
+    let result: Result<(), String> = async {
         let mut first = true;
         while n > 0 {
+            sent += n as u64;
             let write = step(1, dst.write_all(&buf[..n]));
             // 취소는 첫 조각을 보낸 뒤부터 본다: 한 조각짜리 작은 파일은 시작했으면 끝까지 올린다
             // (여기서 멈추면 한 바이트도 못 올린 채 서버의 기존 파일만 없어진다)
@@ -723,12 +764,12 @@ async fn copy_up(
         Ok(())
     }
     .await;
-    if let Err(e) = sent {
+    if let Err(e) = result {
         // 버리면 닫기 요청이 나간다. 답은 기다리지 않는다: 서버는 온 순서대로 처리한다 (열린 파일은 지우지 못하는 서버가 있어 먼저 닫는다)
         drop(dst);
-        // 답이 없어서 그만둔 것이면 지우기를 보내지 않는다: 늦게 닿으면, 다시 연결해 올린 새 파일을 지울 수 있다
+        // 답이 없어서 그만둔 것이면 물어볼 것도 없다
         if !e.starts_with(LOST) {
-            remove_partial(sftp, remote, before).await;
+            remove_partial(sftp, remote, before, sent, &turn).await;
         }
         return Err(e);
     }
@@ -738,7 +779,7 @@ async fn copy_up(
         drop(dst);
         // 응답이 늦은 것뿐이면(시간 초과) 서버에는 다 저장됐을 수 있으므로 지우지 않는다
         if e.kind() != std::io::ErrorKind::TimedOut {
-            remove_partial(sftp, remote, before).await;
+            remove_partial(sftp, remote, before, sent, &turn).await;
         }
         return Err(err("Failed to close remote file", e));
     }
@@ -888,6 +929,10 @@ pub(crate) fn collect_upload(local_paths: &[String], remote_dir: &str, transfer_
             skipped += 1;
         }
     }
+    // 여러 폴더에서 고른 파일의 이름이 같으면(찾기 결과에서 끌어다 놓은 것 등) 앞의 것만 올린다. 그대로 두면 뒤의 것이 말없이 덮어쓴다
+    let (found, mut names) = (jobs.len(), HashSet::new());
+    jobs.retain(|(_, remote, _)| names.insert(remote.clone()));
+    skipped += found - jobs.len();
     Ok((jobs, make_dirs, skipped))
 }
 
@@ -931,6 +976,7 @@ async fn upload(
     let conn = session(state, session_id)?;
     let sftp = &conn.sftp;
     let _moving = Moving::start(&conn);
+    let _uploading = conn.uploading.read().await;
 
     // 1) 올릴 파일 목록 만들기 (폴더는 안쪽까지)
     let (jobs, mut make_dirs, skipped) = collect_upload_async(local_paths, remote_dir, transfer_id.to_string()).await?;
@@ -985,7 +1031,7 @@ async fn upload(
     let mut t = Tracker::new(app, transfer_id, jobs.iter().map(|j| j.2));
     for (local, remote, _) in &jobs {
         t.start(file_name(local));
-        let r = copy_up(sftp, local, remote, overwrite, &mut t, transfer_id).await;
+        let r = copy_up(&conn, local, remote, overwrite, &mut t, transfer_id).await;
         log_result(state, session_id, format!("UPLOAD {} -> {}", local.display(), remote), r).await?;
         t.file_done();
     }
@@ -1069,7 +1115,12 @@ pub async fn disconnect_sftp(state: tauri::State<'_, AppState>, session_id: Stri
     }
     state.s3_manager.remove(&session_id);
     if let Some(c) = state.sftp_manager.remove(&session_id) {
-        let _ = c.sftp.close().await;
+        // 하던 전송은 화면이 먼저 취소한다. 바로 닫으면 올리다 만 파일을 지우라는 말이 서버에 가지 못하고 정상 이름으로 남는다
+        // → 올리던 것의 뒷정리(remove_partial, 1분까지)가 끝난 뒤에 닫는다. 받던 것은 기다리지 않는다
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(60), c.uploading.write()).await;
+            let _ = c.sftp.close().await;
+        });
     }
     let mut logs = state.ssh_log_manager.lock().await;
     logs.write_line(&session_id, "DISCONNECT");

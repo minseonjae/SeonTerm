@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -26,8 +26,8 @@ use tauri::Manager;
 use crate::cert_pin::{self, PinKind, PinnedCertVerifier};
 use crate::local_fs::blocking;
 use crate::sftp::{
-    check_existing, create_part_blocking, file_name, format_permissions, format_time, is_cancelled, join, local_target, none_exists, not_cancelled, safe_local_name,
-    split_parent, CaseTwins, FileEntry, RemoteItem, Tracker, TransferResult, Tree, CANCELLED, CHUNK, LOST,
+    cancellable, check_existing, create_part_blocking, file_name, format_permissions, format_time, is_cancelled, join, local_target, none_exists, not_cancelled, safe_local_name,
+    split_parent, CaseTwins, FileEntry, RemoteItem, Tracker, TransferResult, Tree, Turn, CANCELLED, CHUNK, LOST,
 };
 use crate::AppState;
 
@@ -71,6 +71,8 @@ impl FtpConnectOpts {
 /// 연결 하나와 그 연결에서 알아낸 서버 특성
 pub(crate) struct Client {
     ftp: Ftp,
+    /// 어느 서버인지 (Turn)
+    server: String,
     /// 패시브에서 EPSV를 쓰는지 (서버가 거절하면 PASV로 바꾼다)
     epsv: bool,
     /// MLSD로 목록을 읽는지 (FEAT에 MLST가 있을 때)
@@ -79,28 +81,29 @@ pub(crate) struct Client {
     list_a: bool,
     /// 파일의 수정 시각을 알려 주는지 (FEAT에 MDTM이 있을 때)
     mdtm: bool,
-    /// 읽지 않은 응답이 남아 이후 명령과 응답이 하나씩 어긋날 수 있는지 → 이 연결은 다시 열어야 한다.
-    /// 전송을 ABOR로 중단했거나(서버가 이미 226을 보낸 뒤면 ABOR의 응답이 남는다) 물음의 답을 제때 받지 못한 경우
+    /// 읽지 않은 응답이 남아 이후 명령과 응답이 어긋날 수 있는지 → 이 연결은 다시 열어야 한다.
+    /// 전송을 ABOR로 중단했거나(그 응답이 늦게 오면 둘까지 남는다: 전송이 끝났다는 것과 ABOR의 것) 물음의 답을 제때 받지 못한 경우
     tainted: bool,
 }
 
 /// 세션 하나의 FTP 연결
 pub struct FtpConn {
     opts: FtpConnectOpts,
-    /// 제어 연결 (끊긴 것을 알면 None)
-    ctrl: Mutex<Option<Client>>,
+    /// 제어 연결 (끊긴 것을 알면 None). 온 순서대로 쓴다: 기다리는 받기보다 그 파일 지우기가 먼저 되면 안 된다
+    ctrl: tokio::sync::Mutex<Option<Client>>,
     /// 이 서버가 EPSV를 받는지 (전송용 새 연결에 그대로 쓴다)
     epsv_ok: AtomicBool,
 }
 
 impl FtpConn {
-    fn lock(&self) -> MutexGuard<'_, Option<Client>> {
-        self.ctrl.lock().unwrap_or_else(|e| e.into_inner())
+    /// 전송에 쓸 제어 연결을 잡는다. 기다리는 동안 취소하면 그만둔다
+    fn lock_for(&self, transfer_id: &str) -> Result<tokio::sync::MutexGuard<'_, Option<Client>>, String> {
+        tauri::async_runtime::block_on(cancellable(transfer_id, self.ctrl.lock()))
     }
 
     /// 제어 연결이 아직 살아 있는지 NOOP으로 확인한다. 죽었으면 버린다
     fn alive(&self) -> bool {
-        let mut g = self.lock();
+        let mut g = self.ctrl.blocking_lock();
         g.take_if(|c| c.ftp.noop().is_err());
         g.is_some()
     }
@@ -116,7 +119,7 @@ impl FtpConn {
 
     /// 접속 종료 (QUIT)
     pub fn close(&self) {
-        let c = self.lock().take();
+        let c = self.ctrl.blocking_lock().take();
         if let Some(mut c) = c {
             let _ = c.ftp.quit();
         }
@@ -365,7 +368,7 @@ fn open(o: &FtpConnectOpts, epsv: bool) -> Result<Client, OpErr> {
         let _ = ftp.opts("UTF8", Some("ON"));
     }
     let mdtm = has("MDTM");
-    Ok(Client { ftp, epsv: !o.active && epsv, mlsd, list_a: true, mdtm, tainted: false })
+    Ok(Client { ftp, server: format!("{}@{}:{}", o.username, o.host, o.port), epsv: !o.active && epsv, mlsd, list_a: true, mdtm, tainted: false })
 }
 
 /// 서버가 모르거나 받지 않는 명령이라고 답했는지
@@ -418,7 +421,7 @@ where
 {
     blocking(move || {
         let r = {
-            let mut g = conn.lock();
+            let mut g = conn.ctrl.blocking_lock();
             match g.as_mut() {
                 Some(c) => f(c),
                 None => return Err(format!("{}not connected", LOST)),
@@ -430,7 +433,7 @@ where
 }
 
 /// 전송용 새 연결로 작업한다. 새 연결을 열 수 없으면(동시 접속 제한 등) 제어 연결을 쓴다
-fn with_transfer<T>(conn: &FtpConn, f: impl FnOnce(&mut Client) -> Result<T, OpErr>) -> Result<T, OpErr> {
+fn with_transfer<T>(conn: &FtpConn, transfer_id: &str, f: impl FnOnce(&mut Client) -> Result<T, OpErr>) -> Result<T, OpErr> {
     // 연결 문제로 실패했으면 QUIT 응답을 기다리지 않고 그냥 닫는다
     let close = |mut c: Client, r: &Result<T, OpErr>| {
         if !matches!(r, Err(e) if e.net) {
@@ -448,7 +451,7 @@ fn with_transfer<T>(conn: &FtpConn, f: impl FnOnce(&mut Client) -> Result<T, OpE
         }
         Err(e) if e.msg.starts_with("FTPCERT_") => Err(e),
         Err(_) => {
-            let mut g = conn.lock();
+            let mut g = conn.lock_for(transfer_id)?;
             let r = match g.as_mut() {
                 Some(c) => f(c),
                 None => return Err(format!("{}not connected", LOST).into()),
@@ -481,7 +484,7 @@ pub async fn connect_ftp(state: tauri::State<'_, AppState>, session_id: String, 
     })
     .await?;
 
-    let conn = FtpConn { opts: opts.clone(), ctrl: Mutex::new(Some(client)), epsv_ok: AtomicBool::new(true) };
+    let conn = FtpConn { opts: opts.clone(), ctrl: tokio::sync::Mutex::new(Some(client)), epsv_ok: AtomicBool::new(true) };
     if let Some(old) = state.ftp_manager.insert(session_id.clone(), conn) {
         tokio::task::spawn_blocking(move || old.close());
     }
@@ -816,10 +819,10 @@ fn copy_down_to(c: &mut Client, remote: &str, mut dst: std::fs::File, local: &Pa
 }
 
 /// 서버에 파일 정보를 묻는다. 답은 했지만 알려 주지 않으면(없는 파일, 지원하지 않는 명령) None, 응답을 받지 못하면 오류.
-/// 전송을 중단한(abort) 뒤에는 읽지 않은 응답이 하나 남아 있을 수 있으므로, 답이 맞지 않으면 같은 것을 한 번 더 묻는다
-/// (하나 밀려 있어도 두 번째에는 첫 물음의 답을 읽는다)
+/// 전송을 중단한(abort) 뒤에는 읽지 않은 응답이 둘까지 남아 있을 수 있으므로, 답이 맞지 않으면 같은 것을 두 번 더 묻는다
+/// (둘이 밀려 있어도 세 번째에는 첫 물음의 답을 읽는다)
 fn ask<T>(c: &mut Client, q: impl Fn(&mut Ftp) -> FtpResult<T>) -> FtpResult<Option<T>> {
-    for _ in 0..if c.tainted { 2 } else { 1 } {
+    for _ in 0..if c.tainted { 3 } else { 1 } {
         match q(&mut c.ftp) {
             Ok(v) => return Ok(Some(v)),
             Err(e @ FtpError::ConnectionError(_)) => return Err(e),
@@ -835,10 +838,27 @@ fn stamp(c: &mut Client, remote: &str) -> FtpResult<Option<String>> {
     ask(c, |f| if mdtm { f.mdtm(remote).map(|t| t.to_string()) } else { f.size(remote).map(|n| n.to_string()) })
 }
 
-/// 올리다 만(잘린) 원격 파일을 지운다. 덮어쓰던 파일이 올리기 전(before) 그대로면 지우지 않는다:
-/// 다 받은 뒤에야 기존 파일과 바꾸는 서버는 올리기가 실패하면 기존 파일을 그대로 지켜 둔다
-fn remove_partial(c: &mut Client, remote: &str, before: Option<String>) -> FtpResult<()> {
-    if before.is_some() && stamp(c, remote)? == before {
+/// 올릴 차례를 기다린다 (Turn)
+fn wait_turn(c: &mut Client, remote: &str, transfer_id: &str) -> Result<Turn, OpErr> {
+    let mut turn = std::pin::pin!(cancellable(transfer_id, Turn::wait(&c.server, remote)));
+    loop {
+        match tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(30), turn.as_mut()).await }) {
+            Ok(r) => return Ok(r?),
+            // 오래 기다리면 서버가 쉬는 연결로 보고 끊으므로 가끔 말을 건다
+            Err(_) => c.ftp.noop().map_err(|e| fe(&format!("Failed to create {}", remote), e))?,
+        }
+    }
+}
+
+/// 올리다 만(잘린) 원격 파일을 지운다. before: 올리기 전에 있던 파일의 정보, sent: 보내려 한 크기.
+/// 먼저 물어보고, 답을 듣지 못하면 지우기를 보내지 않는다: 회선이 살아난 뒤에 닿으면, 그사이 다시 올린 파일을 지운다
+fn remove_partial(c: &mut Client, remote: &str, before: Option<String>, sent: u64) -> FtpResult<()> {
+    // 크기를 먼저 묻는다: 응답이 밀려 있으면 앞 물음의 답을 읽는데(ask), 시각(숫자 14자리)은 크기로도 읽힌다
+    let size = ask(c, |f| f.size(remote))?;
+    // 올리기 전 그대로: 다 받은 뒤에야 기존 파일과 바꾸는 서버는 올리기가 실패하면 기존 파일을 지켜 둔다
+    let kept = before.is_some() && stamp(c, remote)? == before;
+    // 보낸 것보다 크면 그사이 다른 기기나 다른 주소로 올린 것이다
+    if kept || size.is_some_and(|n| n as u64 > sent) {
         return Ok(());
     }
     c.ftp.rm(remote)
@@ -846,6 +866,7 @@ fn remove_partial(c: &mut Client, remote: &str, before: Option<String>) -> FtpRe
 
 /// 로컬 파일 하나를 원격으로 (취소되거나 실패하면 올리다 만 파일 삭제)
 fn copy_up(c: &mut Client, local: &Path, remote: &str, overwrite: bool, t: &mut Tracker<'_>, transfer_id: &str) -> Result<(), OpErr> {
+    let _turn = wait_turn(c, remote, transfer_id)?;
     let read_err = |e: std::io::Error| format!("Failed to read {}: {}", local.display(), e);
     let mut src = std::fs::File::open(local).map_err(read_err)?;
     let before = if overwrite {
@@ -862,13 +883,13 @@ fn copy_up(c: &mut Client, local: &Path, remote: &str, overwrite: bool, t: &mut 
     let mut n = src.read(&mut buf).map_err(read_err)?;
     // 앞 파일을 마무리하는 동안 취소했을 때도 마찬가지다
     not_cancelled(transfer_id)?;
+    let mut sent = 0;
     let mut dst = c.data(&format!("STOR {}", remote)).map_err(|e| fe(&format!("Failed to create {}", remote), e))?;
-    let mut n_total = 0u64;
     let mut send = || -> Result<(), OpErr> {
         let lost = |e| fe("Upload failed", FtpError::ConnectionError(e));
         while n > 0 {
+            sent += n as u64;
             dst.write_all(&buf[..n]).map_err(lost)?;
-            n_total += n as u64;
             t.add(n);
             n = src.read(&mut buf).map_err(read_err)?;
             // 취소는 첫 조각을 보낸 뒤부터 본다: 한 조각짜리 작은 파일은 시작했으면 끝까지 올린다
@@ -881,7 +902,7 @@ fn copy_up(c: &mut Client, local: &Path, remote: &str, overwrite: bool, t: &mut 
     };
     if let Err(e) = send() {
         c.abort(dst);
-        let _ = remove_partial(c, remote, before);
+        let _ = remove_partial(c, remote, before, sent);
         return Err(e);
     }
     // 서버는 데이터를 다 받은 뒤에야 저장에 실패했다고(디스크 가득 참, 용량 제한 등) 알려 주기도 한다
@@ -894,8 +915,8 @@ fn copy_up(c: &mut Client, local: &Path, remote: &str, overwrite: bool, t: &mut 
             // 보낸 크기와 같으면 다 저장된 것이다 (연결을 닫는 과정만 실패로 답하는 서버가 있다).
             // 크기를 알 수 없으면 저장하지 못했다고 답했을 때만 지운다
             let r = ask(c, |f| f.size(remote)).and_then(|n| {
-                if n.map_or(save_failed, |n| n as u64 != n_total) {
-                    remove_partial(c, remote, before)
+                if n.map_or(save_failed, |n| n as u64 != sent) {
+                    remove_partial(c, remote, before, sent)
                 } else {
                     Ok(())
                 }
@@ -977,7 +998,7 @@ pub async fn download(
     overwrite: bool,
 ) -> Result<TransferResult, String> {
     blocking(move || {
-        with_transfer(&conn, |c| download_blocking(&app, c, &session_id, &transfer_id, &items, local_dir.as_deref(), local_file.as_deref(), overwrite))
+        with_transfer(&conn, &transfer_id, |c| download_blocking(&app, c, &session_id, &transfer_id, &items, local_dir.as_deref(), local_file.as_deref(), overwrite))
             .map_err(|e| conn.finish(e))
     })
     .await
@@ -1050,7 +1071,7 @@ pub async fn upload(
     overwrite: bool,
 ) -> Result<TransferResult, String> {
     blocking(move || {
-        with_transfer(&conn, |c| upload_blocking(&app, c, &session_id, &transfer_id, &local_paths, &remote_dir, overwrite)).map_err(|e| conn.finish(e))
+        with_transfer(&conn, &transfer_id, |c| upload_blocking(&app, c, &session_id, &transfer_id, &local_paths, &remote_dir, overwrite)).map_err(|e| conn.finish(e))
     })
     .await
 }
