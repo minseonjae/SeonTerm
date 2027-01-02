@@ -177,7 +177,7 @@
     const split = term.buffer.active.type === 'alternate' && text.includes('│');
     const keep = loggedIn && !split && /secret|asks/.test(cursorState()) && !below();
     act();
-    if (keep) cut = { text, left: seen(), done: sent.feeds === feeds && sent.text === text ? feeds : null };
+    if (keep) cut = { text, left: plain(shownText()), done: sent.feeds === feeds && sent.text === text ? feeds : null };
   }
 
   function refit() {
@@ -465,8 +465,11 @@
   /** 커서가 아직 그 묻는 줄에 있는가 */
   function isCut(): boolean {
     if (!cut) return false;
-    const rest = seen();
-    const same = rest === cut.left;
+    const text = shownText();
+    if (asksSecret(text) && !asksSecret(cut.text)) return false; // 적어 둔 것은 아니었는데 이제 비밀번호 질문이 보이면 보이는 대로 읽는다 (콘솔이 그리다 만 "암호::"를 적었을 때 등)
+    const rest = plain(text);
+    // 크기가 바뀐 직후의 모습이거나, 다시 그려 온전해진 질문이거나. 줄 끝에 놓였던 ':'는 친 만큼 찍힌 '*'에 덮이거나 커서 뒤에 있기도 한다 (cursorCol)
+    const same = rest === cut.left || rest === plain(cut.text) || (!!rest && rest + ':' === cut.left);
     // 답한 뒤에는 줄이 바뀌기 전까지만. 빈 줄이면 명령이 도는 중이다
     if (cut.done !== null) return same && !!rest && cut.done === feeds;
     // tmux에서는 답하지 않은 채 다른 창으로 옮겨 갈 수 있다
@@ -475,16 +478,35 @@
     // 화면을 스스로 다시 그리는 Windows 콘솔은 글자 수와 칸 수가 같으면 커서를 빈 아랫줄에 두고, 묻는 중에 아래에 다른 글이 찍히기도 한다
     return same || (!!secretText(cut.text) && (cut.text.startsWith(rest) || cut.left.startsWith(rest)));
   }
-  /** 견줄 때 쓰는 보이는 글자: 친 만큼 찍힌 '*'와 끝의 빈칸은 뺀다 */
-  const seen = () => shownText().replace(STARS, '').trimEnd();
+  /** 견줄 때 쓰는 글자: 친 만큼 찍힌 '*'와 끝의 빈칸은 뺀다 */
+  const plain = (text: string) => text.replace(STARS, '').trimEnd();
 
-  /** 커서 앞에 보이는 글자. 칸이 좁아 여러 줄로 이어진 것도 합친다 (줄바꿈 없는 긴 출력 뒤일 수 있어 몇 줄까지만).
-   *  윗줄 끝의 글자 없는 칸은 뺀다 (진짜 빈칸은 남는다). 그대로 읽으면 한글이 마지막 한 칸에 들어가지 못해 넘어갔거나 칸이 넓어졌을 때 "암 호:"가 된다 */
+  /** 커서 앞에 보이는 글자. 다만 질문을 몰라보면 비밀번호가 다른 서버로 가므로, 달리 읽어야 비밀번호 질문이 되면 그것을 쓴다:
+   *  화면 밖에 남은 글자까지 읽은 것(칸을 좁힌 tmux가 다시 그리기 전에는 그것도 질문의 일부다), 나뉜 한글을 이은 것 */
   function shownText(): string {
+    const text = readUp(term.cols);
+    return [text, readUp(), readUp(term.cols, true)].find(asksSecret) ?? text;
+  }
+  /** 비밀번호 등을 묻는 말로 끝나는가. 글자만 본다 (내가 친 것인지 등은 secretText가 가린다). 긴 줄에서는 SECRET이 느리므로 끝 글자부터 본다 */
+  const asksSecret = (text: string) => plain(text).endsWith(':') && SECRET.test(plain(text));
+
+  /** 커서 앞의 글자. 칸이 좁아 여러 줄로 이어진 것도 합친다 (줄바꿈 없는 긴 출력 뒤일 수 있어 몇 줄까지만).
+   *  윗줄 끝의 글자 없는 칸은 뺀다 (진짜 빈칸은 남는다). 그대로 읽으면 한글이 마지막 한 칸에 들어가지 못해 넘어갔거나 칸이 넓어졌을 때 "암 호:"가 된다.
+   *  width: 윗줄을 읽을 칸 수. tmux 안에서 칸을 좁히면 화면 밖에 옛 글자가 남는다.
+   *  rejoin: Windows 콘솔과 screen은 그 한 칸을 진짜 빈칸으로 채우므로 그것도 뺀다. tmux는 한글로 시작하는 아랫줄을 이어진 줄로 알리지 않을 때가 있으므로,
+   *  줄 끝까지 찬 윗줄과 합쳐야 "암호" 같은 낱말이 되면 잇는다 (사이에 다른 글자가 끼어도 질문이면, 따로 찍힌 윗줄에 그 낱말이 있을 뿐이다) */
+  function readUp(width?: number, rejoin = false): string {
     const b = term.buffer.active;
-    let y = b.baseY + b.cursorY;
-    let s = b.getLine(y)?.translateToString(false, 0, b.cursorX) ?? '';
-    for (let n = 0; n < 50 && y > 0 && b.getLine(y)?.isWrapped; n++) s = (b.getLine(--y)?.translateToString(true) ?? '') + s;
+    let y = cursorRow();
+    let s = b.getLine(y)?.translateToString(false, 0, cursorCol()) ?? '';
+    for (let n = 0; n < 50 && y > 0; n++) {
+      const row = b.getLine(y)!;
+      const wide = rejoin && row.getCell(0)?.getWidth() === 2;
+      let up = b.getLine(--y)!.translateToString(row.isWrapped, 0, width);
+      if (wide) up = up.replace(/ $/, ''); // 하나만 뺀다. 따로 찍힌 짧은 윗줄은 빈칸이 남아 이어지지 않는다
+      if (!row.isWrapped && !(wide && asksSecret(up + s) && !asksSecret(`${up}\n${s}`))) break;
+      s = up + s;
+    }
     return s;
   }
 
@@ -500,15 +522,26 @@
   const PAGER = /^\s*:\s*$|\(END\)\s*$|\(file \d+ of \d+\)|--\s*\(?more\b[^-]*--|\[q quit\||\blines? \d+(?:-\d+)?|\(press h for help/i;
 
   const cursorRow = () => term.buffer.active.baseY + term.buffer.active.cursorY;
-  /** 커서 자리에 있는 글자 (치던 줄에서 커서만 앞으로 옮겼거나 vim 등). 줄 끝이면 빈 문자열.
+  /** 커서가 있는 줄의 x번째 칸에 있는 글자 */
+  const charAt = (x: number) => term.buffer.active.getLine(cursorRow())?.getCell(x)?.getChars().trim() ?? '';
+  /** 커서 앞에 있는 칸의 수. tmux는 줄 끝까지 찬 줄의 커서를 마지막 글자 위에 둔다. 그 글자가 묻는 말의 끝인 ':'이면 그것도 커서 앞에 있는 것이다.
+   *  아래에 글자가 있으면 vim 등에서 커서를 그 글자에 둔 것이다 */
+  function cursorCol(): number {
+    const { type, cursorX } = term.buffer.active;
+    return inTmux && type === 'alternate' && cursorX === term.cols - 1 && charAt(cursorX) === ':' && !below() ? term.cols : cursorX;
+  }
+  /** 커서 자리에 있는 글자 (치던 줄에서 커서만 앞으로 옮겼거나 vim 등). 줄 끝이면 빈 문자열 (그 뒤에는 화면 밖에 남은 글자가 있을 수 있다. readUp).
    *  잘린 줄은 커서가 마지막 글자 위에 놓이므로 보지 않는다 */
-  const atCursor = () => (isCut() ? '' : (term.buffer.active.getLine(cursorRow())?.getCell(term.buffer.active.cursorX)?.getChars().trim() ?? ''));
+  function atCursor(): string {
+    const x = cursorCol();
+    return x < term.cols && !isCut() ? charAt(x) : '';
+  }
 
   /** 커서 아래에도 글자가 있는가. tmux의 상태 줄과 apt의 진행 막대는 뺀다 */
   function below(): boolean {
     const b = term.buffer.active;
     for (let y = cursorRow() + 1; y < b.baseY + term.rows - (inTmux ? 1 : 0); y++) {
-      const row = b.getLine(y)?.translateToString(true).trim();
+      const row = b.getLine(y)?.translateToString(true, 0, term.cols).trim(); // 화면 밖에 남은 글자는 뺀다 (readUp)
       if (row && !/^Progress: \[ *\d+%\]/.test(row)) return true;
     }
     return false;
@@ -519,8 +552,9 @@
     const alt = term.buffer.active.type === 'alternate';
     const text = cursorText();
     const now = Date.now();
-    // Enter를 친 줄에 아직 그대로 있는가
-    const same = sent.text.trim() && text.startsWith(sent.text) && sent.feeds === feeds && sent.row === cursorRow();
+    // Enter를 친 줄에 아직 그대로 있는가. 뒤에 글이 더 붙으면 나뉜 한글을 잇지 않아 빈칸이 달라지므로(shownText) 빈칸은 보지 않는다
+    const tight = (s: string) => s.replace(/ /g, '');
+    const same = sent.text.trim() && sent.feeds === feeds && sent.row === cursorRow() && tight(text).startsWith(tight(sent.text));
     if (!text.trim() || (same && now - sent.at < 1000)) return 'wait';
     const known = alt ? [...starts.alternate, ...starts.normal] : starts.normal;
     // 빈 프롬프트에서 치기 시작한 그 줄에 아직 있는가 (Tab 목록 등이 나와 아래에 다시 그려도 같은 프롬프트로 시작한다).
@@ -557,13 +591,17 @@
   /** 마지막 Enter 뒤에 비밀번호나 예/아니요를 물었는데 커서가 그 아랫줄로 내려가 있는가 (묻는 말 뒤에 로그가 찍혔거나, 묻는 말을 한 줄로 찍는 스크립트) */
   function askedAbove(): boolean {
     const b = term.buffer.active;
+    const asks = (s: string) => secretText(s) || secretText(s.slice(0, s.indexOf(':') + 1)) || /[[(]\s*y(?:es)?\s*\/\s*n[^\])]*[\])]\W*$/i.test(s);
     let text = '';
+    let joined = ''; // 나뉜 한글을 이은 것 (readUp)
     for (let y = cursorRow() - 1, n = feeds - sent.feeds - 1; y >= b.baseY && n > 0; y--) {
       const row = b.getLine(y);
-      text = (row?.translateToString(true) ?? '') + text;
+      const line = row?.translateToString(true) ?? '';
+      joined = (b.getLine(y + 1)?.getCell(0)?.getWidth() === 2 ? line.replace(/ $/, '') : line) + joined;
+      text = line + text;
       if (row?.isWrapped) continue; // 칸이 좁아 여러 줄로 이어진 것은 합친다
-      if (secretText(text) || secretText(text.slice(0, text.indexOf(':') + 1)) || /[[(]\s*y(?:es)?\s*\/\s*n[^\])]*[\])]\W*$/i.test(text)) return true;
-      text = '';
+      if (asks(text) || asks(joined)) return true;
+      text = joined = '';
       n--;
     }
     return false;
