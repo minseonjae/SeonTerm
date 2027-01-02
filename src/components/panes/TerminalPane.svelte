@@ -160,10 +160,31 @@
     find();
   }
 
+  /** 비밀번호나 예/아니요 등을 묻는 줄이 떠 있을 때 크기를 바꾸거나 화면을 지웠으면 그 줄.
+   *  xterm은 셸이 다시 그릴 것으로 보고 커서가 있는 줄은 접지 않고 자르는데, sudo나 ssh는 묻는 줄을 다시 그리지 않는다.
+   *  남은 글자로 판단하면 묻는 줄인지 몰라, 친 비밀번호가 동시 입력으로 다른 서버에도 간다.
+   *  text: 원래 글자, left: 잘리고 남은 글자, done: 답하거나 멈췄을 때의 feeds (아직이면 null) */
+  let cut: { text: string; left: string; done: number | null } | null = null;
+
+  /** 커서 줄이 잘릴 수 있는 일(크기 바꾸기, 화면 지우기)을 한다. 묻는 줄이었으면 적어 둔다. 다만 이때는 적지 않는다.
+   *  - 로그인하기 전: 로그인 질문은 출력에서 읽는다. 저장된 비밀번호로 앱이 답한 것은 여기서 알 수 없다
+   *  - 끊긴 뒤와 AI 탭: 동시 입력이 커서 줄을 보지 않는다
+   *  - 커서 아래에 글자가 있을 때: 지나간 질문으로 본다. Windows 콘솔이 옛 크기로 그린 것이 늦게 오면 커서가 잠깐 위쪽 줄에 놓인다
+   *  - 좌우로 나눈 tmux: 남은 글자가 옆 칸의 것일 수 있다. 묻는 줄은 tmux가 곧 다시 그린다 */
+  function keepLine(act: () => void) {
+    const text = cursorText();
+    const loggedIn = mode === 'live' && (logEnabled || tab.kind === 'local');
+    const split = term.buffer.active.type === 'alternate' && text.includes('│');
+    const keep = loggedIn && !split && /secret|asks/.test(cursorState()) && !below();
+    act();
+    if (keep) cut = { text, left: seen(), done: sent.feeds === feeds && sent.text === text ? feeds : null };
+  }
+
   function refit() {
     if (host.offsetWidth < 20 || host.offsetHeight < 20) return;
     try {
-      fit.fit();
+      const size = fit.proposeDimensions();
+      if (size && (size.cols !== term.cols || size.rows !== term.rows)) keepLine(() => fit.fit());
     } catch {
       /* 아직 보이지 않음 */
     }
@@ -435,12 +456,35 @@
   const TERM_REPLY = /^\x1b(?:\[(?!1;(?:[2-9]|1[0-6])R)[?>=]?[\d;]*(?:[cnRtIO]|\$y)|[\]P].)/;
 
   // ── 커서가 있는 줄 (동시 입력이 치던 줄이 남았는지 볼 때 쓴다) ──
-  /** 커서 앞의 글자. 칸이 좁아 여러 줄로 이어진 것도 합친다 (줄바꿈 없는 긴 출력 뒤일 수 있어 몇 줄까지만) */
-  function cursorText(): string {
+  /** 비밀번호를 치는 만큼 찍히는 것 (그렇게 하는 sudo도 있다) */
+  const STARS = /[*•●]+$/;
+
+  /** 커서 앞의 글자. 묻는 줄이 잘렸으면 원래 글자 */
+  const cursorText = () => (isCut() ? cut!.text : shownText());
+
+  /** 커서가 아직 그 묻는 줄에 있는가 */
+  function isCut(): boolean {
+    if (!cut) return false;
+    const rest = seen();
+    const same = rest === cut.left;
+    // 답한 뒤에는 줄이 바뀌기 전까지만. 빈 줄이면 명령이 도는 중이다
+    if (cut.done !== null) return same && !!rest && cut.done === feeds;
+    // tmux에서는 답하지 않은 채 다른 창으로 옮겨 갈 수 있다
+    if (term.buffer.active.type === 'alternate') return same && !!rest;
+    // 아직 답하지 않은 비밀번호 질문이면 앞부분이나 빈 줄만 보여도 그 줄로 본다: '*'를 지우다 앞의 글자까지 지워지기도 하고,
+    // 화면을 스스로 다시 그리는 Windows 콘솔은 글자 수와 칸 수가 같으면 커서를 빈 아랫줄에 두고, 묻는 중에 아래에 다른 글이 찍히기도 한다
+    return same || (!!secretText(cut.text) && (cut.text.startsWith(rest) || cut.left.startsWith(rest)));
+  }
+  /** 견줄 때 쓰는 보이는 글자: 친 만큼 찍힌 '*'와 끝의 빈칸은 뺀다 */
+  const seen = () => shownText().replace(STARS, '').trimEnd();
+
+  /** 커서 앞에 보이는 글자. 칸이 좁아 여러 줄로 이어진 것도 합친다 (줄바꿈 없는 긴 출력 뒤일 수 있어 몇 줄까지만).
+   *  윗줄 끝의 글자 없는 칸은 뺀다 (진짜 빈칸은 남는다). 그대로 읽으면 한글이 마지막 한 칸에 들어가지 못해 넘어갔거나 칸이 넓어졌을 때 "암 호:"가 된다 */
+  function shownText(): string {
     const b = term.buffer.active;
     let y = b.baseY + b.cursorY;
     let s = b.getLine(y)?.translateToString(false, 0, b.cursorX) ?? '';
-    for (let n = 0; n < 50 && y > 0 && b.getLine(y)?.isWrapped; n++) s = (b.getLine(--y)?.translateToString(false) ?? '') + s;
+    for (let n = 0; n < 50 && y > 0 && b.getLine(y)?.isWrapped; n++) s = (b.getLine(--y)?.translateToString(true) ?? '') + s;
     return s;
   }
 
@@ -456,8 +500,19 @@
   const PAGER = /^\s*:\s*$|\(END\)\s*$|\(file \d+ of \d+\)|--\s*\(?more\b[^-]*--|\[q quit\||\blines? \d+(?:-\d+)?|\(press h for help/i;
 
   const cursorRow = () => term.buffer.active.baseY + term.buffer.active.cursorY;
-  /** 커서 자리에 있는 글자 (치던 줄에서 커서만 앞으로 옮겼거나 vim 등). 줄 끝이면 빈 문자열 */
-  const atCursor = () => term.buffer.active.getLine(cursorRow())?.getCell(term.buffer.active.cursorX)?.getChars().trim() ?? '';
+  /** 커서 자리에 있는 글자 (치던 줄에서 커서만 앞으로 옮겼거나 vim 등). 줄 끝이면 빈 문자열.
+   *  잘린 줄은 커서가 마지막 글자 위에 놓이므로 보지 않는다 */
+  const atCursor = () => (isCut() ? '' : (term.buffer.active.getLine(cursorRow())?.getCell(term.buffer.active.cursorX)?.getChars().trim() ?? ''));
+
+  /** 커서 아래에도 글자가 있는가. tmux의 상태 줄과 apt의 진행 막대는 뺀다 */
+  function below(): boolean {
+    const b = term.buffer.active;
+    for (let y = cursorRow() + 1; y < b.baseY + term.rows - (inTmux ? 1 : 0); y++) {
+      const row = b.getLine(y)?.translateToString(true).trim();
+      if (row && !/^Progress: \[ *\d+%\]/.test(row)) return true;
+    }
+    return false;
+  }
 
   /** settled: 미리 친 글자가 곧 찍힐 수 있다는 것까지는 따지지 않는다 */
   function cursorState(settled = false): CursorState {
@@ -505,7 +560,7 @@
     let text = '';
     for (let y = cursorRow() - 1, n = feeds - sent.feeds - 1; y >= b.baseY && n > 0; y--) {
       const row = b.getLine(y);
-      text = (row?.translateToString(!text) ?? '') + text;
+      text = (row?.translateToString(true) ?? '') + text;
       if (row?.isWrapped) continue; // 칸이 좁아 여러 줄로 이어진 것은 합친다
       if (secretText(text) || secretText(text.slice(0, text.indexOf(':') + 1)) || /[[(]\s*y(?:es)?\s*\/\s*n[^\])]*[\])]\W*$/i.test(text)) return true;
       text = '';
@@ -522,14 +577,10 @@
     const text = cursorText().trim();
     // less를 막 열었으면 맨 아랫줄에 파일 이름이 나온다
     if (PAGER.test(text) || /\bpress (?:enter|return|any key)\b/i.test(text) || (/^\S+$/.test(text) && sent.text.trimEnd().endsWith(' ' + text))) return true;
-    // 대개 커서 아래에도 글자가 있다 (Windows 10은 대체 화면이 켜진 것을 알려 주지 않아 이것으로만 안다). tmux의 상태 줄과 apt의 진행 막대는 뺀다
-    const b = term.buffer.active;
-    for (let y = cursorRow() + 1; y < b.baseY + term.rows - (inTmux ? 1 : 0); y++) {
-      const row = b.getLine(y)?.translateToString(true).trim();
-      if (row && !/^Progress: \[ *\d+%\]/.test(row)) return true;
-    }
+    // 대개 커서 아래에도 글자가 있다 (Windows 10은 대체 화면이 켜진 것을 알려 주지 않아 이것으로만 안다)
+    if (below()) return true;
     // 대체 화면이라도 tmux 안에서 쉬고 있는 셸은 아니다
-    return b.type === 'alternate' && !(inTmux && !atCursor() && SHELL_PROMPT.test(text));
+    return term.buffer.active.type === 'alternate' && !(inTmux && !atCursor() && SHELL_PROMPT.test(text));
   }
 
   /** 프로그램에 친 뒤 아직 셸로 돌아오지 않았는가 (less에 "/찾을 말"을 치는 중에는 맨 아랫줄의 모양이 바뀐다) */
@@ -549,7 +600,7 @@
   /** 커서 앞의 글자가 비밀번호 등을 묻는 말이면 그 말, 아니면 빈 문자열. 비밀번호를 치면 '*'를 찍는 sudo도 있어 '*'는 뗀다.
    *  대체 화면에서는 vim으로 연 설정 파일의 "  password: "일 수 있어, 들여 썼거나 "이름:" 꼴이거나 설명 줄이면 뺀다 (tmux는 칸을 '│'로 나눈다) */
   function secretText(text = cursorText()): string {
-    let ask = text.replace(/[*•●]+$/, '');
+    let ask = text.replace(STARS, '');
     if (term.buffer.active.type === 'alternate') {
       ask = ask.split('│').pop()!;
       if (/^\s|^["'#;/]|^[a-z][\w.-]*\s*:/.test(ask)) return '';
@@ -594,6 +645,7 @@
     status.ended();
     syncStatus();
     mode = 'ended';
+    cut = null;
     connNo++;
     app.setStatus(id, 'disconnected');
     api.stopMonitor(id).catch(() => {});
@@ -801,6 +853,7 @@
       activeAt = Date.now();
       line.text = (isText ? line.text + data : /^[\x7f\b]$/.test(data) ? line.text.slice(0, -1) : line.text).slice(-200);
     }
+    if (cut && /[\r\n\x03\x04\x1a\x1c]/.test(data)) cut.done ??= feeds; // 답했거나 Ctrl+C·D·Z·\로 멈춤
     api.writePty(id, data).catch(() => {});
   }
 
@@ -1018,7 +1071,7 @@
         { label: t('menu.paste'), icon: 'ti-clipboard', action: paste },
         { label: t('find.title'), icon: 'ti-search', action: openFind },
         { divider: true },
-        { label: t('menu.clear'), icon: 'ti-eraser', action: () => term.clear() },
+        { label: t('menu.clear'), icon: 'ti-eraser', action: () => keepLine(() => term.clear()) },
       ]);
       return;
     }
@@ -1208,6 +1261,7 @@
     term.onResize(({ rows, cols }) => api.resizePty(id, rows, cols).catch(() => {}));
     term.onLineFeed(() => feeds++);
     term.buffer.onBufferChange(({ type }) => {
+      cut = null;
       // 아무것도 치지 않았는데 대체 화면이 켜졌으면 로그인할 때 저절로 붙은 tmux다
       inTmux = !!tab.session?.tmux || (type === 'alternate' && (!starts.normal.length || /\b(?:tmux|screen|byobu|zellij)\b/.test(sent.text)));
     });
